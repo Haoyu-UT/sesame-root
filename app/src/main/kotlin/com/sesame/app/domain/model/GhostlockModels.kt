@@ -306,6 +306,17 @@ data class ProfileConfig(
     val module: ModuleConfig? = null,
     /** Dotted paths whose resolved value violates the geometry rules. */
     val invalidPaths: Set<String> = emptySet(),
+    /**
+     * The resolved profile's positive `kdp = 1` fact: the kernel carries
+     * Samsung KDP, whose credential check panics on W2. The run must refuse
+     * before the native starts.
+     */
+    val kdp: Boolean = false,
+    /**
+     * The resolved profile carries the KDP-safe stage facts
+     * (`umh.exec_work`). Only then may a KDP profile run.
+     */
+    val umhStage: Boolean = false,
 ) {
     companion object {
         /** The native syscall vocabulary. */

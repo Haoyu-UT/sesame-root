@@ -46,6 +46,7 @@ CXX_SRCS := \
   core/session/dirtyfrag_stage.cpp \
   core/session/backend/cve_2026_43499_backend.cpp \
   core/session/handoff_probe.cpp \
+  core/session/umh_stage.cpp \
   core/session/victim_process.cpp \
   core/session/victim_context.cpp \
   core/support/native_resource.cpp \
@@ -207,7 +208,7 @@ NATIVE_HOST_TESTS := \
   target_constants_test native_resource_test \
   json_test timer_profile_test futex_hash_test scan_grid_test stride_verify_test slab_order_test \
   number_parse_test runtime_paths_test runtime_config_test handoff_probe_test victim_context_test \
-  victim_spin_test vrko_tag_test \
+  victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test
 
@@ -440,6 +441,10 @@ $(HOST_BUILD_DIR)/dirtyfrag_verdict_test: core/tests/dirtyfrag_verdict_test.cpp 
 $(HOST_BUILD_DIR)/anchor_align_test: core/tests/anchor_align_test.cpp core/route/lock_anchor.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore $< -o $@
+
+$(HOST_BUILD_DIR)/umh_stage_test: core/tests/umh_stage_test.cpp core/session/umh_stage.cpp core/session/umh_stage.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/umh_stage_test.cpp core/session/umh_stage.cpp -o $@
 
 product: ghostlock
 	@echo "=== ghostlock binary ready: $(GHOSTLOCK_BIN) ==="

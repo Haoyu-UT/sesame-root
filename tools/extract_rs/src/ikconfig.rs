@@ -299,6 +299,23 @@ pub fn series_5_10(config: Option<&KernelConfig>, release: &str) -> SeriesMatch 
     }
 }
 
+/// Samsung KDP (Kernel Data Protection) is present when the image's own config
+/// enables it, or the signature's entry point is in kallsyms. Both are
+/// positive image facts; nothing here is inferred from the release string.
+/// The string is the provenance written to the profile's fact header.
+pub fn kdp_source(
+    config: Option<&KernelConfig>,
+    symbols: &BTreeMap<String, std::collections::BTreeSet<u64>>,
+) -> Option<&'static str> {
+    if config.is_some_and(|config| config.value("CONFIG_KDP") == "y") {
+        return Some("config:CONFIG_KDP");
+    }
+    if symbols.contains_key("security_integrity_current") {
+        return Some("kallsyms:security_integrity_current");
+    }
+    None
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -490,5 +507,37 @@ CONFIG_LOCALVERSION=\"-gki\"
             Some(&[0x1f, 0x8b, 0x08, 0x00][..])
         );
         assert!(embedded_blob(&kernel[..16]).is_none());
+    }
+
+    #[test]
+    fn kdp_is_detected_from_the_config_or_the_signature_symbol() {
+        let mut config = fixture();
+        let no_symbols = BTreeMap::new();
+        assert_eq!(kdp_source(Some(&config), &no_symbols), None);
+        assert_eq!(kdp_source(None, &no_symbols), None);
+
+        config
+            .values
+            .insert("CONFIG_KDP".to_string(), "y".to_string());
+        assert_eq!(
+            kdp_source(Some(&config), &no_symbols),
+            Some("config:CONFIG_KDP")
+        );
+
+        let mut symbols: BTreeMap<String, std::collections::BTreeSet<u64>> = BTreeMap::new();
+        symbols.insert(
+            "security_integrity_current".to_string(),
+            std::collections::BTreeSet::from([0x1000u64]),
+        );
+        assert_eq!(
+            kdp_source(None, &symbols),
+            Some("kallsyms:security_integrity_current")
+        );
+        /* The config is the cleaner provenance when both are present; the
+         * symbol covers an image whose IKCONFIG was stripped. */
+        assert_eq!(
+            kdp_source(Some(&config), &symbols),
+            Some("config:CONFIG_KDP")
+        );
     }
 }

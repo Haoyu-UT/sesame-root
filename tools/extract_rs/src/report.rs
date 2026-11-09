@@ -437,6 +437,9 @@ pub struct ConfInputs<'a> {
     /// Page-free Stage 1 blocks. Absent when their premises did not hold (no
     /// BTF/template for the selinux layout, or no valid scratch slot).
     pub stage1: Option<Stage1Conf>,
+    /// The KDP-safe stage's per-image facts. `Some` only when KDP is present
+    /// and every core fact derived; the block's absence disables the stage.
+    pub umh: Option<&'a crate::umh::UhmFacts>,
 }
 
 /// The two page-free Stage 1 profile blocks.
@@ -614,6 +617,16 @@ fn render_conf_mode(
             stage1.selinux_initialized, stage1.selinux_source
         ));
     }
+    if let Some(umh) = input.umh {
+        fact_sources.push(format!(
+            "umh.text_base_delta={} (kallsyms); umh.exec_work={} (disassembly); \
+             umh.layout={}; umh.slide={} symbols",
+            umh.text_base_delta,
+            umh.exec_work,
+            umh.layout_source,
+            umh.slide.len()
+        ));
+    }
     if let Some(name) = device {
         fact_sources.insert(0, format!("device={name}"));
     }
@@ -706,6 +719,7 @@ mod tests {
             extra_offsets: &no_extra_offsets(),
             layouts: None,
             stage1: None,
+            umh: None,
             phys_source: "vendor_boot header (MediaTek)",
             image_base: None,
         };
@@ -739,6 +753,7 @@ mod tests {
             extra_offsets: &no_extra_offsets(),
             layouts: None,
             stage1: None,
+            umh: None,
             phys_source: "test",
             image_base: Some(0xffff_ffc0_0800_0000),
         };
@@ -775,6 +790,7 @@ mod tests {
 
             layouts: None,
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 
@@ -821,6 +837,7 @@ mod tests {
 
             layouts: None,
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 
@@ -907,6 +924,7 @@ mod tests {
             extra_offsets: &no_extra_offsets(),
             layouts: Some(&layouts),
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 
@@ -1005,6 +1023,7 @@ mod tests {
             extra_offsets: &no_extra_offsets(),
             layouts: Some(&layouts),
             stage1: None,
+            umh: None,
         });
         assert!(out.contains("caps {\n        offset = 40"));
         assert!(out.contains("copy_size = 128"));
@@ -1066,6 +1085,7 @@ mod tests {
             extra_offsets: &no_extra_offsets(),
             layouts: Some(&layouts),
             stage1: None,
+            umh: None,
         });
         /* A 5.x block keeps its copy size: `security + 8` is not sizeof(cred)
          * there (the fields follow `security`). Its cap set is the image's
@@ -1097,6 +1117,7 @@ mod tests {
             extra_offsets: &no_extra_offsets(),
             layouts: None,
             stage1: None,
+            umh: None,
         });
         assert!(out.contains("devices.<device>.phys.load=2818572288 (--phys)"));
         assert!(out.contains("devices = null"));
@@ -1143,6 +1164,7 @@ mod tests {
 
             layouts: None,
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 
@@ -1355,6 +1377,7 @@ mod tests {
 
             layouts: None,
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 
@@ -1383,6 +1406,7 @@ mod tests {
 
             layouts: None,
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 
@@ -1422,6 +1446,7 @@ mod tests {
 
             layouts: None,
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 
@@ -1602,6 +1627,7 @@ mod tests {
 
             layouts: None,
             stage1: None,
+            umh: None,
 
             phys_source: "test",
 

@@ -99,6 +99,11 @@ namespace ghostlock::race {
         std::atomic<int32_t> consumer_cpu_eff;
         std::atomic<uint32_t> route_delay_usec;
         std::atomic<int32_t> fast_repair;
+        /* Parked walk (support::parked_walk_armed at start_threads): after the
+         * route reports, the owner keeps the target futex and parks, the
+         * waiter parks with its kernel stack alive, and run_main_route_threads
+         * skips the teardown. The process must then be parked by its caller. */
+        std::atomic<int32_t> park_after_route;
 
         int32_t main_cpu = 0;
         int32_t consumer_cpu = 0;

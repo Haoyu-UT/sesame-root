@@ -677,6 +677,7 @@ mod tests {
             extra_offsets: extra,
             layouts: None,
             stage1: None,
+            umh: None,
             phys_source: "test",
         }
     }

@@ -34,6 +34,7 @@ bool ghostlock::race::PiRace::reset(
     route_delay_usec.store(initial_delay_usec,
                            std::memory_order_relaxed);
     fast_repair.store(0, std::memory_order_relaxed);
+    park_after_route.store(0, std::memory_order_relaxed);
     main_cpu = main_cpu_value;
     consumer_cpu = consumer_cpu_value;
     request = nullptr;

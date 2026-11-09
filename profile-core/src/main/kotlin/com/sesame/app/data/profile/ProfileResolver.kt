@@ -30,6 +30,11 @@ object ProfileResolver {
 
     val TopKeys = setOf("schema_version", "release", "devices", "kernel", "ghostlock", "timer")
 
+    /* `umh` is the KDP-safe stage's fact block; a document that carries it is
+     * accepted, and the block travels to the native (which ignores it until
+     * the stage is enabled). Optional: documents without it are unchanged. */
+    private val OptionalTopKeys = setOf("umh")
+
     private val SymbolKeys = listOf(
         "init_task", "init_cred", "root_task_group", "empty_zero_page",
         "selinux_state", "selinux_blob_sizes", "security_hook_heads",
@@ -164,7 +169,7 @@ object ProfileResolver {
 
     private fun validateTop(document: Map<String, Any?>, errors: MutableList<ConfigError>) {
         for (key in document.keys) {
-            if (key !in TopKeys) {
+            if (key !in TopKeys && key !in OptionalTopKeys) {
                 errors += ConfigError(key, "unknown top-level key")
             }
         }

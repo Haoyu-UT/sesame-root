@@ -209,6 +209,10 @@ namespace ghostlock::json_profile {
         const char *const kTopKeys[] = {
             "schema_version", "release", "mode",        "safe_mode",
             "devices",        "kernel",  "ghostlock",   "timer",
+            /* KDP-safe stage facts, emitted for a KDP image. Accepted (the
+             * DirtyFrag ladder is the shipped KDP path); not mapped until the
+             * stage is enabled. */
+            "umh",
         };
         const char *const kKernelKeys[] = {
             "image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp",

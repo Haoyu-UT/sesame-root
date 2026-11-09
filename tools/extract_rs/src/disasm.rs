@@ -200,6 +200,41 @@ pub fn materialized_address(lines: &[String], register: &str, address: u64) -> b
     false
 }
 
+/// The register-agnostic form of [`materialized_address`]: the image's own
+/// register allocation is not known to the caller (e.g. the work-func store in
+/// `call_usermodehelper_setup`), so any register is accepted. The compiler may
+/// split a page offset across several `add reg, reg, #imm` instructions (5.10
+/// materializes `.cfi_jt` as `adrp; add #0xe18; add #0x20`), so the adds are
+/// accumulated.
+pub fn materialized_any_register(lines: &[String], address: u64) -> bool {
+    let page = address & !0xFFF;
+    let page_off = address & 0xFFF;
+    let adrp_re = Regex::new(&format!(r"(?i)\badrp\s+(x\d+),\s*0x{page:x}\b")).unwrap();
+    let add_re = Regex::new(r"(?i)\badd\s+(x\d+),\s*(x\d+),\s*#0x([0-9a-f]+)").unwrap();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(caps) = adrp_re.captures(line) else {
+            continue;
+        };
+        let register = caps[1].to_ascii_lowercase();
+        let mut total = 0u64;
+        for nearby in &lines[index + 1..(index + 6).min(lines.len())] {
+            let Some(add) = add_re.captures(nearby) else {
+                continue;
+            };
+            if add[1].eq_ignore_ascii_case(&register)
+                && add[2].eq_ignore_ascii_case(&register)
+            {
+                total = total
+                    .saturating_add(u64::from_str_radix(&add[3], 16).unwrap_or(0));
+            }
+        }
+        if total == page_off {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn add_sp_immediates(lines: &[String]) -> Vec<(String, u64)> {
     let re = Regex::new(r"(?i)\badd\s+(x\d+),\s*sp,\s*#0x([0-9a-f]+)").unwrap();
     let mut out = Vec::new();

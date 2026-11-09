@@ -765,8 +765,9 @@ namespace ghostlock::attack {
                 (config::runtime_config_snapshot().root_script_path.c_str()), out.size());
     }
 
-    /* Find a task through perf sample records. */
-    uintptr_t perf_find_task(void) {
+    /* Sample IPs and the direct-map task vote in one round. */
+    PerfProbe perf_probe(void) {
+        PerfProbe result;
         struct perf_event_attr pe{};
         pe.type = PERF_TYPE_SOFTWARE;
         pe.size = sizeof(pe);
@@ -783,7 +784,7 @@ namespace ghostlock::attack {
         support::UniqueFd fd(static_cast<int32_t>(syscall(__NR_perf_event_open, &pe, 0, -1, -1, 0)));
         if (!fd.valid()) {
             pr_warning("perf_event_open failed errno=%d\n", errno);
-            return 0;
+            return result;
         }
         constexpr size_t kPerfPageSize = 4096;
         constexpr size_t kPerfDataPages = 32;
@@ -792,7 +793,7 @@ namespace ghostlock::attack {
         void *mapped = mmap(nullptr, msz, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
         if (mapped == MAP_FAILED) {
             pr_warning("perf mmap failed errno=%d\n", errno);
-            return 0;
+            return result;
         }
         /* Declaration order keeps the original release order: munmap (buf) runs
          * before close (fd) when this scope exits. */
@@ -813,6 +814,12 @@ namespace ghostlock::attack {
             if (ev->size == 0) break;
             if (ev->type == PERF_RECORD_SAMPLE) {
                 char *p = reinterpret_cast<char *>(ev) + sizeof(*ev);
+                /* PERF_SAMPLE_IP: the first field. The tag nibble replaces
+                 * bits 56-59; 0xf restores the canonical kernel VA. */
+                if (result.ip_count < static_cast<int32_t>(result.ips.size())) {
+                    result.ips[static_cast<size_t>(result.ip_count++)] =
+                        *reinterpret_cast<uint64_t *>(p) | (0x0fULL << 56);
+                }
                 p += 8; /* skip IP */
                 uint64_t abi = *reinterpret_cast<uint64_t *>(p);
                 p += 8;
@@ -830,7 +837,7 @@ namespace ghostlock::attack {
             pos += ev->size;
         }
         hdr->data_tail = head;
-        if (!nc) return 0;
+        if (!nc) return result;
         uintptr_t best = 0;
         int32_t best_cnt = 0;
         for (int32_t i = 0; i < nc; i++) {
@@ -843,6 +850,12 @@ namespace ghostlock::attack {
             }
         }
         pr_info("perf task: 0x%016zx (%d/%d votes)\n", best, best_cnt, nc);
-        return best;
+        result.task = best;
+        return result;
+    }
+
+    /* Find a task through perf sample records. */
+    uintptr_t perf_find_task(void) {
+        return perf_probe().task;
     }
 } // namespace ghostlock::attack

@@ -746,6 +746,7 @@ mod tests {
             extra_offsets: &EMPTY_OFFSETS,
             layouts: None,
             stage1: None,
+            umh: None,
         }
     }
 

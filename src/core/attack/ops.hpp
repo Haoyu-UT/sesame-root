@@ -79,6 +79,17 @@ namespace ghostlock::attack {
 
     uintptr_t perf_find_task(void);
 
+    /* One perf sampling round: the task address perf_find_task votes for, plus
+     * the kernel IPs. The KDP stage derives the text slide from the IPs; the
+     * task address is the same primitive that finds a task. */
+    struct PerfProbe {
+        uintptr_t task = 0;
+        std::array<uint64_t, 256> ips{};
+        int32_t ip_count = 0;
+    };
+
+    PerfProbe perf_probe(void);
+
     /* One labeled timing line plus a log flush; a function keeps the call-site
      * shape the TIMER macro had, without the macro. */
     inline void timer_mark(const char *label) {

@@ -217,8 +217,83 @@ pub fn build(input: &DocumentInput<'_>) -> Node {
         ),
         ("timer", Node::Null),
     ];
+    /* The KDP-safe stage facts. Kept out of the tree entirely when absent so
+     * every non-KDP profile stays byte-identical. */
+    if let Some(umh) = input.facts.umh {
+        entries.push(("umh", umh_node(umh)));
+    }
     entries.shrink_to_fit();
     Node::Obj(entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect())
+}
+
+/// The `umh` block: the kernel helper's pointer form, the object layouts and
+/// the static work-item hosts the KDP-safe stage hijacks. Offsets are image
+/// offsets in the image's own pointer form; the native adds the slide.
+fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
+    fn number(value: u64) -> Node {
+        Node::Int(value as i64)
+    }
+    fn offsets(entries: &[(&'static str, u32)]) -> Node {
+        Node::Obj(
+            entries
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), Node::Int(*value as i64)))
+                .collect(),
+        )
+    }
+    let slide = umh
+        .slide
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), number(*value)))
+        .collect();
+    let mut hosts = Vec::new();
+    for host in &umh.hosts {
+        let mut fields = vec![
+            ("symbol".to_string(), number(host.symbol)),
+            ("restorable".to_string(), Node::Bool(host.restorable)),
+        ];
+        if !host.original.is_empty() {
+            fields.push((
+                "original".to_string(),
+                Node::Obj(
+                    host.original
+                        .iter()
+                        .map(|(name, value)| ((*name).to_string(), number(*value)))
+                        .collect(),
+                ),
+            ));
+        }
+        hosts.push((host.name.to_string(), Node::Obj(fields)));
+    }
+    let carrier = &umh.carrier;
+    let mut carrier_entries = vec![
+        ("misc_list".to_string(), number(carrier.misc_list)),
+        ("uinput_misc".to_string(), number(carrier.uinput_misc)),
+        ("simple_attr_write".to_string(), number(carrier.simple_attr_write)),
+        ("simple_attr_read".to_string(), number(carrier.simple_attr_read)),
+        ("debugfs_u64_set".to_string(), number(carrier.debugfs_u64_set)),
+        ("debugfs_u64_get".to_string(), number(carrier.debugfs_u64_get)),
+        ("default_llseek".to_string(), number(carrier.default_llseek)),
+    ];
+    for (name, value) in &carrier.miscdevice {
+        carrier_entries.push((format!("miscdevice_{name}"), Node::Int(*value as i64)));
+    }
+    for (name, value) in &carrier.simple_attr {
+        carrier_entries.push((format!("simple_attr_{name}"), Node::Int(*value as i64)));
+    }
+    for (name, value) in &carrier.file_operations {
+        carrier_entries.push((format!("fops_{name}"), Node::Int(*value as i64)));
+    }
+    Node::Obj(vec![
+        ("text_base_delta".to_string(), Node::Int(umh.text_base_delta)),
+        ("exec_work".to_string(), number(umh.exec_work)),
+        ("work_func".to_string(), Node::Int(umh.work_func as i64)),
+        ("subprocess_info".to_string(), offsets(&umh.subprocess_info)),
+        ("completion".to_string(), offsets(&umh.completion)),
+        ("slide".to_string(), Node::Obj(slide)),
+        ("host".to_string(), Node::Obj(hosts)),
+        ("carrier".to_string(), Node::Obj(carrier_entries)),
+    ])
 }
 
 fn kernel(input: &DocumentInput<'_>) -> Node {

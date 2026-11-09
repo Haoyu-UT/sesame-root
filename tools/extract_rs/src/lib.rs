@@ -21,4 +21,5 @@ pub mod report;
 pub mod structs;
 pub mod symbols;
 pub mod timer;
+pub mod umh;
 pub mod vendor_boot;

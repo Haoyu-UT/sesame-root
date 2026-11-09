@@ -90,10 +90,14 @@ namespace ghostlock::memory {
         if (!request || request->mode == WriteMode::Disabled) return layout;
 
         if (request->preserve_child) {
-            layout.right = request->mode == WriteMode::Credential
-                               ? init_cred_alias
-                               : (zero_value_override ? zero_value_override
-                                                      : page_base + 0x100);
+            if (request->mode == WriteMode::Value) {
+                layout.right = request->value;
+            } else {
+                layout.right = request->mode == WriteMode::Credential
+                                   ? init_cred_alias
+                                   : (zero_value_override ? zero_value_override
+                                                          : page_base + 0x100);
+            }
             /* the erase stores at rb_left, and the collateral re-parents through
              * this same value -- see waiter_tree_stamp */
             layout.left = request->target;
@@ -183,13 +187,23 @@ namespace ghostlock::memory {
                 0xffffff8000125000ULL, WriteMode::Credential, 0,
                 0xffffff802abfd588ULL, 0xffffff8000125000ULL
             },
+            /* Explicit value: the carrier link. The value's byte 2 is even on
+             * purpose -- the W1 initialized-byte gate must not apply to it. */
+            {
+                0xffffff8000127000ULL, WriteMode::Value, 0,
+                0xffffff8800200018ULL, 0xffffff8000127000ULL
+            },
         };
         const uintptr_t page = 0xffffff8800210000ULL;
         const uintptr_t init_cred = 0xffffff802abfd588ULL;
         for (size_t i = 0; i < std::size(vectors); ++i) {
             std::array<unsigned char, kCompactWaiterBytes> current{};
-            const WriteRequest request = WriteRequest::make(
-                vectors[i].target, vectors[i].mode, vectors[i].leaf != 0);
+            const WriteRequest request =
+                    vectors[i].mode == WriteMode::Value
+                            ? WriteRequest::make_value(vectors[i].target,
+                                                       vectors[i].expected_pc)
+                            : WriteRequest::make(vectors[i].target, vectors[i].mode,
+                                                 vectors[i].leaf != 0);
             PayloadWriteLayout layout = payload_write_layout(
                 &request, page, 0x1111, 0x2222, init_cred);
             build_compact_waiter_payload(current.data(), &request, &layout);

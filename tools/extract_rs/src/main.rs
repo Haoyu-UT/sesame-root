@@ -35,6 +35,7 @@ use ghostlock_extract::symbols::{
 };
 use ghostlock_extract::timer;
 use ghostlock_extract::timer::facts::RuntimeFacts;
+use ghostlock_extract::umh;
 use ghostlock_extract::vendor_boot::{PhysOffsetSource, recover_kernel_phys_from_vendor_boot};
 
 #[derive(Parser, Debug)]
@@ -118,6 +119,11 @@ struct Cli {
     /// and print a report instead of offsets
     #[arg(long)]
     analysis: bool,
+    /// emit the KDP-safe stage facts even when the image does not carry KDP.
+    /// Test-profile generation for the diting stage-only gate; never implied
+    /// by a release string.
+    #[arg(long)]
+    umh: bool,
     /// skip the CVE-2026-98260 (timer) analysis; the document is native-only
     #[arg(long)]
     no_timer: bool,
@@ -636,6 +642,36 @@ fn run(cli: &Cli) -> Result<i32> {
             reason: "boot image carries no release string".to_string(),
         });
     let series_matched = series.matched();
+    /* Samsung KDP is a positive image fact (config or the signature's entry
+     * point). The app refuses the credential stage when the profile says
+     * `kdp = 1`; absence is every pre-KDP kernel. */
+    let kdp_source = ikconfig::kdp_source(kernel_config.as_ref(), &symbols);
+    /* The KDP-safe stage's facts. Emitted for a KDP image, or forced by
+     * `--umh` for the diting stage-only test profile. A failure leaves the
+     * block absent, which disables the stage (fail closed); the app refuses
+     * the credential stage on `kdp = 1` regardless. */
+    let layout_fallback = release
+        .as_deref()
+        .is_some_and(family::is_5_10)
+        .then(umh::layout_5_10);
+    let umh_facts = if kdp_source.is_some() || cli.umh {
+        umh::derive(
+            &boot.kernel,
+            base,
+            &symbols,
+            btf.as_ref(),
+            layout_fallback.as_ref(),
+        )
+    } else {
+        None
+    };
+    if (kdp_source.is_some() || cli.umh) && umh_facts.is_none() {
+        eprintln!(
+            "warning: the KDP-safe stage facts are incomplete \
+             (BTF/layout, helper pointer form, or host symbols); no umh block \
+             is emitted and the stage stays disabled"
+        );
+    }
     if release.as_deref().is_some_and(family::is_5_10) {
         match &series {
             ikconfig::SeriesMatch::Fingerprint { fingerprint } => eprintln!(
@@ -1812,6 +1848,7 @@ fn run(cli: &Cli) -> Result<i32> {
             extra_offsets: &extra_offsets,
             layouts: Some(&layouts),
             stage1: stage1.clone(),
+            umh: umh_facts.as_ref(),
         };
         /* The option superset, built once the common profile facts exist: it
          * feeds the conf superset (the app's route picker) and, with

