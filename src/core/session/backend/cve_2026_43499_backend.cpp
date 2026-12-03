@@ -969,6 +969,40 @@ namespace ghostlock::session::backend {
                     continue;
                 }
                 session.heap.current.base = prepared;
+                /* Lab lever (2026-12-03): dump the trace buffer right after the
+                 * delivery groom and before the insert route, so a panic inside
+                 * the insert cannot take the groom evidence with it (the trace
+                 * buffer dies with the guest). */
+                if (const char *dump = getenv("GHOSTLOCK_LAB_TRACE_DUMP")) {
+                    const int in_fd = open("/sys/kernel/tracing/trace", O_RDONLY);
+                    if (in_fd >= 0) {
+                        const int out_fd =
+                                open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (out_fd >= 0) {
+                            char buf[65536];
+                            ssize_t got;
+                            while ((got = read(in_fd, buf, sizeof(buf))) > 0) {
+                                if (write(out_fd, buf, static_cast<size_t>(got)) < 0) {
+                                    break;
+                                }
+                            }
+                            /* The guest may panic in the insert; the trace is
+                             * the only evidence, so put it on disk now. */
+                            fsync(out_fd);
+                            close(out_fd);
+                        }
+                        close(in_fd);
+                    }
+                    pr_info("lab: groom trace dumped to %s\n", dump);
+                    fflush(stdout);
+                }
+                if (const char *stop_env = getenv("GHOSTLOCK_LAB_STOP_AFTER_PREPARE")) {
+                    if (stop_env[0] == '1') {
+                        pr_info("lab: stop after prepare, parking\n");
+                        fflush(stdout);
+                        for (;;) pause();
+                    }
+                }
                 support::arm_page_route();
                 support::arm_prepared_page();
                 const memory::WriteRequest insert_request =

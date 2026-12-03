@@ -453,14 +453,17 @@ target device entry). The native loads them and runs the stage on both rigs:
 - **POCO 6.1.138:** the profile's route is the compat/multicast one, not pselect. The route
   completes (`compat multicast … clean=1/1`, `inserted=1`) but the store does not plant
   `misc_list` (`head=0`), and delivery was 1/2 (page watch hits=2 once, 0 once). This is a
-  route/vehicle mismatch, separate from the drain.
+  route/vehicle mismatch, separate from the drain. 6.1.138's SLUB carries the same
+  `nr_partial >= min_partial` discard gate as 6.6 (§5.2.3), so the 6.6 anchor recipe is the
+  expected fix there too — but nothing about the gate has been measured on 6.1 itself.
 - **OnePlus 13T 6.6.66:** the route is pselect, the same as the diting (`route done clean=1/1`,
   `inserted=1`). Delivery missed in both runs (page-watch 0) with 16 and with 32 kept-partial
   slabs; the second run then panicked in the ride on the foreign (un-delivered) page. The drain
-  itself works there (it reaches the cap; the total order-3 count is movable-dominated: 4.7k on
-  the POCO, 7.5k on the OnePlus, vs 441–589 unmovable), so the remaining wall is the **groom**:
-  making the leak slab discard at `cpu_partial` 24 with the 25-object slab. Do not attribute the
-  miss to the buddy drain.
+  itself works there (it reaches the cap; the total order-3 count is movable-dominated), so the
+  miss is on the groom side — **root-caused 2026-12-03 in §5.2.3**: the leak slab reaches the node
+  partial list with one object left, but `n->nr_partial` is 4, one below `min_partial`, so
+  `__slab_free` skips the discard arm and the block never returns to the buddy. It is not
+  `cpu_partial` and not the buddy drain.
 - The drain now runs to the cap rather than stopping on a plateau (the plateau rule mis-fired on
   movable-dominated totals); the cap bounds the ~150–250 MiB of frags.
 
@@ -515,6 +518,60 @@ the worst measured but is a probability, not a bound. Any K here is in **order-3
 (32 KiB = 8 pages each), ~one per 64 KiB send; if the derived slab order is not 3 this sizing does
 not apply (one frag covers half a larger slab).
 
+### 5.2.3 The 6.6 discard gate, measured (2026-12-03, OnePlus 13T 6.6.66)
+
+OnePlus runs were instrumented with the timer tool's temporary root: kprobes on `__mmdrop`,
+`__slab_free` (filtered to `mm_cachep`; fetching the slab counters at +0x28 and `n->nr_partial`
+through `s->node[0]` at +0xF0), `free_slab`/`__free_slab`, and the `kmem:mm_page_alloc` /
+`mm_page_free` tracepoints filtered to the exploit's comm. Slab pointer → pfn conversion:
+`pfn = (slab - 0xFFFFFFFE00000000)/64 + (memstart_addr>>12)` (BTF: `slab` counters at +0x28,
+`kmem_cache.node[1]` at +0xF0, `kmem_cache_node.nr_partial` at +8; `memstart_addr` 0x80000000 on
+this boot). The page bases, pfns and slab pointers all reconcile with the exploit's logged
+`leaked=` VA, so the mapping is calibrated, not assumed.
+
+**What the miss actually is.** With the 16/32 kept-partial recipes and no anchors, the leak close
+does everything the groom promises: the leaked mm is freed through `__slab_free` on the leaked
+slab with pre-free counters `inuse=1, objects=25, frozen=0` — the slab is on the **node partial
+list** with only the leaked object left. But `n->nr_partial` at that instant is **4**, one below
+`s->min_partial` (5). 6.6.66's `__slab_free` takes `slab_empty` only when
+`!new.inuse && n->nr_partial >= s->min_partial` (`mm/slub.c:3718` in `ack-6.6.66`), so at 4 it
+falls through and leaves the now-empty slab on the node partial list. Measured consequence: no
+`mm_page_free` for that slab's order-3 block in any of the three un-anchored runs; the block never
+returns to the buddy; the reclaim sends allocate other order-3 blocks. **This is the OnePlus
+delivery miss** — not `cpu_partial`, not the drain, not the buddy merge.
+
+**Why it sits at 4.** Emptied slabs discard down to the `min_partial` floor (each discard costs one
+`nr_partial`), and the partial slabs the killed pre/post/spray children leave behind stay frozen
+on per-CPU chains (6.6 sizes the chain in *slabs*: `cpu_partial_slabs = DIV_ROUND_UP(24*2, 25) =
+2`), so the node list hovers at 4–5 and the leak close lands on 4. Keeping *prepare-pool* slabs
+partial cannot help: `clone_child()` pauses forever, so a prepare memfd close frees no mm object
+at all. Only the killed pre/post/spray children's closes free mms — the measured 474 `__mmdrop`s
+are exactly 24 pre + 25 post + 425 spray.
+
+**Fix, measured (lab lever `GHOSTLOCK_LAB_SPRAY_ANCHORS`).** Reserve a tail of the killed spray
+pool from the main free (its memfds pin those mms), then, after every other free has settled and
+immediately before the drain, close ONE object in each of several **full** reserved slabs. Indices
+`mm_objs_per_slab` apart always fall in distinct slabs, and an index one group into the reservation
+is always in a slab wholly inside it. Each such free freezes its slab; once a per-CPU chain reaches
+`cpu_partial_slabs`, the next freeze drains it, and the non-empty slabs are added to the node list.
+Measured at the leak close: `nr_partial = 9` (vs 4), the discard arm fires, and `mm_page_free` is
+recorded for the leaked block (pfn 0x8c6dd8 in the traced run). Delivery after the anchors: page
+watch hits=2 on 3 of 4 runs (runs 4, 5, 7), against 0/3 before.
+
+**What still varies.** The one anchored miss freed the block correctly but the reclaim's 16 sends
+did not reach it. 6.6 inserts a freed block at the head or tail of its order-3 list by
+`buddy_merge_likely()` (the order-4 neighbour's state), which the drain does not control; when the
+block lands at the tail the reclaim budget must exceed the residual list. That residual is
+per-boot: 65 blocks after a 4,096-send cap on one boot, 9,994 after 8,192 on another (which still
+delivered). Next tuning: reclaim budget vs drain residual, or the default 3 carrier attempts
+(the measurements used 1).
+
+**New downstream failure when delivery lands.** With the page delivered, the insert phase panicked
+the box with a CFI fatal exception in runs 4 and 5 (2/2; run 7 stopped before the insert by
+design). The same route on a foreign page does not trap. Prime suspect: the fake waiter/task word
+shape the 6.6 PI walk follows (`waiter_prio_word` / `compact_waiter_has_wake_state` on 6.6) or a
+carrier pointer whose KCFI type does not match. This is separate from delivery and is open.
+
 ### 5.3 Wrong or superseded — see §11
 
 The delivery-specific refuted items are in §11: `SKB_FRAG_BIAS = 0xE80` (double shift), the 0/222
@@ -541,8 +598,20 @@ system-wide hot probe on the exploit run (known to reset the box).
   as a parity miss and fixed by the one-frag send.
 - **Derive the groom from the image.** The freeze count that drains the per-CPU partial list
   scales with `cpu_partial` (13 on 5.10, 24 on 6.1/6.6), and the direct-discard arm needs
-  `nr_partial >= min_partial`; the fixed "14 partial slabs" is a diting number. Read/derive
-  `cpu_partial`/`min_partial` (root-side today; profile facts otherwise) instead of hard-coding.
+  `nr_partial >= min_partial`; the fixed "14 partial slabs" is a diting number. §5.2.3 measures
+  that on 6.6 the gate, not `cpu_partial`, is what the old recipe misses, and that the working
+  anchor shape is "reserve a killed-pool tail, free one object per full reserved slab just before
+  the drain". The product must size both the anchor count and the reclaim budget from the image
+  facts (and keep the lab lever out of the product path).
+- **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
+  16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
+  `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
+  residual, or use the default 3 carrier attempts; measured delivery is 3/4 with the current
+  settings, so the number to beat is one in four.
+- **CFI panic on the landed insert (open).** With delivery working, the insert phase panics the
+  OnePlus with a CFI fatal exception (2/2). A foreign page does not trap; the difference is the
+  fake waiter/task word the 6.6 PI walk follows. Check `compact_waiter_has_wake_state` and the
+  carrier pointer KCFI entries on 6.6 before treating the insert as portable.
 - The A16 `6.12.23` delivery and carrier offsets remain image-derived and unmeasured.
 
 ## 6. Stage pipeline (as implemented)
