@@ -1577,7 +1577,11 @@ namespace ghostlock::support {
                 size_t keep_partial_objs = 0;
                 if (const char *k = getenv("GHOSTLOCK_LAB_KEEP_PARTIAL_SLABS")) {
                     const int n = atoi(k);
-                    if (n > 0 && n <= 16) {
+                    /* The freeze count must exceed the image's cpu_partial
+                     * (13 on 5.10, 24 on the sampled 6.1/6.6): the lever is
+                     * lab-only, so allow the larger counts the other families
+                     * need. */
+                    if (n > 0 && n <= 64) {
                         keep_partial_objs = static_cast<size_t>(n) * mm_objs_per_slab;
                     }
                 }
