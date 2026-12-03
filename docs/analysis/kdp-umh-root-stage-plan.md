@@ -464,6 +464,13 @@ upper-bound loop, not a guess:
    before the close, which is allowed. The close itself frees no order-3 pages (the exploit's own
    frees precede the drain), so the margin covers the residual.
 
+**Implemented 2026-12-03** in `prepare_kernel_page()`: batch 256, margin 8 (env
+`GHOSTLOCK_LAB_DRAIN_MARGIN`), cap 4,096 (env `_CAP`), a stop when a batch no longer lowers the
+total (the split/fallback regime), a 1,024-send fixed fallback when `/proc/buddyinfo` is
+unreadable, and `GHOSTLOCK_LAB_DRAIN_SENDS` kept as the exact-count lab override. The reclaim
+budget is raised to 16 sends, which must cover the residual margin before the reclaimed block is
+reached.
+
 What this does not cover: the target's buddy being in a different migratetype (same pageblock, so
 it should not, but that edge is unmeasured), and a kernel refill between the last read and the
 close (the margin absorbs it). Without any readable counter (pre-W1, or a ROM denying buddyinfo),
@@ -492,11 +499,11 @@ system-wide hot probe on the exploit run (known to reset the box).
   follow the engine setup promptly, and the product path needs two **cold, app-openable** nodes.
   The diting has one 0666 misc node (`/dev/ashmem`, hot); the A16 has none of the two this stage
   expects (`/dev/fuse` is 0600 root there). This is a product-path constraint, not a lab bug.
-- **Implement the drain sizing in the product path.** §5.2.2 defines it (read the order-3 total
-  from `/proc/buddyinfo` after W1, batch-drain until it is ≤ M, cap the loop; a fixed-K ladder
-  where the counter is unreadable). The code today has only the lab lever
-  `GHOSTLOCK_LAB_DRAIN_SENDS` (fixed K, env-gated); the default path has no drain, so delivery
-  only works in lab runs. This is the first implementation item on the delivery path.
+- **Drain sizing in the product path — implemented 2026-12-03** (§5.2.2): the batch/margin/cap
+  loop, the no-progress stop and the unreadable-counter fallback are in `prepare_kernel_page()`,
+  and the reclaim budget is 16. The remaining device validation is the fresh-boot series on the
+  diting and then the other rigs; a parity effect of the second skb's frag (the shifted 0x180
+  layout of the 64 KiB send's trailing frag) is unmeasured and may need one-frag sends.
 - **Derive the groom from the image.** The freeze count that drains the per-CPU partial list
   scales with `cpu_partial` (13 on 5.10, 24 on 6.1/6.6), and the direct-discard arm needs
   `nr_partial >= min_partial`; the fixed "14 partial slabs" is a diting number. Read/derive

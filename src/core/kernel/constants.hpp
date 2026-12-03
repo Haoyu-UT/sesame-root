@@ -24,7 +24,12 @@ namespace ghostlock::kernel {
 
     inline constexpr unsigned long ORDER3_SIZE = PAGE_SIZE << MM_ORDER;
     inline constexpr unsigned long SKB_SEND_SIZE = ORDER3_SIZE * 2;
-    inline constexpr unsigned SKB_RECLAIM_SENDS = 4;
+    /* The post-close reclaim budget: the residual order-3 entries left by the
+     * delivery drain (margin 8, plan §5.2.2) are consumed one frag per send
+     * before the reclaimed block is reached, so the budget must exceed the
+     * margin. 16 sends of 64 KiB also fit the reclaim socket's 1 MiB sndbuf
+     * (~15 accepted) and measured delivery used 16. */
+    inline constexpr unsigned SKB_RECLAIM_SENDS = 16;
     inline constexpr unsigned long FOPS_TABLE_OFF = FOPS_OFF;
     /* Offset of the skb frag page inside the send buffer. On this family the
      * AF_UNIX stream send splits the iovec as 0xE80 bytes of skb linear data
