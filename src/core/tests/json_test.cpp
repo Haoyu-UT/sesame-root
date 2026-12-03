@@ -5,6 +5,7 @@
 
 #include "profile/pipeline_check.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -133,9 +134,11 @@ namespace {
               char *release, size_t release_cap,
               ghostlock::json_profile::component_ids *ids = nullptr) {
         char err[256] = {};
+        const int rc = ghostlock::json_profile::parse(
+            document, out, release, release_cap, ids, err, sizeof(err));
 
-        return ghostlock::json_profile::parse(document, out, release, release_cap,
-                                             ids, err, sizeof(err));
+        if (rc != 0) std::fprintf(stderr, "parse refused: %s\n", err);
+        return rc;
     }
 
     bool expect_refusal(const std::string &document, const char *label) {
@@ -337,6 +340,85 @@ int32_t main(void) {
             other.execution.tcp_attempts != 3 ||
             other.execution.tcp_post_receive_hold_iterations != 100) {
             std::fprintf(stderr, "tcp decode wrong\n");
+            return 1;
+        }
+    }
+
+    /* The KDP-safe stage block. A complete block arms the stage (has_umh);
+     * a signed text_base_delta survives, and an unknown key inside the block
+     * is refused before any attack code runs. */
+    {
+        const char *kUmh = R"UMH(  "umh": {
+    "text_base_delta": -2013265920,
+    "exec_work": 25419320,
+    "work_func": 24,
+    "subprocess_info": {
+      "work": 0, "complete": 48, "path": 56, "argv": 64, "envp": 72,
+      "wait": 80, "init": 88, "cleanup": 96, "data": 104
+    },
+    "completion": { "done": 0, "wait": 8, "task_list": 16 },
+    "slide": { "getpid": 4096, "el0_svc_common": 8192 },
+    "host": {
+      "key_gc": {
+        "symbol": 123456,
+        "restorable": true,
+        "original": { "func": 0, "path": 65536 }
+      }
+    },
+    "carrier": {
+      "misc_list": 111, "uinput_misc": 222,
+      "simple_attr_write": 33, "simple_attr_read": 44,
+      "debugfs_u64_set": 55, "debugfs_u64_get": 66,
+      "default_llseek": 77,
+      "miscdevice_minor": 0, "miscdevice_fops": 16, "miscdevice_list": 24,
+      "simple_attr_set": 8, "simple_attr_data": 64, "simple_attr_fmt": 72,
+      "simple_attr_mutex": 80,
+      "fops_owner": 0, "fops_llseek": 8, "fops_read": 16, "fops_write": 24
+    }
+  }
+)UMH";
+
+        std::string with_umh(kDocument);
+        if (!replace_all(&with_umh, "\"timer\": null",
+                         std::string("\"timer\": null,\n") + kUmh)) {
+            std::fprintf(stderr, "the umh insertion did not apply\n");
+            return 1;
+        }
+        profile::kernel_offsets other = {};
+        char other_release[128] = {};
+        if (parse(with_umh, &other, other_release, sizeof(other_release)) != 0) {
+            std::fprintf(stderr, "the umh document did not decode\n");
+            return 1;
+        }
+        const profile::TargetProfile stage{other};
+        const profile::UmhFacts &f = stage.umh();
+
+        if (!stage.has_umh() || !stage.has_carrier()) {
+            std::fprintf(stderr, "a complete umh block did not arm the stage\n");
+            return 1;
+        }
+        if (!f.text_base_delta || *f.text_base_delta !=
+                INT64_C(-2013265920) ||
+            !f.exec_work || *f.exec_work != 25419320 ||
+            !f.work_func || *f.work_func != 24 ||
+            !f.sub_complete || *f.sub_complete != 48 ||
+            !f.sub_data || *f.sub_data != 104 ||
+            !f.comp_task_list || *f.comp_task_list != 16 ||
+            !f.slide.getpid || *f.slide.getpid != 4096 ||
+            !f.key_gc.symbol || *f.key_gc.symbol != 123456 ||
+            !f.key_gc.restorable || *f.key_gc.restorable != 1 ||
+            !f.key_gc.func || *f.key_gc.func != 0 ||
+            !f.key_gc.path || *f.key_gc.path != 65536 ||
+            !f.carrier.misc_list || *f.carrier.misc_list != 111 ||
+            !f.carrier.fops_write || *f.carrier.fops_write != 24) {
+            std::fprintf(stderr, "umh decode wrong\n");
+            return 1;
+        }
+
+        std::string bad_umh(with_umh);
+        if (!replace_all(&bad_umh, "\"work_func\": 24",
+                         "\"work_func\": 24, \"surprise\": 1") ||
+            !expect_refusal(bad_umh, "unknown umh key")) {
             return 1;
         }
     }
