@@ -569,11 +569,23 @@ per-boot: 65 blocks after a 4,096-send cap on one boot, 9,994 after 8,192 on ano
 delivered). Next tuning: reclaim budget vs drain residual, or the default 3 carrier attempts
 (the measurements used 1).
 
-**New downstream failure when delivery lands.** With the page delivered, the insert phase panicked
-the box with a CFI fatal exception in runs 4 and 5 (2/2; run 7 stopped before the insert by
-design). The same route on a foreign page does not trap. Prime suspect: the fake waiter/task word
-shape the 6.6 PI walk follows (`waiter_prio_word` / `compact_waiter_has_wake_state` on 6.6) or a
-carrier pointer whose KCFI type does not match. This is separate from delivery and is open.
+**New downstream failure when delivery lands — root-caused 2026-12-04.** With the page delivered,
+the insert *works* (`/proc/misc` head = the fake minor, e.g. 223), but opening the carrier node
+panics with `CFI failure at misc_open+0x11c (target: <misc_target>; expected type: 0x8f07ca55)`.
+Read from the running kernel: at `misc_open+0x114/0x11c` the code loads `x8 = file->f_op->open`
+(offset 0x68), loads the callee type id `ldur w16,[x8,#-4]`, and compares it with 0x8f07ca55; the
+check-site probe showed `x24 = f_op = <page>+0x820` (our carrier fops table) and
+`x8 = 0xffffff802a1e8c58` = the insert's own write target (the direct-map alias of `misc_list`),
+type id 0. A prepare-only run's page reads 0 at the open slot (`page+0x888`), so the insert's PI
+erase is what writes the target there: the fake pi node's parent is the value `&C.list = C+0x18`,
+and `__rb_change_child`'s collateral lands at `parent+0x10 = C+0x28 = page+0x888` — which is
+exactly `fops+0x68`, the `file_operations.open` slot, because the carrier places `C = fops+0x40`.
+So the insert's own collateral clobbers the fops table's (unused, zero) open slot with a kernel
+data pointer; the first open of the carrier node then calls that address and KCFI rejects it. On
+5.10 the same erase evidently does not take that store, which is why the diting engine worked.
+**Fix direction: break the `C = fops+0x40` relation** (e.g. place C at `fops+0x80`, or the fops
+table at an offset whose 0x68 slot is clear of `C+0x28` and of the route's other stores) so the
+collateral lands in an unused fops slot; then re-verify on 6.6 and re-test the diting.
 
 ### 5.3 Wrong or superseded — see §11
 
