@@ -1,528 +1,725 @@
 # KDP-era root stage — hijack a static work item, run the payload through the kernel's helper
 
 Level: **L** (attack-critical path: a new root stage, a new kernel-object hijack, profile/wire
-contract, new handoff). Status: **blocked on the write vehicle (2026-11-08 device test)** — the
-page-free `Value` write cannot store the host's `func` (a text pointer), and its collateral
-corrupts the argv/completion objects the stage builds. The KDP detection/refusal and the
-extractor `umh.*` facts are implemented (uncommitted); the QEMU mechanism gate passed on the two
-pointer forms, but it wrote memory with the gdbstub and did not exercise the route. The stage
-itself does not run; see §9. Supersedes the 2026-11-07 draft (page + forged `miscdevice` carrier +
-tracefs/Shizuku). Companion evidence:
-`external/github_error_reports/6.12.23-android16-5-abA165MUBS6CYL1-4k/` (the checks below were
-made against that report's `Image.raw`, A165MUBS6CYL1, with the extractor's
-kallsyms/disassembler). The phone-settled parts (perf slide, cross-uid pty, trigger work items,
-per-image layout and pointer-form facts; 2026-11-08) are stated as conclusions in §3–§5; the QEMU
-mechanism gate (both pointer forms, both layouts) is in §6, and the device refutation is §9.
+contract, new handoff).
 
-## 1. What was wrong with the 2026-11-07 draft, and what changed
+**Status (2026-12-03):** the stage is built; the carrier engine is proven in QEMU *and on the
+diting* (the insert lands, both carrier fds bind, and the engine's oracle reads back its marker).
+Page delivery is solved: the freed `mm_cachep` slab's buddy is pinned and the order-3 free lists
+emptied by draining K 64 KiB AF_UNIX messages before the leak close (K is per-boot state, not a
+kernel constant), and the payload fill's frag bias is 0 (the earlier 0xE80 setting double-shifted
+the page). The page-free host write remains refuted (its collateral lands in read-only text); the
+carrier is the only vehicle for the text `func` pointer — §5. The open items are the binder UMH
+trigger/helper marker, the profile's `original` values for the restore, cold and app-openable
+carrier nodes for the product path, and the A16 (unmeasured — QEMU cannot boot it past KDP).
+DirtyFrag is the second way.
 
-The draft's chain was *page → forged `miscdevice` + `simple_attr` carrier → arbitrary R/W → walk
-`system_unbound_wq` → forged `subprocess_info` → `call_usermodehelper_exec_work`*. Three costs
-were structural, not incidental:
+This document replaces the chronological 2026-11-07 → 2026-12-03 log. Wrong or superseded
+observations are gone; §11 keeps a short list of refuted ideas so they are not re-derived. The
+phone-settled facts are stated as conclusions; every QEMU gate is marked. Evidence records are in
+the private root repo (`external/port/…`); the A16 image facts are from
+`external/github_error_reports/6.12.23-android16-5-abA165MUBS6CYL1-4k/` (`Image.raw`, A165MUBS6CYL1).
 
-1. **It brought the payload page back.** The carrier's objects need *user-chosen bytes* (the device
-   `minor`, the `simple_attr` mutex, the command strings), which the futex route's page-free write
-   cannot deposit — it writes only mapped pointers or zero. The spray/leak was therefore
-   reintroduced with its measured failure classes (prepare rejection, post-spray wedge).
-2. **It required a shell context (Shizuku)** because the text slide came from a tracefs oracle the
-   app's uid cannot read. This is obsolete: the app already owns a **perf-based** kernel-address
-   leak (`attack::perf_find_task`), and the same samples carry the sampled **IP**, i.e. the text
-   slide, with no capability and no tracefs.
-3. **It needed an arbitrary *read* primitive** to walk the workqueue. That is what forced the
-   carrier in the first place.
+## 1. Goal and chain shape
 
-This revision removes all three. The stage now uses only the page-free futex write, the app's own
-perf samples, the app's own threads' `comm` strings and a pty, and a **static work item the kernel
-itself queues** — no page, no spray, no carrier, no workqueue walk.
+Deliver root on a KDP device without a credential write:
 
-## 2. Verified detection model (against the A16 image)
+1. **W1** — SELinux permissive via the page-free select route (device-proven).
+2. **Slide** — kernel text base from `PERF_SAMPLE_IP` samples (`exclude_user=1`), in the app uid
+   once SELinux is permissive.
+3. **Strings** — three worker threads carry the helper's `path`/`argv` strings in `task->comm`
+   (15 chars each); a fourth argument is zero. The script body travels through a pty.
+4. **Trigger** — a static kernel `work_struct` in `.data`/`.bss` is rewritten into a forged
+   `subprocess_info` whose `func` is the image's own `call_usermodehelper_exec_work` pointer form;
+   the kernel's own `queue_work()` then spawns the helper with `init_cred`.
+5. **Script** — the helper execs `/system/bin/sh -c '. /dev/pts/N'`; the app writes the root script
+   to `/dev/ptmx` and holds the slave open.
 
-- **KDP cannot be bypassed by any credential write.** `security_integrity_current` is called at the
-  top of every LSM dispatch (`security_bprm_check` @ `0x806ebba4` is the sample: `bl 0xe3b4c4`
-  before the hook loop). Its checks, from the disassembly at `0x80e3b4c4`:
-  - `kdp_enable` @ `0x818ea3b0` must be 1 (else return 0);
-  - for `cred == &init_cred_kdp` (@ `0x818e9018`) the LSM blob must equal `init_sec` (@ `0x818ea3b8`);
-  - every cred must then pass `[cred+0xc0] == current` (bp_task) and `[cred+0xc8]` == the task's
-    `mm->pgd` or `swapper_pg_dir`.
-  `init_cred_kdp`, `init_sec`, `kdp_enable` and `defex`'s features word (`0x818a187c`) are all inside
-  `__start_rodata..__end_rodata` (`0x81220000..0x8206d000`) — read-only after `mark_rodata_ro()`
-  and inside the range handed to RKP. `init_cred` (`0x82512b08`) is in `.data`, which is why W1p
-  still works; nothing in the KDP state is writable. Credential forging is closed on this build.
-- **KCFI is live.** Every indirect call is a type-hash-checked call (`ldur w16,[x8,#-4]; cmp
-  w16,hash; brk #0x8228`). A hijacked pointer must be a function with the exact prototype of its
-  call site. This is not an obstacle but a design constraint: `simple_attr_read/write` and
-  `default_llseek` are `file_operations`-shaped, and `call_usermodehelper_exec_work` is
-  `work_func_t`-shaped, which is why both are permissible; a cross-type call (e.g. pointing a
-  notifier at `call_usermodehelper_exec`) is not. **The stored pointer form is per image**: on
-  5.10 the kernel's own `call_usermodehelper_setup` stores `call_usermodehelper_exec_work.cfi_jt`
-  (a jump-table stub), while the sampled 6.1/6.12 builds store the plain symbol and expose no
-  `.cfi_jt` names. The stage must write exactly the value the image's setup stores — a plain
-  function address would fail the workqueue's type check on 5.10.
-- **DEFEX's features switch is not writable** (`defex_init_features` writes a `.ro_after_init`
-  word). The helper path is still usable: `task_defex_user_exec` is called *from*
-  `call_usermodehelper_exec` (`bl 0x737608`), and a work item that runs
-  `call_usermodehelper_exec_work` skips that function entirely. The *exec target* still has to be a
-  system binary; that is what the helper does.
-- **`CONFIG_STATIC_USERMODEHELPER_PATH=""`** (config of the image) disables every
-  `call_usermodehelper_setup()` caller — `modprobe_path`, `core_pattern`, `uevent_helper`,
-  `poweroff_cmd` are all dead. The forged-`subprocess_info` route is the only UMH route, because
-  the empty-path substitution lives in `setup`.
-- **The helper is KDP-legal.** `call_usermodehelper_exec_async` (`0x80f7a20`) calls
-  `prepare_kernel_cred(current)`/`commit_creds` and then `kernel_execve(path, argv, envp)`; the new
-  cred is created by the kernel's own KDP path and bound to the helper task. No cred is forged.
+Nothing in the chain forges a credential. The helper's `call_usermodehelper_exec_async` creates
+its credential with the kernel's own `prepare_kernel_cred(current)`/`commit_creds`, which is the
+KDP-blessed path.
 
-## 3. The three requirements, and how each is now met
+## 2. Detection model (verified against the A16 6.12.23 image)
 
-### 3.1 Text slide — perf, app-side
+### 2.1 KDP cannot be bypassed by any credential write
 
-`PERF_SAMPLE_IP` with `exclude_user=1` returns sampled kernel IPs. Evidence:
+`security_integrity_current` runs at the top of every LSM dispatch (sample: `security_bprm_check`
+@ `0x806ebba4`, `bl 0xe3b4c4` before the hook loop). A full audit (image kallsyms + BTF +
+disassembly; file offset = VA − `0xffffffc000000000`) gives one correction to the older model:
+**the check is `int (void)` — it takes no cred argument** and reads `current->cred`.
 
-- **The target already does this.** The A16 run log (report, `20261105-200244/log`, +8364 ms) shows
-  `perf task: 0xffffff8031e3ac80 (234/256, 238/256 votes)` — `perf_event_open` with kernel sampling
-  succeeded on the retail Samsung build, in the app's own process.
-- **The IP is delivered** (diting, 5.10.236, `perf_event_paranoid = -1`): samples read
-  `0xffffffd317c966d0` etc., a slid text address. The diting's runtime text base is
-  `0xffffffd317c00000` = link base `0xffffffc008000000` + slide `0x130fc00000`
-  (`0x987e × 2 MB`). With the extractor's symbol table, one IP identifies the base (the symbol
-  whose offset matches `ip mod 2 MB`), and the rest cross-check it.
-- If a device refuses kernel sampling, `sysctl_perf_event_paranoid` is a writable `.data` int
-  (A16: `0x824eb75c`, next to `sysctl_unprivileged_bpf_disabled`); one page-free **zero write**
-  lowers both. The stage tries perf first and only writes if refused. **SELinux, not perf, is the
-  gate**: while enforcing, `perf_event_open` returns `EACCES` even with `paranoid = -1`; it works
-  once W1 has made SELinux permissive — which is the stage's order anyway (the A16 log's
-  `perf task` line is emitted after W1).
-- **Validated end-to-end on the rig** (diting, app uid, permissive): sampled IPs resolve exactly
-  onto link-time symbols with a single 2 MB-aligned slide — `0xffffffd317d659b4` is
-  `__arm64_sys_getpid + 0`, `0xffffffd317c966d0` is `el0_svc_common + 0x50`,
-  `0xffffffd317c819d8` is `syscall_trace_enter + 0x1cc`. The same slide (`0x130fc00000`) also
-  falls out of two independent work-item pointers. One IP fixes the base; the rest cross-check.
+```c
+cur  = current;  cred = cur->cred;                 // SP_EL0; [cur+0x900]
+if (kdp_enable != 1) return 0;                     // 0x818ea3b0
+if (!(cred == &init_cred_kdp && cred->security == &init_sec))
+    if (is_kdp_invalid_cred_sp(cred, cred->security)) panic();
+if (cred->bp_task != cur) panic();                 // [cred+0xc0]
+if (cur->mm) {
+    if (cred->bp_pgd != swapper_pg_dir && cred->bp_pgd != cur->mm->pgd) printk(...);
+    if (cred->bp_task != cur) panic();
+    if (!(cur->preempt_count & 0x00ffff00)) {      // softirq/hardirq/NMI skip
+        if (cred->bp_pgd != swapper_pg_dir && cred->bp_pgd != cur->mm->pgd) panic();
+    }
+}
+return 0;
+```
 
-No tracefs, no Shizuku, no shell context.
+`is_kdp_invalid_cred_sp` requires each of `cred`, `cred+0xd8` (one past), `cred->security`,
+`security+0x20` (one past the 0x20-byte tsec) to lie in a page whose `struct page->slab_cache`
+equals `cred_jar_ro` (`0x28b2fd8`) or `tsec_jar` (`0x28b2fe0`), plus `tsec->bp_cred == cred`. The
+check returns only 0 or panics; every caller's fail-closed `cbnz` path is dead.
 
-### 3.2 Kernel strings at a known address — the app's own `comm`, and a pty
+Struct offsets confirmed: `cred` 0xb8 (security 0x80); `cred_kdp` 0xd8 (use_cnt 0xb8, bp_task
+0xc0, bp_pgd 0xc8, type 0xd0); `task_security_struct` 0x20 (bp_cred 0x18); `task_struct`
+(preempt_count 0x10, mm 0x688, real_cred 0x8f8, cred 0x900, comm 0x910).
 
-`kernel_execve` copies `path/argv/envp` from **kernel** memory (`count_strings_kernel` /
-`copy_strings_kernel`). The only kernel string a stock app can write is `task->comm`
-(`TASK_COMM_LEN` = 16, so 15 characters). That is enough:
+Bootstrap state is EL2-only: `bp_task`/`bp_pgd` are written through `_uh_call` (hint #0x22,
+`hvc #0`) by `kdp_init` (0x83000200), `kdp_cred_init` (0x83000202, creates the jar caches via
+`rkp_ro_alloc`), `copy_creds`/`commit_creds`/`override_creds` → `prepare_ro_creds` (0x83000205,
+fresh RO copy bound to `current`), and `kdp_assign_pgd`/`exec_mmap` (0x83000206). Samsung
+disabled upstream cred sharing: every clone, threads included, gets a private RO cred.
 
-| argument | string | thread |
+`init_cred_kdp`, `init_sec`, `kdp_enable` and DEFEX's features word (`0x818a187c`) sit inside
+`__start_rodata..__end_rodata` (`0x81220000..0x8206d000`) — read-only after `mark_rodata_ro()`
+and inside the range handed to RKP; nothing in the KDP state is writable. (`init_cred`,
+`0x82512b08`, is `.data`, but credential forging is closed on this build: the check binds every
+cred to the task and the jar pages.)
+
+The only structural gap is **outside** the checked object: `security_capable` checks
+`current->cred` and then hands the caller's cred argument to the hooks; `has_capability` passes
+`t->real_cred` (+0x8f8), `file_ns_capable` passes `file->f_cred`, and neither is checked. A
+pointer write to `task+0x8f8` is expressible by our write class and KDP-silent, but it buys only
+capability substitution (`__set_oom_adj`, binder priority, `%pK`/kallsyms CAP_SYSLOG) — **not uid
+0**, because every identity path reads `current_cred()` (`task->cred`). The one full bypass the
+write class could express is H2A (forgeable page predicate: write the jar values and a fake
+page's `slab_cache` word), open on whether the jar globals are EL1-writable; its fake cred needs
+arbitrary bytes — a page we control. So KDP is not the blocker; the page is.
+
+### 2.2 KCFI
+
+Every indirect call is a type-hash-checked call. A hijacked pointer must be the value the image's
+own code stores: `.cfi_jt` jump-table stubs on the sampled 5.10 builds, plain symbols on 6.1/6.12.
+The carrier's `file_operations` functions, `simple_attr_write`/`read`, `debugfs_u64_set`/`get`,
+`default_llseek` and the host `func` all follow this rule. Storing a raw `simple_attr_write`
+address panics (`CFI failure (target: simple_attr_write)`).
+
+### 2.3 DEFEX and the static usermodehelper path
+
+DEFEX's features word is `.ro_after_init` — not writable. The helper path remains usable:
+`task_defex_user_exec` is called *from* `call_usermodehelper_exec`, and a work item running
+`call_usermodehelper_exec_work` skips that function. The exec target still has to be a system
+binary, which is what the helper executes.
+
+`CONFIG_STATIC_USERMODEHELPER_PATH=""` (the A16 config) disables every
+`call_usermodehelper_setup()` caller — `modprobe_path`, `core_pattern`, `uevent_helper`,
+`poweroff_cmd` are dead. The forged-`subprocess_info` route is the only UMH route, because the
+empty-path substitution lives in `setup`.
+
+### 2.4 No userspace agent can flip SELinux
+
+The DirtyFrag init hook runs as `u:r:init:s0` and the UMH helper with `init_cred`; neither can
+set enforcing. AOSP `private/domain.te` has `neverallow * kernel:security setenforce;`, and
+`private/kernel.te` only carries `dontaudit kernel self:security setenforce;` (deliberately, to
+stop a kernel-spawned userspace process turning SELinux off). `su.te` is permissive only on
+`userdebug_or_eng`. W1 is strictly a kernel data write; no shortcut exists.
+
+## 3. The write class, and why the page-free route cannot build the stage
+
+The page-free `WriteMode::Value` shape is `{pc = value, right = 0, left = target}`. The rb-erase
+stores `value` at `target` **and** calls `__rb_change_child(node, child = target,
+parent = value & ~3)`, which writes the target pointer at `(value & ~3) + 16` (or `+8`, if the
+parent's left word matches). Every pointer-valued write therefore also writes the target address
+into the object the value points at.
+
+- `func` must be a text pointer. Its `+16` slot is read-only text → the route faults/hangs.
+  **Measured on the diting (2026-11-08):** the stage made its 12 data writes (argv, completion,
+  zero fields, `complete`, `path`, `argv`) and the `func` write never returned. This is the
+  blocker that refuted the page-free design; a clean route return is not the issue, the store
+  itself cannot be expressed.
+- `argv`/`complete`/`comm` collateral is repairable by write order and scratch padding, but that
+  does not help the text pointer.
+- No static work item already holds `func = call_usermodehelper_exec_work`:
+  `call_usermodehelper_setup` is its only initializer, and with the empty static path every call
+  frees its object without queueing the work.
+- The page-free route remains correct for **zero or mapped-pointer values into writable data**
+  (W1's `selinux_state` write, anchors, scratch). It cannot store arbitrary bytes.
+
+Consequence: the stage needs an arbitrary-byte write, and the only one in hand is the page-based
+miscdevice/`simple_attr` carrier. The page came back by necessity, not by preference.
+
+### 3.1 What is page-dependent and what is not (measured 2026-12-02)
+
+The page-free route's own store (W1) is the `[7]` erase of the **stack** waiter's tree entry. The
+lock's page supplies only a known, writable address; its contents matter only for the walk's
+safety (`[6]`'s `BUG_ON` reads `lock->waiters.rb_leftmost`, `[9]` reads `lock->owner`) and for the
+page waiter's pi node, which **only the carrier insert uses** (`[11]`).
+
+- W1's SELinux verify proves the *write*, not page delivery: a page that was never reclaimed can
+  verify as long as its foreign `leftmost` is benign.
+- With an anchor (a zeroed `.bss` lock), W1 needs no page at all. Without one, the spray is still
+  needed, but only for the leaked address/value source; the payload need not be delivered.
+- The carrier insert is the only consumer of the page's **contents**. Its delivery (SLUB
+  discarding the freed mm slab) is the prerequisite for anything downstream.
+
+This is recorded in the code at `src/core/route/select_stack_route.cpp:468-481` and
+`src/core/support/util.cpp:1040-1056`.
+
+## 4. The carrier: a persistent arbitrary 8-byte kernel R/W engine
+
+One delivered page and one page-coupled route write (the insert) buy two file descriptors that
+are an arbitrary 8-byte kernel read/write engine. After the insert the route is never used again:
+every host write, every readback, the self-test and the list restore are 2–3 file syscalls. This
+is the design's leverage — pay the page lottery once, not once per field.
+
+### 4.1 Page layout and protocol
+
+The skb frag carries the whole order-3 block (32 KiB, user bytes from `0xE80`); the carrier
+itself lives in the page's first 4 KiB, at `0x800..0x960` (`support/decls.hpp`:
+`kCarrierPageOff/Fops/COff/DOff = 0x800/0x820/0x860/0x8e0`), clear of the route's fake lock
+(page+0), page waiter (page+0x300) and fake task (page+0x400).
+
+Two forged objects overlay `struct miscdevice` and `struct simple_attr`:
+`minor` +0, `set` +8, `fops` +0x10, `list` +0x18, `data` +0x40, `fmt` +0x48 (`"%llx\n"`),
+`mutex` +0x50. C is the controller, D the data controller. The fake fops table is at 0x820:
+`{owner 0, llseek default_llseek, read simple_attr_read, write simple_attr_write}` (the `write`
+offset is 0x18 on 5.10 and 0x20 on 6.12, where `fop_flags` shifts the table). On 5.10 all five
+function pointers must be the `.cfi_jt` forms.
+
+Initial fills: `C.data = &C.minor` (a write to C zeroes C's get/minor), `D.data = &C.data`
+(a write to D retargets C.data), `C.list.next = &D.list`, `D.list.next = uinput_misc.list`.
+
+Sequence:
+
+1. Insert C at the head of `misc_list` with one route write: `misc_list.next = &C.list`.
+2. Open the primary node → `fdC` binds C; `write(fdC, "0")` zeroes C.minor.
+3. Open the **second** node → `fdD` binds D; the pair zeroes D.minor, so the real device owning
+   each minor is not shadowed. Both nodes must be **cold** (nothing ambient opens their minors —
+   §4.2); on the diting the measured pair is `/dev/uinput` (223) + `/dev/fuse` (229), and
+   `/dev/ashmem` (127) is unusable because ambient ashmem gets are constant there.
+4. `misc_list.next = &D.list` (C leaves the list) and `C.get = debugfs_u64_get`.
+5. Write: `fdD write <target>` sets `C.data`; `fdC write <value>` calls
+   `debugfs_u64_set(target, value)`.
+6. Read: `fdD write <address>`; `lseek(fdC, 0)`; `read(fdC)` returns `*(u64 *)address`
+   (`simple_attr_read` + `debugfs_u64_get`, formatted by the page's `%llx\n`). A read of an
+   unmapped address faults — reads are for known-mapped targets.
+
+### 4.2 The two-fd protocol requires distinct minors (fixed)
+
+`misc_open` returns the first minor match. Two opens of the same node both bind C: the D
+indirection never happens, the write lands on C.get, and the read calls the marker (`CFI failure
+(target: 0x1122…)`). The stage requires two major-10 nodes with distinct minors
+(`probe_carrier_nodes()`, `CarrierPagePlan.second_minor`) and opens `fd_d` on the second path; it
+fails closed when only one node exists. The isolated QEMU protocol test with C=127/D=223 passed:
+get-enable ok, arbitrary write, read-back `got=0x1122334455667788 ORACLE-OK`.
+
+**Both nodes must also be cold (2026-12-03).** The overlay's offsets put `simple_attr.get` and
+`miscdevice.minor` on the same word (both +0 in the diting's carrier facts; a property of this
+overlay, not of a kernel family), so a fake node placed on a minor that ambient code opens is
+bound by that open, and an ambient `read()` calls the minor value as a function pointer — an
+instant panic with `panic_on_oops=1`. Measured on the diting ROM: C.minor=127 (`/dev/ashmem`, opened constantly)
+panics within 1–3 s of a landed insert; C.minor=300 leaves the box running for the whole parked
+window. D's `get` is never fixed either, so its minor must be cold too (a FUSE daemon opening
+`/dev/fuse` reads a D-bound fd). The QEMU protocol test's 127/223 pair was `mknod`-ed in a guest
+with no ambient misc traffic, so it stands as a protocol test only, not as a node choice. The
+cold pair is per ROM: the diting's uinput 223 + fuse 229 work (lab lever
+`GHOSTLOCK_LAB_CARRIER_NODES=/dev/uinput:/dev/fuse`); ashmem 127, tun 200, loop-control 237,
+hw_random 183 and rfkill 242 are the other nodes present. A product path also needs the two cold
+nodes to be openable by the app uid — an open product constraint on the diting (only ashmem is
+0666) and the A16 (no ashmem, fuse 0600 root).
+
+### 4.3 The insert vehicle: parking shape + the page waiter's pi erase
+
+The route's compact branch can stamp either the **stack** waiter's tree entry (the W1 shape) or a
+childless **parking** tree entry with the payload moved to the page waiter's pi node. For the
+carrier insert the parking shape is the vehicle (`GHOSTLOCK_LAB_TREE_PARK`, gated to the
+page-forced route so W1 keeps its stamp):
+
+- The stack tree entry is all-zero; `[7]`'s erase takes case 1 with no children, `parent = 0`,
+  and writes `lock->waiters.rb_node = NULL` — it clears the lock's tree instead of leaving a
+  stale root pointing at the erased node.
+- The re-enqueue installs the stack waiter at the root; `[9]` reads `lock->owner =
+  fake_task|1`; `[11]` takes the top-waiter branch and runs
+  `rt_mutex_dequeue_pi(fake_task, page_waiter)`, whose pi-node erase stores `&C.list` at
+  `misc_list.next`.
+
+**Proven with an injected page (QEMU, 2026-12-02).** The payload page was written at the leaked
+base through the gdbstub (bypassing only the delivery), then the parking route ran. The store
+landed, and the parent's `open("/dev/ashmem")` walked into the fake miscdevice and bound the fake
+fops — the first run ever to reach the carrier's `write(2)` path. This is the reference driver's
+shape; the earlier "Build N" pi-payload shape that wrote nothing is not it.
+
+The page-content dependency is exact: the `[11]` erase needs the page's `owner` word to equal
+`fake_task|1` and its pi node to carry the stamp. On the measured foreign page `owner` was zero,
+so `[9]` returned early and the insert stored nothing — a miss. (A foreign page whose `owner`
+word is a stray non-NULL pointer can still stray at `[10]`'s `get_task_struct()`; that is another
+reason to make delivery reliable rather than rely on miss luck.) A page that is ours at the walk
+is enough for the insert; the open re-reads the same page, so it must stay ours (the reclaim
+socket holds it).
+
+Carrier pages arm the page waiter at prio 0. With the parking shape the `[7]` erase leaves the
+tree empty, so `rt_mutex_enqueue` caches the requeued stack waiter as `rb_leftmost`, `waiter ==
+rt_mutex_top_waiter(lock)` holds at `[11]`, and branch 1 runs
+`rt_mutex_dequeue_pi(fake_task, prerequeue_top_waiter)` — `prerequeue_top_waiter` is the page
+waiter captured before `[7]`, so this is the pi-node erase that stores `&C.list`. The prio-0
+arming is what kept the older tree-payload stamp from re-hanging the walk: there, `rb_next()` of
+the stamped node is the stored value, so `rb_leftmost` would become `&C.list` and branch 1 would
+enqueue the carrier page as an `rt_mutex_waiter`. Every other route keeps `FAKE_WAITER_PRIO`.
+
+### 4.4 Insert hygiene
+
+- **Skip both post-route PI disarms for the insert child** (`GHOSTLOCK_LAB_SKIP_DISARM`,
+  armed only around the insert's `parked_write`; W1 keeps its own). A second walk over the stale
+  stamped waiter is a hazard after the store; field runs showed it can zero the head before the
+  open. The insert runs in a forked child that parks forever, never joined or killed, so the
+  waiter's kernel stack stays valid.
+- **One insert per boot after a landed insert.** The head points into the carrier page; any later
+  misc open on that boot walks it. Reboot between device runs.
+- **Keep the reclaim fd open** until both carrier fds are closed; closing it frees the page under
+  them.
+
+### 4.5 Oracles
+
+- **Pre-open delivery oracle: `/proc/misc`.** After a clean insert the head must be C's minor
+  before any carrier fd is opened (`carrier_head_minor()`). With the parking shape a miss stores
+  nothing, so the read is safe and a miss is retryable. `/proc/misc` is readable once W1 has made
+  SELinux permissive (verified on the diting: the `proc_misc` AVC logs `permissive=1` and the read
+  succeeds). If the file is unreadable (enforcing lab boots) or its head already equals C's minor,
+  the gate is skipped and the get-enable discriminator remains.
+- **Engine self-test after the fds:** write a unique marker to the anchor scratch and read it back,
+  or read `selinux_state` and check the expected bytes. A real-device miss cannot return the
+  marker or the expected static bytes. Do not flip `selinux_state` as the test: the value must be
+  the crafted word (`0x100` on 6.6+, `0x200` below), and the pipeline's W1 has already zeroed
+  enforcing, so the readback has no signal by then.
+- **A pass forbids any further insert.** A failed test is a stop, not a retry: the test cannot
+  distinguish "insert missed" from "insert landed, object malformed", and a second insert on a
+  landed one double-links the list.
+
+### 4.6 The UMH host (written through the engine)
+
+A static `work_struct` in `.data`/`.bss` is the `subprocess_info` host: the workqueue passes the
+work item itself to its `func`, and `_exec_work` takes `sub_info = work` (work at offset 0). The
+carrier lifts the page-free route's pointer-or-zero limit: every field, integer included, can be
+written and restored exactly, and the originals are recorded so the restore is exact. Offsets are
+per image (BTF; fail closed):
+
+| field | A16 6.12 (0x60 shape) | required |
 |---|---|---|
-| `path` | `/system/bin/sh` (14) | thread A |
-| `argv[0]` | `/system/bin/sh` | thread A |
-| `argv[1]` | `-c` | thread B |
-| `argv[2]` | `. /dev/pts/<N>` (≤15 for N ≤ 9999) | thread C |
-| `argv[3]` | `0` | (anchor is zero) |
+| `work.func` | 0x18 | image's `_exec_work` pointer form |
+| `complete` | 0x20 | forged completion in the anchor (non-NULL; else `kfree()` of a static) |
+| `path` | 0x28 | thread A's `comm` |
+| `argv` | 0x30 | argv array in the anchor |
+| `envp` | 0x38 | 0 |
+| `wait` | 0x40 | 0 (`UMH_NO_WAIT`) |
+| `init` | 0x48 | 0 (called with a CFI check otherwise) |
+| `cleanup` | 0x50 | 0 |
+| `data` | 0x58 | untouched |
 
-The **script body** travels through a pty: the app opens `/dev/ptmx`, writes the root script to the
-master and holds it open; the helper's `sh` sources it with `. /dev/pts/<N>`. The script ends with
-`exit 0`, so no EOF/close dance is needed. Verified on the rig (`ptytest4`):
+The 6.1/5.10 shape is 0x70 with `complete` at 0x30. The forged completion (`done`/`lock` zero,
+`task_list.next = task_list.prev = &completion + 0x10`) makes `complete()` a no-op on an empty,
+self-pointing swait list. Write `func` **last**, so an already-queued work cannot run a
+half-built `subprocess_info`.
 
-- the command runs in a helper-shaped context (no fds, empty environment, argv as above);
-- the sourced script ran and wrote its log and marker;
-- `/dev/pts` is the **same devpts superblock** in init's, the app's and the shell's mount
-  namespaces (`0:17`, `shared:3` / `master:3`; duchamp `0:18`), so the helper resolves the app's pty.
-- **Cross-uid verified too** (`ptytest5`): the app created `/dev/pts/1` (mode 0600, owned by the
-  app uid) and a **root** shell in init's context sourced it with
-  `env -i /system/bin/sh -c '. /dev/pts/1'`; the script ran (`ok` marker). Root reaches the
-  app-owned slave through DAC override, and SELinux is permissive after W1.
+Host candidates (A16 offsets; device verdicts from kprobes on the diting, app uid, 2026-11-08):
 
-Each thread learns its own `task_struct` with the existing `perf_find_task()` (device-proven; the
-comm address is `task + task.comm` from the profile). No page, no spray.
+| host | trigger | device verdict |
+|---|---|---|
+| `key_gc_work` 0x825f9f30 | `add_key` + `keyctl(REVOKE)` → `key_schedule_gc` → `schedule_work` | **verified**, the exact work ran 3×; key syscalls may be seccomp-filtered |
+| `binder_deferred_work` 0x826631b8 | open+close `/dev/binderfs/binder` → `binder_release` → `binder_defer_work` | **verified**, plain syscalls; only unrestorable-tail host |
+| `netstamp_work` 0x82668610 | `setsockopt(SO_TIMESTAMP)` 0→1 | enable path hit, work did not run — do not rely on it |
+| `bio_dirty_work` 0x826023f8 | async/`O_DIRECT` reads | did not fire on f2fs |
 
-### 3.3 A trigger that runs `call_usermodehelper_exec_work` — hijack a static work item
+Order: `key_gc_work` if the app's seccomp allows key syscalls (a device diagnostic decides),
+`binder` otherwise. The app watches the script's first marker and falls back. A per-image
+predicate gates the choice: every overwritten field's original must be zero or an image pointer
+for the page-free restore; through the engine the restore is exact and this is a wiring check,
+not a hard limit.
 
-Every kernel `work_struct` in `.data`/`.bss` is a candidate *subprocess_info host*: the workqueue
-passes the work item itself to its `func`, and `_exec_work` takes `sub_info = work` (work is at
-offset 0). So overwriting a static work item's `func` with the image's own
-`call_usermodehelper_exec_work` pointer form and its `sub_info` tail makes the kernel's own
-`queue_work()` trigger spawn the helper.
+## 5. Page delivery — current state (2026-12-03)
 
-The host must satisfy one constraint: **every field we write must be a mapped pointer or zero**,
-because the page-free route can write only those two values. From `call_usermodehelper_setup` and
-`_exec_async`/`_exec_work` (A16 disassembly; **the offsets are per image** — the 6.1 build's
-`subprocess_info` is 0x70 with `complete` at 0x30, and the 5.10 build shares that shape, so BTF
-derivation is mandatory):
+**Scope.** Everything measured here is on the diting `5.10.236` image: a QEMU guest with `-smp 8`
+(the geometry that matches the device — 960 B objects, 34 per slab, order 3, `cpu_partial` 13,
+`min_partial` 5) and `nokaslr` for the lab, and the diting device for the end-to-end runs. The
+mechanism is core mm — an empty slab's discard, buddy coalescing, and order-3 frag allocation —
+which the 5.x GKI kernels share; the *depths and sizes* below are per-image and per-boot state,
+not kernel constants. The reference's different geometry (1280 B objects, 25 per slab) does not
+transfer. The A16 `6.12.23` is **unmeasured** for delivery — KDP panics under QEMU before
+userspace and its carrier facts are image-derived only — so it is neither closed nor open.
 
-| offset (A16 6.12) | field | required | writable by route? |
-|---|---|---|---|
-| 0x00 | `work.data/entry` | kernel-owned | untouched |
-| 0x18 | `work.func` | the image's own `call_usermodehelper_exec_work` pointer form (plain or `.cfi_jt`) | pointer ✓ |
-| 0x20 | `complete` | forged completion in the anchor (non-NULL, else `kfree()` of a static) | pointer ✓ |
-| 0x28 | `path` | `comm` of thread A | pointer ✓ |
-| 0x30 | `argv` | argv array in the anchor | pointer ✓ |
-| 0x38 | `envp` | 0 | zero ✓ |
-| 0x40 | `wait` | 0 (`UMH_NO_WAIT`) | zero ✓ |
-| 0x48 | `init` | 0 (called with a CFI check otherwise) | zero ✓ |
-| 0x50 | `cleanup` | 0 | zero ✓ |
-| 0x58 | `data` | untouched (only `init`/`cleanup` read it) | — |
+### 5.1 What delivery requires
 
-The `complete` field is load-bearing: on any failure path `_exec_work`/`_exec_async` do
-`xchg(&sub_info->complete, NULL); if (comp) complete(comp); else {cleanup; kfree(sub_info);}`, and
-`kfree()` on a static object panics. A forged completion in the anchor (`done`=0, `lock`=0,
-`wait.task_list.next` = `wait.task_list.prev` = **`&completion + 0x10`**, the `task_list` offset
-from BTF) makes `complete()` a no-op on an empty, self-pointing swait list.
+- The route leaks an `mm_struct` address and the payload must be written into the page at that
+  address. The skb frag (or pipe page) allocates from the buddy, so the freed `mm_cachep` slab
+  must first be **discarded** to the buddy; `mm_struct` has no shrinker.
+- The discard is `__slab_free`'s direct arm: slab empty, `frozen=0`, on the node partial list and
+  `n->nr_partial >= s->min_partial` at the last free. Measured working in the QEMU guest once
+  every memfd was valid (the earlier "frozen, never discards" observations were a lab artifact:
+  the guest's `RLIMIT_NOFILE` is 1024, so runs with >1,021 children had invalid memfds and the
+  later closes were no-ops; `setrlimit` fixes it).
+- The frag allocation must return the block whose head is the leaked slab base. The page it
+  returns is the block head; a page inside a larger block is not reached by an order-3 request.
 
-Host/trigger candidates (addresses from the A16 image; all are `.data`). The device verdicts
-come from kprobes on the diting with the actions run as the app uid (2026-11-08):
+### 5.2 What stands — the two failures and the recipe
 
-| host | trigger an app can cause | tail the hijack clobbers | restore | device verdict |
-|---|---|---|---|---|
-| `key_gc_work` `0x825f9f30` | `add_key` then `keyctl(REVOKE)` → `key_schedule_gc(now)` → `schedule_work` | `key_type_dead.name` (pointer) only | full on 6.12 **and 6.1** | **verified**: the exact work item ran 3×; `add_key`/`keyctl` may be seccomp-filtered (open) |
-| `binder_deferred_work` `0x826631b8` | open + close `/dev/binderfs/binder` → `binder_release` → `binder_defer_work` → `queue_work(system_wq, …)` | `trace_event_fields_binder_ioctl[]` (pointers + ints) | 6.12: all but `+0x30`; 6.1: several int fields | **verified**: the exact work item ran, plain syscalls, no seccomp risk; the only unrestorable-tail host |
-| `netstamp_work` `0x82668610` | `setsockopt(SO_TIMESTAMP)` → `net_enable_timestamp` (0→1) | `xps_map_mutex` (owner, wait_list self-pointers), `dev_addr_sem` | full | enable path hit (`wanted=0`), but the work did **not** run in the tests — unconfirmed, do not rely on it |
-| `bio_dirty_work` `0x826023f8` | async/`O_DIRECT` reads → `bio_check_pages_dirty` defer | `bio_slab_lock`/`elv_list` area | full | trigger did not fire on f2fs; not usable there |
+**(a) The discarded block merged upward in every measured run.** After the discard, the target's
+physical order-3 buddy was free, so the pair merged and the target page (the lower half) became
+the head of an **order-4** free block: `page_type = 0xffffff7f` (PageBuddy) and `private = 4`
+(`private` is at +0x28; the +0x20 word is the slab `freelist`; `PG_buddy` is a `page_type` bit at
++0x30, not a `flags` bit on 5.10). `/proc/buddyinfo` across the close reads −1 at order 3 and +1
+at order 4. The order-3 free lists are deep — ~1,400 blocks in the fresh guest, ~700–1,300 on the
+diting depending on the boot — so an order-3 frag request never walks up to the merged order-4
+block. Even a block that stays order 3 can be inserted at the list *tail* (`buddy_merge_likely()`),
+so a partial drain does not help.
 
-Recommended order: **`key_gc_work` first** (cleanest tail on every sampled image) if the app's
-seccomp allows key syscalls — a device diagnostic decides; **binder otherwise** (deterministic,
-seccomp-safe, restore every field whose original is a pointer or zero and accept the int slots).
-The app watches the script's first marker and falls back.
+**(b) The frag shift was double-applied, and that alone sank every landed page.** The AF_UNIX
+send puts the first 0xE80 bytes in the skb linear data and the frag gets `user[0xE80..]`
+(`hl=0xE80 dl=0x8000 mpo=3`). The payload layout already encodes that shift
+(`payload_base = base - 0xE80`, `LOCK_OFF = 0xE80`, and the pipe vehicle reads
+`skb_buf() + 0xE80`), so `chunk_bias` must stay **0**. Setting `SKB_FRAG_BIAS = 0xE80` shifted the
+delivered page a second time: the fake lock landed at page+0xE80, page 0 stayed zero, `[9]` read
+`owner = 0` and stored nothing. `SKB_FRAG_BIAS` is 0; the tcp layout keeps its own 0xE80 at the
+call site.
 
-A per-image predicate must gate the choice: a host is usable only when every field the hijack
-overwrites has an original that is zero or a mapped pointer (the route's write set), and the
-`func` value must be the image's own `call_usermodehelper_exec_work` form.
+**The recipe.** Drain the order-3 free lists with K 64 KiB AF_UNIX messages immediately before the
+leak close, holding the frags in the sockets; then the leak close, then the payload send. The
+drain pins the target's buddy (no merge) and empties the list, so the close's block is among the
+first frags the payload send allocates. Measured with the lab's `pin` pattern (QEMU, same
+geometry): K=0/300/700 miss (at 300/700 the target stays order 3 but sits at the tail of the
+remaining list), K=1,400/1,500/1,600/2,000 deliver **5/5**, with the payload bytes visible at the
+leaked slab VA. On the diting, K=1,024–2,048 gives page-watch hits and the insert head equal to
+the carrier minor. **K is the order-3 free count at that moment, measured per boot (700–1,400
+here); it is not a kernel constant** — the lab reads `/proc/buddyinfo` and the product must
+overshoot. The lab instrument is `/tmp/qn2/vlab.c` (probes `discard_slab`,
+`__alloc_pages_nodemask` entry/return, `alloc_skb_with_frags`, `__mmdrop`, `put_cpu_partial`,
+`unfreeze_partials`); the device run needs `/dev/kmsg` for logging (the `/data` log does not
+survive a panic reset).
 
-## 4. Design
+**(c) The carrier engine works on the device (2026-12-03).** With the drain, the real slide and a
+cold node pair, the stage's trace shows `postroute inserted=1`, `/proc/misc` head = the fake C
+minor, both fds open, the get-enable writes land, and the oracle write/read returns
+`0x9e3779b97f4a7c15`. The full stage then writes the binder UMH work item through the engine and
+fires the trigger (`umh stage: binder trigger`); the helper marker did not appear within the
+~100 ms wait and the profile has no `original` binder values, so the restore logged "original
+unknown; not restored". The carrier is no longer the blocker; helper delivery and the restore
+data are.
 
-**Stage U (replaces W2+W3; W1 unchanged).**
+**(d) A landed insert exposes a hot-minor hazard.** The overlay puts `simple_attr.get` on the
+same word as `miscdevice.minor` (both +0 in the diting's carrier facts), so while the fake C is
+at the head of `misc_list`, an ambient open of that same minor binds the fake fops and an ambient
+`read()` calls the minor value (e.g. `0x7f`) as a function pointer.
+On this ROM `panic_on_oops=1`, so that is an immediate panic. Measured: C.minor=127 (`/dev/ashmem`,
+opened constantly here) panics within 1–3 s of the insert; C.minor=300 leaves the box running for
+the whole parked window and `misc_list` stays walkable. D's `get` is never fixed, so a D-bound
+ambient read (a FUSE daemon opening `/dev/fuse`) is fatal too. The fake nodes must therefore sit on
+minors that no ambient code opens, and both must be chosen per ROM — on this diting the measured
+cold pair is `/dev/uinput` (223) and `/dev/fuse` (229) (ashmem 127 is hot; tun 200, loop-control
+237, hw_random 183, rfkill 242 also exist). This is a per-ROM/ambient-traffic property, not a
+kernel-family one.
 
-1. **W1** — SELinux permissive, page-free select route (unchanged, device-proven).
-2. **Slide** — perf sample (IP) with `exclude_user=1`. The refusal seen while enforcing is SELinux
-   (cleared by W1); if the call is still refused afterwards, the kernel paranoid check is the
-   cause and one zero write to `sysctl_perf_event_paranoid` lowers it. Derive the 2 MB-aligned
-   text base from one IP and the profile's symbol offsets; cross-check with the rest.
-3. **Strings** — three worker threads (`prctl(PR_SET_NAME)`) with the comm strings above; each
-   learns its own task address via `perf_find_task()` and publishes `task + task.comm`.
-4. **Anchor** — in the profile's page-free scratch window: the argv array (3 pointers + zero) and
-   the forged completion (`done`/`lock` zero, two self-pointers into `task_list`). 5 route writes.
-5. **Hijack the host** — write `complete`/`path`/`argv` (+`envp`/`wait`/`init`/`cleanup` where the
-   host's original is not zero), and **`func` last**, in the image's own pointer form (plain or
-   `.cfi_jt`), so a work that is already queued cannot run a half-built `subprocess_info`.
-   4–8 route writes.
-6. **Trigger** — open and close `/dev/binderfs/binder` (fallback `/dev/binder`; a `dup`+`close` of
-   the app's existing binder fd also trips `binder_flush`), or the chosen host's trigger. The
-   workqueue calls `_exec_work(host)`, which spawns `call_usermodehelper_exec_async` with init
-   creds and `kernel_execve("/system/bin/sh", {"…/sh", "-c", ". /dev/pts/N"}, NULL)`.
-7. **Script** — the app writes the root script to the pty (the helper sources it): log redirect,
-   payload staging, the prior-art **DEFEX bind mount** over a dormant whitelisted system binary,
-   `ksud late-load`, `KernelSU ready`, SELinux restore, and a terminal marker the app polls.
-8. **Restore** — after the marker, restore the host's tail and `func` (every original that is a
-   pointer or zero), close the pty, and leave the anchor. The helper's own exec is a system
-   binary; the payload exec is the only DEFEX-sensitive step.
+### 5.2.1 Cross-kernel probe (2026-12-03), and what is per-phone
 
-Nothing in the chain writes a credential, a page, a heap object, or the protected rodata range.
+Measured with the rigs' own timer tool to gain a temporary root, then `/proc/slabinfo` +
+`/proc/pagetypeinfo` (the latters are 0440 root:log; an app cannot read them even with SELinux
+permissive, because the DAC group is `log`, not the app's — only `/proc/buddyinfo`, 0444, is
+SELinux-gated and therefore readable by the app after W1):
 
-## 5. Parameters the extractor must emit (per image, fail closed)
+| device | kernel | `mm_struct` obj | objs/slab | order | `cpu_partial` | `min_partial` | unmovable order-3 free (sample) |
+|---|---|---|---|---|---|---|---|
+| diting | 5.10.236 | 960 | 34 | 3 | 13 | 5 | 30–67 at one sample; 700–1,400 earlier on the same device |
+| POCO duchamp | 6.1.138 | 1024 | 32 | 3 | 24 | 5 | 92 |
+| OnePlus 13T (PKX110) | 6.6.66 | 1280 | 25 | 3 | 24 | 5 | 254 |
 
-- `kdp = 1` (from `CONFIG_KDP` or `security_integrity_current`) — the app must refuse the
-  credential route and offer this stage only when KDP is present.
-- `umh.text_base` — the image's **real `_text` link base** (`0xffffffc008000000` on 5.10/6.1,
-  `0xffffffc080000000` on the A16). `KIMAGE_TEXT_BASE` is only the placeholder that cancels in
-  `data_alias()`; text pointers need `text_base + offset + slide`. **Emitted as
-  `umh.text_base_delta`**, the signed difference from the native's compiled `KIMAGE_TEXT_BASE`
-  (an absolute arm64 VA does not fit HOCON's signed integer on every reader); the native computes
-  `real_base = KIMAGE_TEXT_BASE + delta`.
-- `umh.exec_work` — the pointer form the image's own `call_usermodehelper_setup` stores: the plain
-  `call_usermodehelper_exec_work` symbol (6.1/6.12) or its `.cfi_jt` stub (5.10). Derived by
-  disassembling the setup and matching an `adrp` + accumulated `add` materialization of either
-  candidate; emitted as an image offset. The sampler found the 5.10 stub only after the adder was
-  taught to accumulate the compiler's split `add #0xe18; add #0x20`.
+- **Order 3 on all three sampled GKI kernels** (5.10, 6.1, 6.6); no order-4 observed. The order
+  is derived per boot; the code's order-3 shape covers these three. If the derived order is not 3,
+  the current reclaim is not valid (one order-3 frag covers half a larger slab, and the object's
+  half must be built for and reached by a split) — do not run the order-3 layout on it.
+- **The drain depth is per-boot state, not per-phone.** The 5.10 rig alone swung between ~1,400
+  and ~30 within a day; 6.1/6.6 sampled at 92/254. A fixed K must overshoot the observed range;
+  the app's only readable gauge is `buddyinfo`'s per-order total (movable-dominated), a coarse
+  over-approximation.
+- **`cpu_partial` is per-image too** (13 on 5.10, 24 on 6.1/6.6): the number of partial-slab
+  freezes that drains the per-CPU list — the groom's "14 slabs" — is not a constant either. The
+  groom must size from the image's `cpu_partial`/`min_partial`, not from the diting's numbers.
+- The A16 `6.12.23` remains unmeasured (QEMU cannot boot it past KDP); the SLUB rule keeps an
+  `mm_struct` of these sizes at order 3, but nothing on that image has been measured.
+
+### 5.2.2 Sizing the drain without a per-type oracle
+
+There is no static safe K: the requirement is the unmovable order-3 free-list depth (and, for a
+partial drain, the target buddy's LIFO position), which is per-boot state. But the app can still
+bound it after W1: the unmovable count is ≤ the **total** order-3 count, and `/proc/buddyinfo`
+(0444; SELinux blocks it while enforcing, and W1 makes SELinux permissive) is readable by the app
+— verified on the diting as uid 2000 with `setenforce 0`. So the drain can run as an
+upper-bound loop, not a guess:
+
+1. Read the order-3 total (sum over zone lines of `/proc/buddyinfo`).
+2. Send a batch (256 × 64 KiB; ~64–80 KiB of charged socket memory per send). The drain consumes the
+   unmovable entries first (GFP_KERNEL) and then falls back to movable/reclaimable entries and to
+   higher-order splits; driving the *total* down therefore also consumes non-unmovable entries —
+   the price of the coarse oracle.
+3. Re-read; repeat until the order-3 total ≤ M (a small margin, e.g. 8–16, chosen ≤ the payload
+   send's frag count). At that point the unmovable list is ≤ M, so the target's buddy is pinned and
+   the residual list at the close is ≤ M frags. Cap the loop (e.g. 4,096 sends ≈ 16 sockets,
+   ~260–300 MiB charged) so the memory spike is bounded.
+4. Then the leak close, then the payload send — no syscalls in that window; the final read is
+   before the close, which is allowed. The close itself frees no order-3 pages (the exploit's own
+   frees precede the drain), so the margin covers the residual.
+
+What this does not cover: the target's buddy being in a different migratetype (same pageblock, so
+it should not, but that edge is unmeasured), and a kernel refill between the last read and the
+close (the margin absorbs it). Without any readable counter (pre-W1, or a ROM denying buddyinfo),
+only a probabilistic cap remains: a retry ladder K=1024→2048→4096 across attempts, releasing the
+previous drain after a miss (a miss is safe; only a *landed* insert poisons the boot). Measured
+maxima were ~1,400 (fresh 5.10 guest/diting) and 92/254 (POCO/OnePlus), so a 4,096 cap covers ~3×
+the worst measured but is a probability, not a bound. Any K here is in **order-3 free blocks**
+(32 KiB = 8 pages each), ~one per 64 KiB send; if the derived slab order is not 3 this sizing does
+not apply (one frag covers half a larger slab).
+
+### 5.3 Wrong or superseded — see §11
+
+The delivery-specific refuted items are in §11: `SKB_FRAG_BIAS = 0xE80` (double shift), the 0/222
+sweeps read as an allocator/vehicle verdict (they had no drain and the double bias), the
+keep-the-buddy-live/gdbstub variants (superseded by the drain), the "A16 closed at app uid" claim
+(unmeasured), and reading the free-list depths as kernel constants (per-boot state). Do not arm a
+system-wide hot probe on the exploit run (known to reset the box).
+
+### 5.4 Open items on the delivery/stage path
+
+- The binder UMH trigger does not produce the helper marker within the stage's ~100 ms wait:
+  decide whether the trigger path, the written work fields or the wait duration is at fault.
+- The profile carries no `original` values for the binder work item; the restore is currently a
+  no-op. Supply them (the extractor side) before the stage can be considered clean.
+- A landed insert leaves the fake nodes reachable until the list is restored; the restore must
+  follow the engine setup promptly, and the product path needs two **cold, app-openable** nodes.
+  The diting has one 0666 misc node (`/dev/ashmem`, hot); the A16 has none of the two this stage
+  expects (`/dev/fuse` is 0600 root there). This is a product-path constraint, not a lab bug.
+- **Implement the drain sizing in the product path.** §5.2.2 defines it (read the order-3 total
+  from `/proc/buddyinfo` after W1, batch-drain until it is ≤ M, cap the loop; a fixed-K ladder
+  where the counter is unreadable). The code today has only the lab lever
+  `GHOSTLOCK_LAB_DRAIN_SENDS` (fixed K, env-gated); the default path has no drain, so delivery
+  only works in lab runs. This is the first implementation item on the delivery path.
+- **Derive the groom from the image.** The freeze count that drains the per-CPU partial list
+  scales with `cpu_partial` (13 on 5.10, 24 on 6.1/6.6), and the direct-discard arm needs
+  `nr_partial >= min_partial`; the fixed "14 partial slabs" is a diting number. Read/derive
+  `cpu_partial`/`min_partial` (root-side today; profile facts otherwise) instead of hard-coding.
+- The A16 `6.12.23` delivery and carrier offsets remain image-derived and unmeasured.
+
+## 6. Stage pipeline (as implemented)
+
+1. **W1** — page-free select route (anchor; 15 attempts; device-proven). The carrier insert
+   forces the page route, so W1 and the insert use different lock sources.
+2. **Slide** — perf sample vote; one exact IP fixes the 2 MB-aligned base, the rest cross-check.
+   (The 2 MB tie bug that voted a twin base is fixed; verified against `/proc/kallsyms` on the
+   same boot.) Refusal while enforcing is SELinux, cleared by W1; if the kernel paranoid check
+   still refuses, one zero write to `sysctl_perf_event_paranoid` lowers it.
+3. **Strings** — three threads, `prctl(PR_SET_NAME)`, each learns its `task_struct` via
+   `perf_find_task()` and publishes `task + task.comm`. A pty supplies the script.
+4. **Carrier bring-up** (bounded retry, `GHOSTLOCK_LAB_CARRIER_ATTEMPTS`, default 3):
+   prepare the page (leak + fill C/D/fops/fmt/mutex + the insert stamp), **drain the order-3
+   free lists to the sizing line of §5.2.2 before the leak close** (today a fixed env K in the
+   lab lever; the product sizing is an implementation item, §5.4), run the parked insert
+   (page-forced route, tree park, disarms skipped), read `/proc/misc`, open fdC/fdD on the two
+   cold nodes, get-enable, marker self-test.
+5. **Host writes** — zeros first (`envp`, `wait`, `init`, `cleanup`), the completion link,
+   `path`/argv pointers, the argv array; read each back; `func` last; read it back.
+6. **Trigger** — the chosen host's trigger; wait for the script's first marker.
+7. **Script** — log redirect, payload staging, the DEFEX bind mount over a dormant whitelisted
+   system binary, `ksud late-load`, `KernelSU ready`, SELinux restore, terminal marker.
+8. **Restore** — `misc_list.next` back to the real node **through the engine** (not a second
+   route write), restore the host tail and `func`, close the carrier fds, keep the reclaim socket
+   until then, leave the parked child.
+
+The older `src/core/session/umh_stage.{h,cpp}` (page plan + workqueue walk) is superseded as a
+design but kept as the encoder reference; do not delete it without the operator. The
+`WriteMode::Value` addition in `src/core/memory/payload_builder.{h,cpp}` remains the W1/insert
+write vehicle.
+
+Lab levers (all env-gated, never product paths): `GHOSTLOCK_LAB_SKIP_W1`,
+`GHOSTLOCK_LAB_UMH_INSERT_ONLY`, `GHOSTLOCK_LAB_SHM_VERDICT`, `GHOSTLOCK_LAB_SKIP_DISARM`,
+`GHOSTLOCK_LAB_TREE_PARK`, `GHOSTLOCK_LAB_PARK_COMM`, `GHOSTLOCK_LAB_PI_PAYLOAD`,
+`GHOSTLOCK_LAB_PAGE_PRIO_NORMAL`, `GHOSTLOCK_LAB_CARRIER_ATTEMPTS`,
+`GHOSTLOCK_LAB_PREPARE_SLABS`, `GHOSTLOCK_LAB_MM_PARTIALS`, `GHOSTLOCK_LAB_LEAK_FIRST`,
+`GHOSTLOCK_LAB_LEAK_EARLY`, `GHOSTLOCK_LAB_RECLAIM_SENDS`, `GHOSTLOCK_LAB_NO_SHAPING`,
+`GHOSTLOCK_LAB_PIPE_PAGES`, `GHOSTLOCK_LAB_MM_REUSE`, `GHOSTLOCK_LAB_PAGE_WATCH`,
+`GHOSTLOCK_LAB_WATCH_ONLY`, `GHOSTLOCK_LAB_DRAIN_SENDS`, `GHOSTLOCK_LAB_DRAIN_REPORT`,
+`GHOSTLOCK_LAB_CARRIER_TRACE`, `GHOSTLOCK_LAB_ENGINE_TRACE`, `GHOSTLOCK_LAB_CARRIER_NODES`,
+`GHOSTLOCK_LAB_FAKE_MINOR`, `GHOSTLOCK_LAB_FAKE_SECOND_MINOR`,
+`GHOSTLOCK_LAB_STOP_AT=head|open|get|oracle|postroute`, `GHOSTLOCK_LAB_INSERT_STOP`.
+
+## 7. Extractor facts (per image, fail closed)
+
+- `kdp = 1` (from `CONFIG_KDP` or `security_integrity_current`) — refuse the credential route and
+  offer this stage only when KDP is present.
+- `umh.text_base` — the real `_text` link base (`0xffffffc008000000` on 5.10/6.1,
+  `0xffffffc080000000` on the A16), emitted as `umh.text_base_delta` (HOCON cannot carry a full
+  arm64 VA on every reader); the native computes `KIMAGE_TEXT_BASE + delta`.
+- `umh.exec_work` — the pointer form the image's own `call_usermodehelper_setup` stores (plain
+  6.1/6.12; `.cfi_jt` 5.10), derived by disassembling the setup's `adrp` + split `add`.
 - `umh.subprocess_info` — `work`/`complete`/`path`/`argv`/`envp`/`wait`/`init`/`cleanup`/`data`
-  offsets from the image's BTF (randomized per build; the 6.12 shape is 0x60, the 6.1/5.10 shape
-  is 0x70), plus the `completion`/`swait_queue_head` offsets (`task_list` at 0x10 on both sampled
-  shapes). A target image must supply BTF (fail closed otherwise); the BTF-less diting test gate
-  may use the measured 0x70 template, labelled `5.10-template` in the fact header.
-- `umh.host.<trigger>` — the host symbol **image offset** and the original qwords of the tail the
-  hijack overwrites (`func`, `complete`, `path`, `argv`, `envp`, `wait`, `init`, `cleanup`), as
-  image offsets (zero stays zero). A field whose original is neither zero nor an image pointer is
-  omitted and the host is marked `restorable = 0`: the page-free route can rewrite only mapped
-  pointers or zero. On the A16 `key_gc` is fully restorable, `binder` is partial; on the diting
-  `key_gc`/`binder` are partial and `netstamp`/`bio_dirty` are clean.
-- `task.comm` (exists), `sysctl_perf_event_paranoid` (optional), the page-free scratch window.
+  from BTF (0x60 on 6.12, 0x70 on 6.1/5.10) plus the `completion`/`swait_queue_head` offsets
+  (`task_list` 0x10 on both sampled shapes). No BTF → disable the stage; the diting test gate may
+  use the measured 0x70 template, labelled `5.10-template`.
+- `umh.host.<trigger>` — the host symbol offset and the originals of the overwritten tail.
+- Carrier: `misc_list`, `uinput_misc`, `simple_attr_write`, `simple_attr_read`,
+  `debugfs_u64_get`, `debugfs_u64_set`, `default_llseek` (image offsets); the `miscdevice`,
+  `simple_attr`, `file_operations` field offsets; the carrier page plan. The device minor is a
+  **runtime** fact (the stage probes `/dev` for two major-10 nodes with distinct, **cold** minors
+  — see §4.2), not a profile fact. App-openability of both nodes is an open product constraint on
+  the diting (only `/dev/ashmem` is 0666, and it is hot) and on the A16 (no ashmem; fuse 0600).
+- `task.comm`, `sysctl_perf_event_paranoid` (optional), the page-free scratch window.
 - A missing symbol or layout disables the stage at profile load; no defaults. `--umh` forces the
-  block on a non-KDP image **for test-profile generation only** (the QEMU/device stage gates);
-  the default emission remains `kdp = 1`-gated so every existing profile stays byte-identical.
+  block on a non-KDP image for test-profile generation only; the default emission stays
+  `kdp = 1`-gated so every existing profile is byte-identical.
 
-## 6. Gates (in order)
+## 8. Gates
 
-*Prerequisites settled on hardware 2026-11-08*: perf
-delivers the slide in the app uid, an app-created pty is sourceable by root, and binder/key-GC
-trigger the exact work items from the app uid. The stage itself (hijack → helper) is not built.
+0. **Host — done (2026-11-08).** Detector, `umh` emission, BTF layouts, the `.cfi_jt` and plain
+   forms, profile keys, the app's refusal of `kdp = 1` before the native starts.
+1. **QEMU mechanism — passed (2026-11-08).** The A16 image cannot boot under QEMU (KDP panics
+   before userspace in `prepare_ro_creds`), so the gate ran on a 6.12.23 GKI image and the diting
+   5.10.236. `key_gc_work` hijack → `key_schedule_gc` → `_exec_work` → `kernel_execve` with
+   kernel-memory strings; the forged completion took `complete()`; the guests reached `DONE`.
+   The host wrote with the gdbstub, not the route.
+2. **QEMU carrier — passed (2026-11-08, `external/port/kdp-carrier-qemu/`).** Both images stored
+   a text pointer through the carrier, read it back, walked `prev` from `uinput_misc.list` to the
+   real head and restored `misc_list.next` bit-for-bit. Diting: minor 127, `.cfi_jt` stubs,
+   `0xffffffc00983de38` = `call_usermodehelper_exec_work.cfi_jt`. Myron 6.12: minor 229, plain,
+   `0xffffffc0800f6744`.
+3. **QEMU insert vehicle — passed (2026-12-02).** With the payload page injected at the leaked
+   base, the parking route's `[11]` pi erase stored `&C.list` at `misc_list.next`, and the
+   parent's open bound the fake fops. This is the first carrier `write(2)` path ever reached.
+   (The earlier QEMU shape-matrix conclusions were measured on a foreign page and are void; see
+   §11.)
+4. **Device carrier — passed (2026-12-03).** With the drain, the real slide and a cold node pair:
+   the insert landed (`/proc/misc` head = the fake minor), both fds bound, and the engine oracle
+   read back its marker. The full stage also wrote the binder UMH work item and fired the trigger.
+   Remaining on this gate: the helper marker (not observed within the stage's wait) and the
+   profile's `original` binder values for the restore.
+5. **A16 (KDP)** — a supervised run with a test unit; the only place the Samsung detection stack
+   is exercised. **Unmeasured, not closed:** delivery is core-mm and has not been run on the A16
+   (QEMU cannot boot it past KDP), and its carrier-node availability is an open product-path
+   question.
 
-0. **Host — done (2026-11-08).** The extractor emits `kdp = 1` (config, else
-   `security_integrity_current`) and, on a KDP image, the `umh` block; every non-KDP profile is
-   byte-identical. Unit tests cover the detection, the layout/fact emission and the kdp/umh
-   profile keys (app side). The app refuses a `kdp = 1` profile before the native starts (direct
-   and Shizuku paths). The 5.10 `.cfi_jt` form and the 0x70 template derive on the diting image;
-   the 6.12 plain form and the 0x60 BTF layout derive on the A16 and the sampled 6.12.23 GKI.
-1. **QEMU — mechanism passed (2026-11-08).** The A16 image **cannot boot under QEMU**: KDP is
-   live before userspace and its secure-service call in `prepare_ro_creds` panics
-   (`KDP Call failed`) with no easy bypass, so the original "A16 under QEMU" formulation is
-   impossible. The gate was run on two real images instead: a 6.12.23 GKI image with the A16's
-   shape (plain `_exec_work`, `subprocess_info` 0x60) and the diting 5.10.236 image (`.cfi_jt`,
-   0x70). In both, `key_gc_work` was hijacked, `key_schedule_gc` queued it, the workqueue ran
-   `_exec_work` → `_exec_async` → `kernel_execve` with kernel-memory `path`/`argv`, the forged
-   completion took `complete()` without a fault, and the helper wrote `STAGE-OK`; the guests
-   reached `DONE` and powered off cleanly. Host-side gdbstub writes played the route; the app's
-   own page-free writes remain device-proven, not QEMU-proven.
-2. **diting (5.10.236, no KDP)** — a stage-only build that hijacks the diting's host, triggers it,
-   and runs the root script through `_exec_work`. The kernel half of this gate now passes under
-   QEMU; this device run is still needed for the **app-side** integration: the perf slide in the
-   native's process, the `comm` strings, the pty delivery, the page-free route writes, and the
-   handoff. (Refuse the credential stage when the profile says `kdp=0`.)
-3. **A16 (KDP)** — one supervised run when a test unit exists: the full chain, KDP/DEFEX observed.
-   The QEMU run cannot substitute for this; it is the only place the Samsung detection stack is
-   exercised.
+## 9. Risks / open questions
 
-## 7. Risks / open questions
+- **Delivery probability and drain sizing.** The drain recipe delivered 5/5 in the lab and on the
+  diting, but K must cover the order-3 free depth at that moment (700–1,400 blocks measured
+  across boots, and it moves with system activity); the product must overshoot rather than reuse
+  a stale number. The A16 has no delivery measurement.
+- **The insert is one-shot per boot.** A landed insert leaves `misc_list` pointing into the
+  carrier page; a second insert double-links, and any later misc open walks it. The parking shape
+  makes a miss a no-op, and `/proc/misc` gates the open, but the landed state is terminal for the
+  boot.
+- **Ambient opens of the fake nodes' minors.** A landed insert binds ambient opens of the fake
+  nodes' minors; the fake `get` word overlaps the minor, so an ambient read on a hot minor is a
+  panic under `panic_on_oops=1` (measured on 127). Choose cold minors per ROM and restore the
+  list promptly after the engine setup (§4.2, §5.2d).
+- **The carrier page must stay ours through the open and the engine's lifetime.** The reclaim
+  socket holds it; closing it before the fds/engine is done frees the page under them.
+- **Host collateral.** The host tail is live static data (tracepoint fields, a static mutex, a
+  `key_type` name). Restore immediately after the marker; the script is idempotent, and `func`
+  is written last.
+- **DEFEX variance.** The helper execs a system binary; the payload exec from `/data` still needs
+  the bind mount over a whitelisted, dormant binary.
+- **Preparation side effects.** The long-standing preparation failure classes remain: prepare
+  rejection (the page-acceptance predicate), the post-spray wedge (at least largely the
+  272-child reap loop — skipping the reap let preparation complete repeatedly), and a
+  post-spray route freeze that `wake_on_pulse` (a timerfd the consumer arms after the pulse)
+  closes. The delivery sweeps use one fresh boot per series and 8 attempts per boot to survive
+  them; some device-lost cells in the sweeps are this class, not the insert.
+- **Probe perturbation.** A probe inside `rt_mutex_adjust_prio_chain` or on the route's futex
+  syscalls perturbs the walk; trace-armed runs are diagnostics, not rate measurements. Use the
+  light `misc_open` kit or the `/proc/misc` gate.
+- **No test unit.** The Samsung half stays blocked on hardware.
 
-- **Host collateral.** The tail writes land in live static data (tracepoint fields, a static mutex,
-  or a `key_type` name). All are restorable in the plan, but the window is real; choose the trigger
-  per device and restore immediately after the marker.
-- **Trigger availability.** `key_gc_work` depends on key syscalls surviving the app's seccomp
-  (device-proven at the uid/kernel level, seccomp still open); binder is deterministic and
-  seccomp-safe but has the worst tail; `netstamp_work`'s enable path fires but the work did not run
-  in the tests (unconfirmed); `bio_dirty_work` did not fire on f2fs. The app should try a clean
-  host first and fall back to binder, watching for the script's marker.
-- **Repeated triggers.** Until `func` is restored, any further queue of the host spawns another
-  root shell. Restore immediately after the first marker; the script itself is idempotent.
-- **DEFEX variance.** The helper execs a system binary, so the safeplace rule should not fire; the
-  payload exec from `/data` still needs the prior-art bind mount, whose target must be whitelisted
-  and dormant on this build.
-- **`complete` maturity.** The forged completion is a kernel `swait_queue_head`; it is only ever
-  `complete()`d (never waited on). QEMU 2026-11-08: both layouts take the path without a fault and
-  the guests survive to `DONE`; the device run still has to confirm it under the real workqueue
-  load.
-- **No test unit.** The Samsung half stays blocked on hardware; the host and QEMU gates need none,
-  and the diting gate only needs the diting.
+## 10. Alternatives examined and closed
 
-## 8. What this replaces, and what it keeps
+- **Credential writes / KDP logic bypass.** Audit in §2.1: no logic bypass; cred jar pages are
+  hypervisor-RO (an A17 port on the same generation reports EL1 cred writes dropped). The Mobile
+  Hacking Lab A17 port (same generation, CVE-2026-43499) reached the same conclusion and also
+  went the forged-workqueue/usermodehelper route.
+- **`real_cred` confused deputy.** A KDP-silent pointer write (`task+0x8f8`), but only
+  capability substitution, not uid 0; `copy_creds`/`prepare_creds` read `cred` (+0x900), so it
+  cannot launder a forged cred into a blessed one.
+- **Timer route (CVE-2026-98260).** Present on the A16 (6.12.23 < 6.12.112), and it *can* write
+  `task+0x8f8`. Its `kmem` page/object tracking is tracefs, root-only → not an unprivileged leak.
+  Its fake stage points `task->cred` at a socket page → the child's first hooked syscall
+  dispatches KDP on the fake cred. W1 is already page-free, so the timer's zero write is
+  redundant.
+- **2026 CVE survey.** No turnkey app-reachable value+address write. AF_UNIX `oob_skb` UAF
+  (CVE-2026-23394/-53361) is the same coupled-store class as the PI route (`V` must itself be a
+  writable kernel address). Bad Epoll (CVE-2026-46242) ends in `f_op->poll`/stack pivot, blocked
+  by CFI + PAC; its fdinfo AAR is a read. Mali Valhall UAFs + PhantomMap (CVE-2026-7476/-7477/
+  -5729/-12285/-12387/-0001; DDK r54p1 is in range) is the only full primitive — arbitrary
+  physical R/W via `kbase_mmu_insert_pages`, data-only, and would remove the carrier entirely,
+  but it is research-scale with no public trigger for the 2026 CVEs. Dead by config:
+  kTLS (no `tls.ko`), espintcp, PAGEMAP_SCAN, binderfs/binder-netlink, HID pidff,
+  signal/exec/futex/perf, MTK display/PCIe (System privilege), SCTP, nf_tables/L2TP/Bluetooth
+  (userns/CAP_NET_ADMIN), io_uring/keyring (seccomp). Details:
+  `external/port/oracle-survey-2026-11-15/read-primitive-research.md` (updated for 2026).
+- **DirtyFrag (CVE-2026-43284), the second way.** Adopted 2026-11-08; bypasses KDP and the write
+  vehicle entirely (page cache → init's credentials → root daemon). Static gates pass on the A16
+  `6.12.23` (`skb_splice_from_iter` present); end-to-end proven on the diting. Separate plan:
+  `docs/analysis/dirtyfrag-samsung-second-route-plan.md`. It does not replace this stage — the
+  KDP/UMH stage is the module-free first way and needs no page-cache hook — and it remains the
+  held second way (page delivery is no longer the reason: it is proven on the diting; the KDP
+  stage's own open items are listed in §5.4).
+- **Watchpoint as a delivery oracle.** A kernel-space hardware breakpoint needs `CAP_SYS_ADMIN`
+  (`hw_breakpoint_parse` returns `EPERM` before the paranoid check; arm64 also refuses per-task
+  kernel breakpoints), so it is a root-only lab instrument. The unprivileged stage cannot use it;
+  the `/proc/misc` gate is the usable oracle.
 
-The uncommitted `src/core/session/umh_stage.{h,cpp}` (page plan, `misc`/`simple_attr` carrier,
-`inject()` with the pool-worklist walk) is superseded. Its pure encoders and tests are still useful
-as reference; the page plan and the workqueue walk are not. Do not delete without the operator.
+## 11. Refuted / do not re-derive
 
-**Kept:** the uncommitted `WriteMode::Value` addition in `src/core/memory/payload_builder.{h,cpp}`
-(and its fixed-vector test) is the new stage's write vehicle — the page-free route can write an
-arbitrary mapped pointer at an arbitrary target with it, which is exactly what the host hijack
-needs. Do not revert it with the page work.
+- **Page-free `func` write** — the `Value` collateral lands in RO text; measured hang on 12
+  successful data writes (2026-11-08). The carrier is required.
+- **Two opens of the same node** — both bind C; distinct minors are mandatory.
+- **Raw fops symbols** — CFI failure; use `.cfi_jt` on 5.10.
+- **The QEMU shape-matrix conclusions** ("parking removes the crash, the pi erase is never
+  reached") — measured on a foreign page; void. With an injected page the `[11]` pi erase does
+  store `&C.list`.
+- **`misc_list` zeroing / `0x22` as a deterministic clobber** — a foreign page's contents, not a
+  writer in the requeue/disarm window. The disarm is still skipped for the insert child, but it
+  is not the operative blocker.
+- **CPU pinning as the discard/delivery gap** — single-CPU and CPU-spread free tests gave the
+  same discard behaviour; the gap was the order-4 merge and the page shift, not CPU affinity.
+- **Small/medium sprays** — 204 killed and 2,210 killed both miss; only the 2,000-kill dominance
+  test produced discards.
+- **Nested fetchargs on a hot symbol** (`own=+0x18(+0x38(%x0))` on `rb_erase`) — the fetch runs on
+  every hit in every context; reset the box in ~2 s. Hot-site fetchargs must be single-level and
+  inside a valid object.
+- **TCG for the full route** — the Kernelsnitch scan freezes/crashes the guest; `-icount` is too
+  slow. The gdbstub remains the crafted-state instrument.
+- **A kernel-space watchpoint as an app-uid oracle** — EPERM without `CAP_SYS_ADMIN`.
+- **`SKB_FRAG_BIAS = 0xE80`** — double-shifts a layout that already encodes the frag offset
+  (`payload_base = base - 0xE80`, `LOCK_OFF = 0xE80`); keep 0. It made every landed page miss
+  `[9]` (owner read as 0), which is why the wall looked like a delivery problem.
+- **"The 0/222 sweeps show the vehicle/allocator cannot deliver."** Those runs had no drain and
+  the double bias; the wall was the order-4 merge plus the page shift. Do not re-derive from that
+  table.
+- **Keep-the-buddy-live variants** (anchor clone before the target close, biasing which slabs stay
+  partial, a gdbstub buddy-list inspection). Superseded by the drain; none was ever observed to
+  work on this image.
+- **Leaving the fake nodes on any minor / reusing a previously written number.** A landed insert
+  binds ambient opens of the fake nodes' minors; a hot minor panics the box (measured, 127). Both
+  nodes must be cold for the ROM, not just distinct.
+- **"The A16 is closed at app uid on this mechanism."** Unmeasured, not closed: delivery is
+  core-mm and QEMU cannot boot the A16 past KDP; its node availability is a separate open item.
+- **Flipping SELinux from the init hook / UMH helper** — `neverallow * kernel:security setenforce`.
 
-## 9. Refuted on the diting (2026-11-08): the page-free host write
+## 12. Evidence
 
-The first device run of the stage (diting 5.10.236, a forced `--umh` profile, W1 verified) wrote
-the argv entries, the forged completion, the four zero fields, `complete`, `path` and `argv` — 12
-successful route writes — and then the `func` write (the runtime
-`call_usermodehelper_exec_work.cfi_jt`, a text address) never returned. No helper marker; the run
-died. The device stayed up. The cause is not KDP; it is the write vehicle.
+Private-root-repo records (conclusions in this doc; the directories are the raw evidence):
 
-`WriteMode::Value`'s layout is `{pc = value, right = 0, left = target}`. The rb-erase stores
-`value` at `target` (the intended write) **and** calls
-`__rb_change_child(node, child = target, parent = value & ~3)`, which writes the **target pointer**
-at `(value & ~3) + 16` (the parent's child slot; `+8` when the parent's left word matches the
-node). Every pointer-valued write therefore also writes the target address into the object the
-value points at:
+- `external/port/kdp-carrier-qemu/` — 2026-11-08 two-object carrier gate, both images.
+- `external/port/kdp-carrier-diting-2026-11-08/` — device phase, parked walk, spray/wedge work.
+- `external/port/kdp-carrier-insert-2026-12-01/` — device inserts, the slide fix, the watchpoint
+  probe (`watchpoint-probe/`), the SLUB/free-order experiments.
+- `external/port/oracle-survey-2026-11-15/read-primitive-research.md` — read-primitive and 2026
+  CVE survey.
+- `external/github_error_reports/6.12.23-android16-5-abA165MUBS6CYL1-4k/` — the A16 image report
+  the detection model was derived from.
 
-- `func` (text) → the collateral lands in read-only text: the route faults/hangs. This is the
-  blocker.
-- host `argv` (the scratch array) → the collateral at `argv+16` overwrites `argv[2]` with the host
-  field address; the command pointer is lost.
-- host `complete` (the scratch completion) → the collateral at `completion+16` overwrites
-  `task_list.next` with the host field address; `complete()` then walks a corrupted list.
-- comm pointers → the collateral at `task+comm+16` writes a task field (the 16-byte comm string
-  itself survives).
-- scratch values → the collateral is in scratch; safe only if every value's `+16` slot is padding.
-
-The argv/completion corruptions are fixable by write order and scratch layout (rewrite the damaged
-slots after the host pointer writes, pad every value's `+16`). The text `func` is not: the value
-must be a text address, and its `+16` is read-only text. The same applies to any other text
-pointer the stage would store (the KCFI stub, a restore value in text). The QEMU gate did not
-catch this because it wrote the host with the gdbstub, not through the route.
-
-There is no static work item whose `func` is already `call_usermodehelper_exec_work`:
-`call_usermodehelper_setup` is the only initializer, and with
-`CONFIG_STATIC_USERMODEHELPER_PATH=""` every call frees its object without queueing the work.
-The remaining paths are (a) a **page-based arbitrary-byte write** for `func` — the forged
-miscdevice/`simple_attr` carrier (not the credential copy; see §10) can carry one, at the cost of
-the page and its failure classes; (b) a different KDP-legal root path (none known: every
-kernel-spawns-user path also needs a text pointer); or (c) a different write primitive not in
-hand. Until one is chosen, the stage is blocked on construction, not on KDP.
-
-## 10. The page carrier (2026-11-08 decision: go with (a))
-
-**Correction first:** the page's credential-copy region is not an arbitrary-byte copy primitive.
-`fill_profile_cred_copy` builds a *fake cred* at `CRED_COPY_OFF` and `payload_write_layout` names
-that same region `credential_fops` for the page carrier's fake file operations; nothing copies the
-page bytes to the target. The page-based way to store a text pointer is the **forged
-miscdevice/`simple_attr` carrier** — the mechanism the 2026-11-07 draft built (`src/core/session/
-umh_stage.{h,cpp}`, superseded as a plan but still the encoder reference).
-
-**Carrier semantics (one page, one route write, then ordinary `write(2)`/`read(2)`).** The
-single-object form (a `data` field pointing at itself) can be **retargeted only once**; the
-working construction is the draft's two-object pair (`src/core/session/umh_stage.cpp`):
-
-- Place two forged objects C (controller) and D (data) in the payload page, each overlaid as
-  `struct miscdevice` and `struct simple_attr`: `minor` 0x00, `set` 0x08 = `debugfs_u64_set`,
-  `fops` 0x10, `list` 0x18, `data` 0x40, `fmt` 0x48 = a page `"%llx\n"`, `mutex` 0x50 zero.
-  C.data = `&C.minor` (so the first write zeroes C's minor/get), D.data = `&C.data` (so a write
-  to D retargets C.data), C.list.next = `&D.list`, D.list.next = `uinput_misc.list`.
-- A fake `file_operations` table in the page: `owner = 0`, `llseek = default_llseek`,
-  `read = simple_attr_read`, `write = simple_attr_write`, at the image's offsets.
-- Insert C at the head of `misc_list` with one page-free **Value** write:
-  `target = data_alias(misc_list)`, `value = &C.list` (the collateral lands at `C + 0x28`, inside
-  our page).
-- Open the char node whose minor C carries — `/dev/ashmem` (0666, diting, minor 127) or
-  `/dev/fuse` (A16, minor 229; the node is 0600 root there, so the unit needs a different
-  app-openable major-10 node). `fdC` binds C; `write(fdC, "0")` zeroes C's minor; `fdD` then
-  binds D; the pair zeroes D's minor too, so the real device is not shadowed. Then
-  `misc_list.next = &D.list` (C leaves the list) and `C.get = debugfs_u64_get`.
-- **Write**: `fdD write <target>` (sets C.data) then `fdC write <value>`
-  (`debugfs_u64_set(target, value)`). **Read**: `fdD write <address>`, `lseek(fdC, 0)`,
-  `read(fdC)` (`debugfs_u64_get(address)`, formatted by `%llx\n`).
-- **Head recovery and cleanup**: walk `prev` (node + 8) backward from `uinput_misc.list` until
-  the node whose prev is `&misc_list` — that is the true head H; `D.list.next = H` makes the
-  chain whole again, and the final `misc_list.next = H` restores the pre-insert value exactly.
-  The forward chain is briefly short (H..uinput's predecessor) during the walk only.
-- The stage uses the carrier for the host `func`/`path`/`argv`/`complete`/zero fields, the argv
-  array and completion words in the anchor scratch, and the restores. W1 stays page-free. The
-  page is the one `prepare_good_kernel_page` produces for the `misc_list` insertion; the carrier
-  objects are filled in `prepare_skb_payload` at a reserved plan that does not overlap the
-  route's fake lock/waiter/task. The insertion write itself stays on the route's Value mode.
-
-**Facts the extractor must add to `umh` (fail closed):** `misc_list`, `uinput_misc`,
-`simple_attr_write`, `simple_attr_read`, `debugfs_u64_get`, `debugfs_u64_set`, `default_llseek`
-(image offsets); the `miscdevice`, `simple_attr` and `file_operations` field offsets (5.10
-template; 6.x BTF); the carrier page plan. The device minor is a **runtime** fact (the app probes
-`/dev` for a major-10 node it can open), not a profile fact.
-
-**Risks, stated:** the page's measured failure classes return (prepare rejection, post-spray
-wedge, rate); the `misc_list` insertion is global and briefly hides/reorders the misc nodes after
-`uinput_misc` (the walk and relink restore the true head before any host write; the forward chain
-is short only during the walk); the fake `mutex` is the zeroed fast-path shape; the carrier's
-fops/set pointers must satisfy KCFI (derive the image's form as with `_exec_work`); the A16 must
-have an app-openable major-10 node (ashmem is gone there; `/dev/fuse` is 0600 root on the A16
-unit, so a different node is required — device check); `debugfs_u64_set`/`get` need
-`CONFIG_DEBUG_FS` (present in both sampled images).
-
-**Gates:** host encoder tests for the page plan and the self-targeting `data`; a QEMU carrier
-gate on the 5.10 and 6.12 images (place the page at the anchor scratch with the gdbstub, insert it
-into `misc_list`, have the guest open the misc node and write a target/value pair, and read the
-target back with the gdbstub); then the diting device run; then the A16 unit.
-
-**Gate passed (2026-11-08, `external/port/kdp-carrier-qemu/`), full two-object protocol.** Both
-images stored a text pointer through the carrier with no collateral and no oops, then read it
-back, walked `prev` from `uinput_misc.list` to the original `misc_list` head, relinked the chain,
-and restored `misc_list.next` bit-for-bit (the host's post-run read equals its pre-insert read):
-
-| image | carrier minor | stored pointers | target read back | head walked / restored |
-|---|---|---|---|---|
-| diting 5.10.236 | 127 (`/dev/ashmem`) | `.cfi_jt` stubs | `0xffffffc00983de38` = `call_usermodehelper_exec_work.cfi_jt` | `0xffffffc00a7b55e8` (identical) |
-| 6.12.23 GKI (myron) | 229 (`/dev/fuse`) | plain (KCFI) | `0xffffffc0800f6744` = `call_usermodehelper_exec_work` | `0xffffffc08240b550` (identical) |
-
-The single-object form (self-targeting `data`) can only retarget **once**; the draft's
-controller/data pair is the working construction: two forged objects C and D, C.data =
-`&C.minor` (self-zero), D.data = `&C.data` (retarget), D.list.next = `uinput_misc.list`. The guest
-opens the node twice: fdC binds C (minor M), writing "0" zeroes C's minor so fdD binds D; D's
-write zeroes D's minor through the pair (both forged minors 0, so the real device owning M is not
-shadowed); then `misc_list.next = &D.list` unlinks C. `C.get = debugfs_u64_get` enables reads:
-`fdD write <address>; lseek(fdC,0); read(fdC)` returns `*(u64 *)address` (fops.read =
-`simple_attr_read`; fmt = `"%llx\n"` in the page). The backward walk from `uinput_misc.list` reads
-each node's `prev` (node + 8) until the node whose prev is `&misc_list` — that is the true head H;
-`D.list.next = H` restores the full chain, and the final `misc_list.next = H` is the exact
-cleanup. The forward chain skips H..uinput's predecessor during the walk (the 5.10 real-device
-open returned ENODEV in that window); after the relink it is whole again before any host write.
-
-Details the gate pinned down: the fops `write` offset is **0x18 on 5.10 and 0x20 on 6.12** (6.12
-adds `fop_flags` at 0x08, shifting llseek/read/write); the 5.10 carrier needs the `.cfi_jt` forms
-of all five functions (`simple_attr_write`, `simple_attr_read`, `debugfs_u64_set`,
-`debugfs_u64_get`, `default_llseek`), the image's own pointer form, exactly as with `_exec_work`;
-the miscdevice/simple_attr offset overlaps are the same on both families. `misc_list`,
-`uinput_misc` (the walk's entry node), the five symbols, the three struct layouts and the
-`file_operations` offsets join the extractor's carrier facts; the device minor stays a runtime
-probe.
-
-## 11. Device phase (2026-11-08): the insert's teardown and the parked walk
-
-The device runs live in `external/port/kdp-carrier-diting-2026-11-08/` (one fresh-boot run per
-`run-N/`, driven by `scripts/run-loop.sh`; the session README has the run table). What they
-settled:
-
-- **The seed rule** (runs 3–13): the forged controller's `list.prev` must be **zero** at
-  insertion. `C.list.prev = misc_list` freezes the PI walk; zero completes (anchor-target
-  control, run 13).
-- **The insertion lands; the route teardown is what dies.** Runs 15 and 22 (target `misc_list`)
-  reached `route_done status=0 clean=1/1` and then died before `[route] threads joined`, with an
-  empty polled kmsg — a hard wedge, not an oops. The anchor-target control (run 13) completed
-  route *and* teardown.
-- **The two head zero writes are gone.** The Value erase reads the target's child slot out of the
-  carrier page (`parent = &C.list`), never out of `misc_list`, so the head's `prev` and
-  `misc_list+0x10` (`rng_miscdev.minor`, 0xb7) never mattered; they were two extra routes.
-- **The page preparation is a coin flip** (the long-standing post-spray wedge): most runs die at
-  `payload ready` or in the Kernelsnitch scan, before any route. Preparing the page first and
-  reusing it (the `arm_prepared_page` hatch) moves the preparation into a healthier window but
-  does not remove the class, and the reused page then carried the route into its own freeze
-  (run-36 froze at the CMP_REQUEUE_PI).
-
-**The parked walk (implemented 2026-11-08).** The reference driver for this primitive (the
-Samsung pselect chain studied in `/tmp/ghostsam`, `exploit/src/chains/pselect/`) never tears the
-PI race down: each fire runs in a forked child that, after the pulse, keeps the target futex
-locked (no `FUTEX_UNLOCK_PI`), parks the waiter thread so the kernel stack holding the stamped
-`rt_mutex_waiter` stays valid, parks itself and is never joined or killed. That is the direct fix
-for the teardown wedge above, where the waiter thread returns (freeing its kernel stack) while the
-owner's unlock still walks the stale waiter.
-
-Implemented in this tree:
-
-- `support::arm_parked_walk()` / `parked_walk_armed()` (util.cpp, decls.hpp).
-- `PiRace::park_after_route` (pi_race.h/.cpp), set by `run_main_route_threads` from the support
-  flag before the workers start. In park mode the epilogue skips `request_stop()`/`join()`,
-  stops only the consumer, and returns the route status.
-- `threads.cpp`: the waiter thread parks (`pause()`) after the chain unlock and
-  `owner_chain_done` instead of returning; the owner thread parks right after
-  `owner_chain_done` instead of sleeping and unlocking, so the target futex stays owned.
-- `Cve2026_43499Policy::parked_write<M>()` (backend): fork, `setsid()`, arm the parked walk, run
-  `attack_write`, report a one-byte verdict over a pipe, then park forever; the parent polls the
-  verdict (20 s) and never kills the child. Used for the carrier insert (and the abort restore is
-  routed through it as well).
-- The stage's residue cut after the list restore writes zero over the page's fake-lock tree entry
-  points (`+0x08/+0x10/+0x18`) and the fake task's `pi_waiters` root/leftmost, `pi_top_task` and
-  `pi_blocked_on` through the carrier — the reference's `attr_zero_pi_trees`, using the profile's
-  runtime `task.pi_*` offsets.
-
-**State at this checkpoint.** The parked-walk runs (28, 29, 31 in the forked child; 36, 38
-in-process) show a second, distinct freeze: the pulse completes (20–36 µs, W1's is 17 µs) but the
-pselect never returns. The route's next step is the `ghost_disarm` — a *second* PI walk over the
-same stale waiter — and the reference explicitly verdicts that walk (`pi_rc`) rather than
-ignoring it. The current build prints a split line immediately after the pselect returns so the
-next run says which of the two it is. The in-process park (no fork) is the variant under test;
-if it holds, the residual question is the long-tail keep-alive (the reference's parked child
-outlives the exploit; an in-process park dies with the native).
-
-### Device phase findings (2026-11-08, later)
-
-Two concrete results from `external/port/kdp-carrier-diting-2026-11-08/` (runs 30–63):
-
-1. **The post-spray wedge is the 272-child reap loop.** Instrumenting the code after
-   `payload ready` showed `snitch.reset()` completes and the box dies inside the loop that kills
-   and reaps the 272 object-layer spray children (run-46: child 128/272, ~10 ms in). Those
-   children are `pause()` loops with `PR_SET_PDEATHSIG`; skipping the reap (they die with the
-   process) made the page preparation complete repeatedly (runs 48, 50, 52, 55, 59, 62). The
-   long-standing "post-spray wedge" is at least largely this loop.
-
-2. **The page is innocent; the spray poisons the next route.** A page-free probe route (leaf Zero
-   to `misc_list+8`, the parked-walk machinery, forked child) completed **4/4 before** the spray
-   (run 50/52/56/57: pulse ok, `pselect returned` at +30 ms, route clean, parked) and froze
-   **after** the spray at the same post-pulse point as the page route (run 59: pulse 12 µs, no
-   `pselect returned`). The insert's page route is therefore not failing because of its fake
-   lock/task; the preparation leaves the kernel in a state that kills the next route's return.
-
-3. **wake_on_pulse closes that window.** `support::publish_route_wake_fd()` (published by the
-   select route's `prepare()` with the timerfd it blocks on) plus `support::route_wake_pselect()`
-   (called by the consumer right after a successful pulse) arm the timerfd so the pselect returns
-   immediately instead of sleeping its window — the reference driver's `wake_on_pulse`. Run-62:
-   the same post-spray probe that froze in run-59 returned at **+5 ms** and completed. The
-   profile's window is back to its default (a shortened window would break the attempt-2 delay
-   ladder).
-
-Remaining blockers, in order of frequency: the Kernelsnitch scan kills ~half of runs before the
-leak; the insert's page route freezes at the `CMP_REQUEUE_PI` wake about half the time (the
-waiter thread never reaches `prepare()`); the reference's `pi_rc` verdict for the `ghost_disarm`
-second walk is still unimplemented.
+QEMU harness (scratch, `/tmp/qn2/`): `inject3.py` + `initramfs-inject.cpio.gz` (page injection)
+and `ctest2.py` + `initramfs-ctest2.cpio.gz` (isolated two-minor protocol, ORACLE-OK). The guest
+load is `0x40200000` (QEMU virt places the Image at text_offset 0); the earlier `0x40080000`
+profile made every `data_alias()` 0x180000 off and voided those runs.
