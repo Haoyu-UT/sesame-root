@@ -583,9 +583,21 @@ exactly `fops+0x68`, the `file_operations.open` slot, because the carrier places
 So the insert's own collateral clobbers the fops table's (unused, zero) open slot with a kernel
 data pointer; the first open of the carrier node then calls that address and KCFI rejects it. On
 5.10 the same erase evidently does not take that store, which is why the diting engine worked.
-**Fix direction: break the `C = fops+0x40` relation** (e.g. place C at `fops+0x80`, or the fops
-table at an offset whose 0x68 slot is clear of `C+0x28` and of the route's other stores) so the
-collateral lands in an unused fops slot; then re-verify on 6.6 and re-test the diting.
+**Fix #1 implemented and verified (2026-12-04):** the carrier now places C at `fops+0x80`
+(0x8a0) and D at 0x900. The post-insert page (STOP_AT=head, read through kprobe absolute fetches)
+shows `fops+0x68 = 0` intact, the erase's collateral at `C+0x28 = fops+0xa8` (unused), and the
+first carrier open succeeds (`open c done errno=0`); the KCFI trap is gone.
+
+**Fix #2 needed — the walk also clobbers the inserted node's `next`.** The same post-insert page
+shows `C.list.next` (page 0x8b8) = `0xffffff802a1e8c50` = the write target − 8, although the
+payload wrote `&D.list` there. On 6.6 the PI walk treats the inserted value `&C.list` as an rb
+node and writes its parent colour (= `target-8`) into it. The list can therefore be followed *to*
+C (the first open matches C and works) but not *past* C: the D open (minor 229) walks into
+`misc_list-8`, then faults (`iter=0` → read at -0x18; two runs). On 5.10 the walk evidently does
+not relink the value node, which is why the diting engine worked. Next: shape the fake tree/stamp
+so the 6.6 walk does not write at the value address (or writes a benign parent), or acquire the
+two carrier nodes without walking past the inserted one, or repair `C.list.next` with a second
+write before the D open.
 
 ### 5.3 Wrong or superseded — see §11
 
