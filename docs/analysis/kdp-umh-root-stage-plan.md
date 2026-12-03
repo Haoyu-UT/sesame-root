@@ -554,9 +554,12 @@ immediately before the drain, close ONE object in each of several **full** reser
 `mm_objs_per_slab` apart always fall in distinct slabs, and an index one group into the reservation
 is always in a slab wholly inside it. Each such free freezes its slab; once a per-CPU chain reaches
 `cpu_partial_slabs`, the next freeze drains it, and the non-empty slabs are added to the node list.
-Measured at the leak close: `nr_partial = 9` (vs 4), the discard arm fires, and `mm_page_free` is
-recorded for the leaked block (pfn 0x8c6dd8 in the traced run). Delivery after the anchors: page
-watch hits=2 on 3 of 4 runs (runs 4, 5, 7), against 0/3 before.
+Measured at the leak close in the traced runs: with the anchors, `nr_partial` is 9–10 (vs 4), the
+discard arm fires, and `mm_page_free` is recorded for the leaked block (pfn 0x8c6dd8 in the
+un-anchored-miss run; pfn 0x9c5220 in a delivered run, freed at 269.542707 and reallocated by the
+reclaim send 20 µs later at 269.542727). Delivery after the anchors: page watch hits=2 on 3 of 4
+runs (runs 4, 5, 7), against 0/3 before. The mechanism is closed end to end: anchors → `nr_partial`
+above 5 → discard → the order-3 block is the one the reclaim frag takes → the payload lands.
 
 **What still varies.** The one anchored miss freed the block correctly but the reclaim's 16 sends
 did not reach it. 6.6 inserts a freed block at the head or tail of its order-3 list by
