@@ -1415,6 +1415,12 @@ namespace ghostlock::support {
             }
             int32_t sent = 0;
             long long t = t0;
+            /* Drain to the margin or the cap. Do NOT stop on a batch that
+             * merely fails to lower the total: when the total is dominated by
+             * MOVABLE order-3 blocks (measured 4,871 total vs 1,800 unmovable
+             * on the POCO), the total plateaus while the unmovable list -- the
+             * one that must be emptied -- is still being consumed. The cap is
+             * what bounds the cost. */
             while (sent < cap && t > margin) {
                 const int32_t b = std::min(kBatch, cap - sent);
                 const int32_t got = drain_send_batch(b);
@@ -1422,9 +1428,7 @@ namespace ghostlock::support {
                 sent += got;
                 const long long next = order3_total_free();
                 if (next < 0) break;
-                const bool progress = next <= t - got / 4;
                 t = next;
-                if (!progress) break;
             }
             pr_info("[drain] sent=%d free3=%lld->%lld margin=%d cap=%d\n", sent,
                     t0, t, margin, cap);
