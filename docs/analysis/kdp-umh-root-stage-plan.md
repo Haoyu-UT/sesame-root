@@ -442,6 +442,28 @@ SELinux-gated and therefore readable by the app after W1):
 - The A16 `6.12.23` remains unmeasured (QEMU cannot boot it past KDP); the SLUB rule keeps an
   `mm_struct` of these sizes at order 3, but nothing on that image has been measured.
 
+**Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
+profiles were generated with the extractor `--umh` from each store image and merged into that
+release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
+target device entry). The native loads them and runs the stage on both rigs:
+
+- The armv7 compat helper (`libghostlock32.so`, built by `make -C src compat-helper`) must be
+  staged beside the native; without it the POCO's insert child aborts with `exit=127` before the
+  route.
+- **POCO 6.1.138:** the profile's route is the compat/multicast one, not pselect. The route
+  completes (`compat multicast … clean=1/1`, `inserted=1`) but the store does not plant
+  `misc_list` (`head=0`), and delivery was 1/2 (page watch hits=2 once, 0 once). This is a
+  route/vehicle mismatch, separate from the drain.
+- **OnePlus 13T 6.6.66:** the route is pselect, the same as the diting (`route done clean=1/1`,
+  `inserted=1`). Delivery missed in both runs (page-watch 0) with 16 and with 32 kept-partial
+  slabs; the second run then panicked in the ride on the foreign (un-delivered) page. The drain
+  itself works there (it reaches the cap; the total order-3 count is movable-dominated: 4.7k on
+  the POCO, 7.5k on the OnePlus, vs 441–589 unmovable), so the remaining wall is the **groom**:
+  making the leak slab discard at `cpu_partial` 24 with the 25-object slab. Do not attribute the
+  miss to the buddy drain.
+- The drain now runs to the cap rather than stopping on a plateau (the plateau rule mis-fired on
+  movable-dominated totals); the cap bounds the ~150–250 MiB of frags.
+
 ### 5.2.2 Sizing the drain without a per-type oracle
 
 There is no static safe K: the requirement is the unmovable order-3 free-list depth (and, for a
