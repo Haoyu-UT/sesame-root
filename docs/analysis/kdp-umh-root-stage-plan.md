@@ -471,6 +471,18 @@ unreadable, and `GHOSTLOCK_LAB_DRAIN_SENDS` kept as the exact-count lab override
 budget is raised to 16 sends, which must cover the residual margin before the reclaimed block is
 reached.
 
+**One skb, one frag per message.** A 2*slab_size send is split into a first skb (linear 0xE80 +
+frag) and a trailing skb whose frag holds the page shifted by 0x180. With the drain leaving the
+target at position 1 *or 2* after the close, a delivery on that trailing frag read `owner=0` at
+`[9]`: measured as a parity miss (drain `free3=985->1`, `/proc/misc` head unchanged) while other
+boots landed. The send is now exactly `0xE80 + slab_size` — one skb, one frag, the chunk-0
+payload on every allocation, and one order-3 block per send for the drain's accounting.
+
+**Device series (2026-12-03, diting, fresh boot each):** adaptive drain + one-frag sends,
+`/proc/misc` head = the fake minor and the oracle marker on **3/3** runs. Drains: 1,024 / 1,024 /
+1,280 sends, `free3` 1,043→3, 1,160→8, 1,162→0 (margin 8); `postroute inserted=1`; oracle
+`0x9e3779b97f4a7c15`. This is the delivery gate the earlier 0/222 sweeps lacked.
+
 What this does not cover: the target's buddy being in a different migratetype (same pageblock, so
 it should not, but that edge is unmeasured), and a kernel refill between the last read and the
 close (the margin absorbs it). Without any readable counter (pre-W1, or a ROM denying buddyinfo),
@@ -501,9 +513,10 @@ system-wide hot probe on the exploit run (known to reset the box).
   expects (`/dev/fuse` is 0600 root there). This is a product-path constraint, not a lab bug.
 - **Drain sizing in the product path — implemented 2026-12-03** (§5.2.2): the batch/margin/cap
   loop, the no-progress stop and the unreadable-counter fallback are in `prepare_kernel_page()`,
-  and the reclaim budget is 16. The remaining device validation is the fresh-boot series on the
-  diting and then the other rigs; a parity effect of the second skb's frag (the shifted 0x180
-  layout of the 64 KiB send's trailing frag) is unmeasured and may need one-frag sends.
+  and the reclaim budget is 16. The diting fresh-boot series passed 3/3 (adaptive drain +
+  one-frag sends, insert head and oracle), so this item is closed on the diting; the other rigs
+  are not yet run. The second skb's shifted frag (the 64 KiB send's trailing frag) was measured
+  as a parity miss and fixed by the one-frag send.
 - **Derive the groom from the image.** The freeze count that drains the per-CPU partial list
   scales with `cpu_partial` (13 on 5.10, 24 on 6.1/6.6), and the direct-discard arm needs
   `nr_partial >= min_partial`; the fixed "14 partial slabs" is a diting number. Read/derive
