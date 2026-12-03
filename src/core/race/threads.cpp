@@ -148,7 +148,8 @@ namespace ghostlock::race {
         if (controller.fallback_used) {
             pr_warning("TCP route cleanly failed; used Select Stack fallback\n");
         }
-        if (route::route_needs_ghost_disarm(session::g_exploit_session.profile)) {
+        if (!support::lab_skip_disarm() &&
+            route::route_needs_ghost_disarm(session::g_exploit_session.profile)) {
             /* remove_waiter() left this thread's pi_blocked_on pointing at the
          * reclaimed stack waiter. Force one final slow-path removal while the
          * stack frame is still alive, matching the 5.x multicast primitive's
