@@ -588,16 +588,26 @@ data pointer; the first open of the carrier node then calls that address and KCF
 shows `fops+0x68 = 0` intact, the erase's collateral at `C+0x28 = fops+0xa8` (unused), and the
 first carrier open succeeds (`open c done errno=0`); the KCFI trap is gone.
 
-**Fix #2 needed — the walk also clobbers the inserted node's `next`.** The same post-insert page
-shows `C.list.next` (page 0x8b8) = `0xffffff802a1e8c50` = the write target − 8, although the
-payload wrote `&D.list` there. On 6.6 the PI walk treats the inserted value `&C.list` as an rb
-node and writes its parent colour (= `target-8`) into it. The list can therefore be followed *to*
-C (the first open matches C and works) but not *past* C: the D open (minor 229) walks into
-`misc_list-8`, then faults (`iter=0` → read at -0x18; two runs). On 5.10 the walk evidently does
-not relink the value node, which is why the diting engine worked. Next: shape the fake tree/stamp
-so the 6.6 walk does not write at the value address (or writes a benign parent), or acquire the
-two carrier nodes without walking past the inserted one, or repair `C.list.next` with a second
-write before the D open.
+**Fix #2 — the walk also clobbers the inserted node's `next` (solved by promotion, 2026-12-04).**
+The post-insert page showed `C.list.next` (page 0x8b8) = `0xffffff802a1e8c50` = the write target − 8,
+although the payload wrote `&D.list` there: on 6.6 the PI walk treats the inserted value
+`&C.list` as an rb node and writes its parent colour into it. The list could be followed *to* C
+(first open OK) but not *past* C, so the D open walked into `misc_list-8` and faulted (`iter=0` →
+read at -0x18). Shaping the stamp would be a per-family tuning; instead the carrier no longer
+depends on any link the walk could touch: the payload sets `C.data` to the write target
+(`misc_list.next`), so **one plain `simple_attr_write` through fd_c promotes D to the list head**
+(`misc_list.next = &D.list`) before D is opened, and C leaves the list. The D open then matches the
+head. This is family-independent — `simple_attr_write` + `debugfs_u64_set`, no PI walk, no second
+route. Measured on the OnePlus 6.6.66: delivery hits=2, head 223, open c, promote, open d,
+get-enable ok, oracle `0x9e3779b97f4a7c15` (the full engine on 6.6 for the first time).
+
+**New open item — the 6.6 slide vote is 2 MiB low.** On both sampled OnePlus boots the perf vote
+returned one 2 MiB slot below `_text` (`0x…6200000` vs the kallsyms-true `0x…6400000`; the second
+boot `0x…0c00000` vs `0x…0e00000`), so every profile text pointer is off and the first fops call
+traps KCFI (`vfs_write` → `f_op->write`, target 2 MiB off). The lab uses
+`GHOSTLOCK_LAB_SLIDE_FROM_KALLSYMS=1` (root, `kptr_restrict=0`) to take the base from kallsyms; the
+product cannot, so the 6.6 tie must be fixed in the slide tool (the 2 MB tie fix the plan records
+was for 5.10).
 
 ### 5.3 Wrong or superseded — see §11
 
