@@ -601,13 +601,22 @@ head. This is family-independent — `simple_attr_write` + `debugfs_u64_set`, no
 route. Measured on the OnePlus 6.6.66: delivery hits=2, head 223, open c, promote, open d,
 get-enable ok, oracle `0x9e3779b97f4a7c15` (the full engine on 6.6 for the first time).
 
-**New open item — the 6.6 slide vote is 2 MiB low.** On both sampled OnePlus boots the perf vote
-returned one 2 MiB slot below `_text` (`0x…6200000` vs the kallsyms-true `0x…6400000`; the second
-boot `0x…0c00000` vs `0x…0e00000`), so every profile text pointer is off and the first fops call
-traps KCFI (`vfs_write` → `f_op->write`, target 2 MiB off). The lab uses
-`GHOSTLOCK_LAB_SLIDE_FROM_KALLSYMS=1` (root, `kptr_restrict=0`) to take the base from kallsyms; the
-product cannot, so the 6.6 tie must be fixed in the slide tool (the 2 MB tie fix the plan records
-was for 5.10).
+**6.6 slide vote — root-caused and fixed (2026-12-04).** On both sampled OnePlus boots the perf
+vote returned one 2 MiB slot below `_text` (`0x…6200000` vs the kallsyms-true `0x…6400000`; the
+second boot `0x…0c00000` vs `0x…0e00000`), so every profile text pointer was 2 MiB off and the
+first fops call trapped KCFI (`vfs_write` → `f_op->write`). The six profile slide offsets are
+exact against kallsyms; the bug was the voter: it tested every sampled IP against every offset
+without requiring the IP to be inside that function. 6.6's syscall path has four anchors in one
+2 MiB page (`syscall_trace_enter` 0x1b10c, `do_el0_svc` 0x2a97c, `el0_svc_common` 0x2a9a4,
+`invoke_syscall` 0x2aaac), so a sample in a lower function minus a higher sibling's offset is a
+small negative residual that masks to the page BELOW; those cross-votes outnumbered the self-votes.
+The fix gates each vote on the residual being < 64 KiB (in-function: a few bytes; cross-pair:
+2 MiB − gap ≈ 0x1fff00). Measured: the vote now reports `slide … (base 0xffffffdadb600000)`, the
+kallsyms-true base, with 24 in-function votes instead of 548 cross-votes, and the full engine ran
+without the lab lever (attempt 1 delivery miss, attempt 2: hits=2, head 223, promote, open d,
+get-enable, oracle `0x9e3779b97f4a7c15`). The lab lever
+`GHOSTLOCK_LAB_SLIDE_FROM_KALLSYMS=1` remains as a diagnostic only. The diting's slide was
+measured exact before this change; it still needs a re-run with the gate.
 
 ### 5.3 Wrong or superseded — see §11
 

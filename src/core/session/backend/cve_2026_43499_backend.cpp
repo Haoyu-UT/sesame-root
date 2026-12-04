@@ -595,10 +595,27 @@ namespace ghostlock::session::backend {
                      * sample vote twice and let noise decide the tie: the
                      * diting run landed 2 MB low, proven by the kernel's own
                      * misc_list ADRP (0xffffffd27eca7ea0 - 0x28a7ea0 =
-                     * 0xffffffd27c400000 against the derived 0xffffffd27c200000). */
+                     * 0xffffffd27c400000 against the derived 0xffffffd27c200000).
+                     *
+                     * Gate the vote on the sample actually being in function
+                     * j: in-function the residual is the sample's distance
+                     * from that function's entry (bytes), while a cross-pair
+                     * leaves 2 MB minus the inter-function gap. Without it,
+                     * 6.6's four adjacent syscall-path offsets
+                     * (syscall_trace_enter 0x1b10c, do_el0_svc 0x2a97c,
+                     * el0_svc_common 0x2a9a4, invoke_syscall 0x2aaac) made
+                     * every sample in a lower function vote for the 2 MB page
+                     * BELOW the true base against each higher sibling; those
+                     * cross-votes outnumbered the self-votes and both sampled
+                     * OnePlus boots voted 2 MB low. 64 KiB sits far above
+                     * these entry functions and far below any cross-pair. */
+                    const uint64_t delta = ip - offsets[static_cast<size_t>(j)];
                     const uintptr_t base =
-                            static_cast<uintptr_t>(ip - offsets[static_cast<size_t>(j)]) &
+                            static_cast<uintptr_t>(delta) &
                             ~static_cast<uintptr_t>(0x1fffffU);
+                    if (delta - static_cast<uint64_t>(base) >= 0x10000ULL) {
+                        continue;
+                    }
                     add(base);
                 }
             }
