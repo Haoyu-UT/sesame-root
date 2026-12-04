@@ -442,6 +442,20 @@ SELinux-gated and therefore readable by the app after W1):
 - The A16 `6.12.23` remains unmeasured (QEMU cannot boot it past KDP); the SLUB rule keeps an
   `mm_struct` of these sizes at order 3, but nothing on that image has been measured.
 
+**Diting and POCO re-run with the new shared code (2026-12-04).** The same binary (layout C at
+fops+0x80, promotion protocol, vote gate) was run on both rigs with anchors 6/5 and the cold
+uinput/fuse pair. **Diting 5.10.236: full pass** — slide OK (no lab lever), anchors reserved 204
+(6×34) freed 5, drain 4,096 sends free3 1,139→362, page-watch hits=2, head 223, open c, promote,
+open d, get-enable, oracle `0x9e3779b97f4a7c15`. The layout move and promotion do not regress 5.10.
+**POCO 6.1.138: slide fixed, delivery still misses.** The vote gate derived the kallsyms-true base
+(`0xffffffd33d000000`), but the prepare-only run with a deeper drain (cap 8,192, free3 1,205→**0**)
+still showed page-watch hits=0: the leak slab is not discarded on 6.1, so the anchor recipe does
+not transfer as-is. 6.1's per-CPU partial accounting is the older **object-based** `cpu_partial`
+(pobjects) rather than 6.6's slab-count model, so the anchors' freezes/flushes do not raise
+`nr_partial` the same way. The earlier full run on a POCO delivery miss confirms the risk: the
+insert route ran on the foreign page and panicked the box (foreign-page ride), so POCO runs stay on
+the prepare-only gate until its delivery is fixed.
+
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
 release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
