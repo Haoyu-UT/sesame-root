@@ -51,40 +51,62 @@ trace read keeps targeting the CPU that was refused.
 3. **A refusal is data, not a silent re-route.** Every pin returns where the thread landed; the
    layout and the readers consume that value; an unsatisfiable layout is a failure, not a retry.
 4. **A refusal falls back to the best free verified CPU, not the lowest ID.** The fallback uses the
-   same preference as the plan (fastest first), skips the CPUs the role must avoid and the CPUs
-   another role already holds, and claims what it takes. No candidate left is the layout failure in
-   rule 3.
+   same preference as the plan — the measured stability rank, with frequency as the tie-break —
+   skips the CPUs the role must avoid and the CPUs another role already holds, and claims what it
+   takes. No candidate left is the layout failure in rule 3.
 
 All reporting happens **outside** the exploit's critical window: at thread start, before the go, or
 after the walk. No new syscall enters the window.
 
 ## 4. Design
 
-### 4.1 Pins report the landed CPU, and the fallback is ranked and claimed
+### 4.1 Pins report the landed CPU; the fallback and the choice share one measured rank
 
 `pin_cpu()` returns the CPU it holds (the exact read-back already proves it) or `-1`; `pin_role()`
 and `pin_away()` propagate that. Existing callers that do not need the value ignore it (no
 `warn_unused_result`).
 
-`derive_cpus()` also builds `g_rank[]`: the verified CPUs ordered by the plan's preference
-(descending `cpu_max_freq`, ties by lower ID, CPUs with no cpufreq last). This is the order **both**
-the plan and every fallback use.
+**How the preference is formed.** The rank is not just `cpu_max_freq`; it is the best estimate of
+"this CPU will be active when the thread needs it", from three sources:
+
+1. **The controller's own bias, where exposed.** The WALT 5.10 attributes are world-readable
+   (`kernel-bsp/kernel/sched/walt/core_ctl.c:407`: `0444` reads, `0644` writes), so the app's shell
+   can read `core_ctl/not_preferred`, `global_state`, `active_cpus`, `need_cpus`, `min_cpus` and
+   `max_cpus`. Prefer `not_preferred=0` CPUs (core_ctl pauses the not-preferred ones first); a
+   cluster with `min_cpus == max_cpus` has no headroom to pause; `need_cpus >= max_cpus` (or
+   `need > active`) is stable; `active > need` is about to shrink. The diting's measured sample is
+   not uniform — CPU 4 was never paused, CPU 5 ~61 %, CPU 6 ~36 %, CPU 7 ~90 % — so "first fastest,
+   second fastest" (4/5) is a bad draw. Where the files are closed (the 6.1.138 POCO is
+   `0400/0600 root`, the 6.6.66 OnePlus has no node), skip this source.
+2. **A short availability census.** Probe each verified CPU N times (e.g. 16–32) over ~200–300 ms
+   and count `EINVAL`s. This measures the same bias with no sysfs and no root, and it is the
+   portable source. Run it **immediately before the stage that pins** — the controller changes state
+   on a ~100 ms scale and the layout is a snapshot.
+3. **Frequency, as the tie-break only.** The victim needs a fast core; the logger does not.
+
+The result is `g_rank[]` for that stage. Both the plan and every fallback use it, and the rank is
+recomputed before each stage rather than once at startup.
+
+**Pin shapes.** Two shapes, both report where the thread actually is:
+
+- `pin_exact(cpu)` — the **choreography roles** (victim/exec, crasher, spray-on-victim, target
+  leader): one CPU. A refusal takes the ranked fallback; if the role requires the victim and lands
+  elsewhere, the plant fails closed (§4.4).
+- `pin_set(mask)` — the roles that only need *a* stable CPU (the **logger** and the **leak child**):
+  a mask of the best 2–3 candidates (the logger excludes the victim). `sched_setaffinity` succeeds
+  while any member is active, and the thread reports its actual CPU with `sched_getcpu()`; the
+  reader uses that. This is the vendor's own shape — PERFD pins `{4,5,6}` several times a second and
+  never failed across the samples, while the exploit's singleton `{5}` did.
 
 A per-process claim bitmap (`g_claimed`, one bit per verified CPU) records what a role already
-holds. `pin_role(pref, avoid, who)` becomes:
+holds; a mask claims its set. The fallback walk is:
 
-1. try `pref`, unless it is in `avoid` — the claim bitmap does **not** veto a planned CPU, because
-   the exec and the non-gate crasher share the victim by design;
+1. try the preferred CPU/mask, unless it is in `avoid` — claims do **not** veto a planned CPU,
+   because the exec and the non-gate crasher share the victim by design;
 2. on refusal, walk `g_rank` for the first verified CPU other than `pref` that is not in `avoid`
    and not claimed;
 3. on success, claim it, log `moved from cpu%d to cpu%d`, and return it;
 4. if no candidate exists, return `-1` (the layout failure).
-
-Today every refusal falls through `g_avail` in ascending order, so the main thread, the leak child
-and the spray all land on CPU 0 — the slowest core, and one buffer shared by unrelated roles. The
-ranked fallback keeps the replacement as close as possible to the plan: on the T3x with victim 4 and
-logger 5 refused, the logger moves to **CPU 6**, not 0; with victim 5, logger 6, the leak child moves
-to **CPU 4**. The claim bitmap keeps two roles off the same CPU.
 
 The claim scope is per process. The main process holds the logger and the spray threads; the leak
 child inherits a copy and claims its own exec CPU (the parent learns it from the hello); the target
@@ -96,10 +118,12 @@ exclusions (the gate must not take the crasher's CPU, etc.).
 
 ### 4.2 The logger (main thread)
 
-`derive_cpus()` pins main to the planned logger with `avoid = victim`. A refusal takes the ranked,
-claimed fallback (§4.1) — the next-fastest verified CPU that is not the victim — and **updates
-`g_cpus.log` to the landed CPU** (so `wake_cpu()`, `pick_free_cpu()`, the early spray exclusion list
-and the late fallbacks all see the real logger). One line records the move; the run continues.
+The logger is **stability-first**, not speed-first: it is a bulk scanner, and a stable little or
+mid core is better than a fast core the pauser is about to take. `derive_cpus()` pins main with the
+ranked mask (`pin_set` over the best 2–3 candidates, `avoid = victim`) and sets `g_cpus.log` to the
+landed CPU (so `wake_cpu()`, `pick_free_cpu()`, the early spray exclusion list and the late
+fallbacks all see the real logger). A migration inside the mask is expected; the discovery/base
+readers sample start and end (§4.3).
 
 If no verified CPU other than the victim accepts the pin, `derive_cpus()` returns -1 and the run
 exits 4 (`TimerVerdict.LayoutLost`; §5) with:
@@ -119,8 +143,10 @@ victim.
   need this.
 - **Base calibration** (`calibrate_base`): same start/end sample around the 512 `timer_create`
   calls; read the sampled CPU(s).
-- **Leak child**: `pin_role(victim, "leak child")` returns the child's exec CPU. `wait_child_main`
-  captures `sched_getcpu()` **before** it re-pins to the wake CPU and sends it in the hello:
+- **Leak child**: the child is pinned with the ranked `pin_set` mask (the best candidates with the
+  logger in `avoid`) — it needs *a* stable CPU, not a named one — and returns its exec CPU.
+  `wait_child_main` captures `sched_getcpu()` **before** it re-pins to the wake CPU and sends it in
+  the hello:
 
   ```c
   #define CHILD_HELLO_CPU 0x52445932   /* bumped: magic, cpu, ok */
@@ -130,9 +156,8 @@ victim.
   The parent reads the child's hello record (not a bare int), uses `cpu` as the buffer to scan for
   the exec cred allocation, and treats `ok == 0` (no CPU accepted) as a layout failure, not a race
   miss. The parent's own fork/task allocation buffer is the parent's `sched_getcpu()` at fork time
-  (the logger's actual CPU). `[cred]` gains `ecpu=%d`. A refused victim takes the ranked walk with
-  the logger in `avoid` (so the exec allocations and the parent's scans stay on separate buffers)
-  and claims its CPU; the hello carries that CPU.
+  (the logger's actual CPU). `[cred]` gains `ecpu=%d`. A refusal inside the mask takes the ranked
+  walk and claims its CPU; the hello carries the landed CPU.
 - **Plant victim capture** (`:2406`): `struct plant_ids` gains `int cpu; int crasher_cpu;` (and
   `killer_cpu` for the killable trigger). The exec thread fills `cpu` with its landed CPU; the
   crasher/killer publish theirs in shared atomics and the exec waits briefly (outside the window)
@@ -213,6 +238,11 @@ failure** — so no `RunStatus`/run-store change; the dialog and the notificatio
   (clearing the boot-attempt marker) when the pauser rotation allows it.
 - Report and check the remaining roles' actual CPUs: target leader, lockers, gate, sentinel, killer
   (killable), the rest of the spray set.
+- The exact-victim choreography over a mask: let the exec land in the ranked mask and arrange the
+  crasher/spray around the reported CPU (the crasher waits for the exec's report in shared memory,
+  outside the window) instead of failing closed.
+- The load lever: a short busy thread on the chosen cluster during setup (stopped before the
+  critical window) to raise `need_cpus`/busy%, measured against the census.
 - Re-derive the layout between stages when a role moves, instead of failing, if a target device
   shows the pauser changing too often for fail-closed to be usable.
 - Remove the `g_cpus` plan/actual duplication once every consumer reads actuals.
@@ -231,26 +261,37 @@ failure** — so no `RunStatus`/run-store change; the dialog and the notificatio
 
 ### 7.2 Deterministic — the refusal injection (tests the logic, not the kernel)
 
-`pin_cpu(cpu, who)` refuses `cpu` when the injection names it; `cpu_pin_probe()` does **not** go
-through `pin_cpu`, so the layout probe still verifies the CPU and only the role pin fails — the
-"verified, then taken away" signature, without a vendor pauser. Two carriers:
+The injection names a CPU and a **phase**, so each lever can be tested alone:
 
-- direct / QEMU: environment `TIMER_REFUSE_CPU=<cpu>[:<role>]` (role is the `who` string, e.g.
-  `5:main`, `5:leak child`, `5:exec`);
+- `cpu:probe` — the probe/census path refuses it. The census down-ranks the CPU and the layout does
+  not choose it (lever 2: the measured choice).
+- `cpu:role[:<who>]` — only the role pin refuses it. The probe and the census still see the CPU, so
+  this is the "verified, then taken away" race: the ranked fallback, the reader-follow, and the
+  fail-closed branches (levers 1/3).
+
+The role phase lives in `pin_cpu`/`pin_set`; the probe phase in `cpu_pin_probe`. Two carriers:
+
+- direct / QEMU: environment `TIMER_REFUSE_CPU=<cpu>[:<phase>[:<who>]]`;
 - the Shizuku/app path: a file `<workDir>/timer-refuse` (the UserService's environment cannot be set
-  by the lab), same `cpu[:role]` syntax, read once at startup.
+  by the lab), same syntax, read once at startup.
 
 | injection | expected |
 |---|---|
-| `5:main` | `[cpu] main: cpu5 refused`, `moved from cpu5 to cpu6` — the next-fastest free CPU, **not** CPU 0; `[ids]` names CPU 6 and the pairing succeeds; the run continues |
-| `5:leak child` | the child reports `ecpu=4` (next-fastest free; the logger's CPU is in `avoid`); `[cred] … ecpu=4 recs>0`; the leak reaches the plant |
-| `5:exec` | the exec's ranked fallback takes `cpu4`; `[-] layout: plantN exec landed cpu4, victim cpu5`; exit 4; the app shows the layout dialog and notification |
-| `5:crasher` (gate and non-gate) | the relationship check fails the plant before the route |
-| `5` with no role | every pin that names CPU 5 is refused; the logger path and the plant path both exercise their fail-closed branches |
-| `5:main` + `5:leak child` (two entries) | the two fallbacks claim different CPUs (6 and 4), not both CPU 0 — the claim bitmap |
+| `5:probe` | the census sees CPU 5 refusing and down-ranks it; the logger/victim are chosen from the remaining CPUs; no role pin to 5 is attempted |
+| `5:role:main` | `[cpu] main: cpu5 refused`, the mask/fallback lands on the next-ranked CPU (e.g. 6), `[ids]` names the landed CPU and the pairing succeeds |
+| `5:role:leak child` | the child reports `ecpu=<next-ranked>`; `[cred] … ecpu=<cpu> recs>0`; the leak reaches the plant |
+| `5:role:exec` | the exec's exact pin refuses, the fallback takes another CPU; `[-] layout: plantN exec landed cpuX, victim cpu5`; exit 4; the app shows the layout dialog and notification |
+| `5:role:crasher` (gate and non-gate) | the relationship check fails the plant before the route |
+| all CPUs `:probe` | the layout has no candidate; exit 4 with the logger/candidate line |
 
 CPU numbers in the table are the T3x's; the QEMU rig has its own verified set (use its reachable
 CPUs in the injection), and the app-side UI is verified on the device (7.4).
+
+**The sysfs rank (lever 1)** is host-testable: the parser takes a captured `global_state` /
+`not_preferred` / `min_cpus` / `max_cpus` / `need_cpus` sample (the diting's files are in
+`external/port/cpu-active-hold/`) and returns the expected order; a device run with the real files
+confirms the read path. When the files are unreadable (6.1 POCO) or absent (OnePlus), the code must
+fall through to the census without error.
 
 ### 7.3 Real kernel refusal — the diting's WALT pauser
 
@@ -293,8 +334,18 @@ excerpts for any cited conclusion).
 - A fail-closed check that fires too eagerly turns working runs into failures; it only fires when a
   role lands on a CPU other than the one the design requires, so a run that holds its CPUs is
   unchanged.
-- The logger fallback can pair a big-core victim with a little-core logger; the tool's scan is a
-  bulk writer and the design never required the two fastest cores, only distinct verified ones.
+- The logger is now stability-first, so it can be a little core while the victim is a big one; the
+  scan may be slower, but the design never required the two fastest cores, and the reader follows
+  the actual CPU.
+- The sysfs rank is best-effort and device-dependent: world-readable on the diting 5.10
+  (`0444/0644`), root-only on the 6.1.138 POCO (`0400/0600`), absent on the 6.6.66 OnePlus. The code
+  must fall through to the census silently, never fail the run because the files are missing.
+- The diting's 60 s sample (4 never paused, 5 ~61 %, 6 ~36 %, 7 ~90 %) is one sample, not a law;
+  the per-stage census is the local truth, and the sysfs rank is only its prior.
+- The census adds ~200–300 ms per stage (logger, leak, exec) — ~1 s on a one-attempt-per-boot route.
+  It runs at stage start, never inside the critical window.
+- `pin_set` can migrate between its members during a stage (even without a pause); the discovery and
+  base readers sample start and end, so a split churn is read from both buffers.
 - `sched_getcpu()` is vDSO; all new calls are outside the critical window.
 - The `child_hello`/`plant_ids` changes are internal to one binary; a stale staged tool from an
   older build fails the magic check and is replaced by the app's normal push.
