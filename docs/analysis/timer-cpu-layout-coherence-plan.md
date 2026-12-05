@@ -1,7 +1,8 @@
 # Timer route — the CPU layout must follow the CPUs the threads actually hold (plan, 2026-12-05)
 
-**Status: proposed, no code yet. L-level** — it changes the timer route's execution layout and the
-CPUs its trace readers scan. Awaiting operator approval before implementation.
+**Status: proposed, no code yet. L-level** — it changes the timer route's execution layout, the CPUs
+its trace readers scan, and the Native↔Kotlin outcome contract (a new terminal timer result that the
+UI must show). Awaiting operator approval before implementation.
 
 ## 1. Problem
 
@@ -68,10 +69,10 @@ victim (the logger, and the roles `pin_away` already guards).
 elsewhere, **update `g_cpus.log` to the landed CPU** (so `wake_cpu()`, `pick_free_cpu()`, the early
 spray exclusion list and the late fallbacks all see the real logger), log one line, and continue.
 If no verified CPU other than the victim accepts the pin, `derive_cpus()` returns -1 and the run
-exits 1 with:
+exits 4 (`TimerVerdict.LayoutLost`; §5) with:
 
 ```
-[-] layout: no CPU for the logger (victim cpu%d); retry on a fresh boot
+[-] layout: no CPU for the logger (victim cpu%d); nothing was planted
 ```
 
 The reader then follows the actual logger (§4.3), so the fallback is safe as long as it is not the
@@ -101,25 +102,31 @@ victim.
   `killer_cpu` for the killable trigger). The exec thread fills `cpu` with its landed CPU; the
   crasher/killer publish theirs in shared atomics and the exec waits briefly (outside the window)
   before sending the ids. The parent scans `read_cpu(ids.cpu)`.
-- **Spray** (P1.5): each spray thread stores its landed CPU in a shared array; the parent waits
+- **Spray** (P1): each spray thread stores its landed CPU in a shared array; the parent waits
   (bounded) before the release and checks that a thread planned for the victim actually holds it.
 
 ### 4.4 Fail-closed layout checks
 
-These are terminal for the run (exit 1, distinctive line, no same-boot retry — the CPU is gone):
+These are terminal for the run — **exit code 4** (`TimerVerdict.LayoutLost`), a distinctive line, no
+same-boot retry (the CPU is gone; §5 shows the user-facing result):
 
 - **Exec thread not on the victim.** The timer's trigger (crasher sharing the victim CPU, spray on
   the victim, the free event on the victim) is arranged around `g_cpus.victim`. If `ids.cpu !=
   g_cpus.victim`, fail before the route:
 
   ```
-  [-] plant%d layout: exec landed cpu%d, victim cpu%d; retry on a fresh boot
+  [-] layout: plant%d exec landed cpu%d, victim cpu%d; nothing was planted
   ```
 
 - **Crasher relation.** Non-gate core_state: `crasher_cpu == victim` (it must share the exec's
   CPU); gate arm: `crasher_cpu != victim` (it must not compete). Fail the plant otherwise.
 - **Logger shared with the victim** — already excluded by §4.2.
-- **Spray-on-victim** — if no thread planned for the victim holds it, fail the plant (§4.1 P1.5).
+- **Spray-on-victim** — if no thread planned for the victim holds it, fail the plant (§4.3).
+
+The tool does not park on this path: it kills the leaked child (`C`) and the plant target, then
+exits 4. The `CLONE_VM` helpers (lockers/crasher/sentinel) can outlive the target in today's
+failure paths, so the run still counts as boot-dirty and the UI asks for a reboot. A clean
+same-boot retry is P2 (§6).
 
 `pin_away()` call sites (lockers, gate, sentinel, target-leader-away) already exclude the planned
 victim; in P1 they keep the plan, and the fail-closed checks above catch the cases that matter.
@@ -127,18 +134,46 @@ Their own actual-CPU reporting and relationship checks are P2 (§6).
 
 ### 4.5 Unchanged
 
-The route/primitive, the profile fields, the windows and their syscall budget, the spray schedule,
-and the app's Kotlin contract. The hello and ids structs are internal to the one static binary, so
-their shape can change with no compatibility path.
+The route/primitive, the profile fields, the windows and their syscall budget, and the spray
+schedule. The hello and ids structs are internal to the one static binary, so their shape can change
+with no compatibility path.
 
-## 5. Failure verdicts
+## 5. UI wiring — the new outcome is a user-visible result, not a log line
 
-The tool exits 1 (the app's existing `failed`/`verdict=1` path) and logs a `[-] layout:` line naming
-the role, the planned CPU and the landed CPU. No Kotlin change is required; the exported log carries
-the retry guidance.
+The exit code alone is not enough: today any non-zero timer code takes the generic
+`timer_reboot_first` notice and a "Root was not obtained" notification, so the user cannot tell a
+paused CPU from a failed plant. The layout result gets its own path end to end:
+
+| layer | change |
+|---|---|
+| native (`src/timer/timer.c`) | print `[-] layout: …` and `_exit(4)`; nothing parked |
+| `app/.../shizuku/TimerVerdict.kt` | `const val LayoutLost = 4`; `of(line)` maps the `[-] layout:` marker too (the tailer may see the line before the process exit) |
+| `app/.../shizuku/GhostlockUserService.kt` | the terminal line becomes `timer verdict=4 (a CPU was paused; nothing was planted)` instead of the "parked tool" wording; return the code |
+| `app/.../ui/GhostlockViewModel.kt` (`runTimerNow`) | `code == LayoutLost` → specific result line, and show `timer_layout_lost_title/message`, **suppressing** the generic `timer_reboot_first` notice (the failure is a layout refusal, not a parked miss) |
+| `app/.../ui/GhostlockViewModel.kt` (`finishRunStatus`) | layout message for the status notification (`run_notif_layout_text`), same non-rooted status |
+| `app/src/main/res/values/strings.xml` + `values-zh` | `timer_layout_lost_title`, `timer_layout_lost_message`, `run_notif_layout_text` |
+
+String copy (en / zh):
+
+- title — "CPU paused during the run" / "运行中 CPU 被暂停"
+- message — "Android's CPU controller paused a core the timer route had picked, so the run could
+  not start. Reboot to reset the CPU layout, then try again." / "系统的 CPU 控制器暂停了定时器路线
+  选用的核心，本次运行无法开始。请重启以重置 CPU 布局后重试。"
+- notification — "The timer route did not start: a chosen CPU was paused. Reboot and try again." /
+  "定时器路线未启动：所选 CPU 被暂停。请重启后重试。"
+
+The run log keeps the exact cause (`[-] layout: exec landed cpu0, victim cpu5`, plus the new
+`ecpu=` field on the leak lines), so the exported report still carries the measurement. The Home
+"last run" chip stays `RunStatus.Failure` in this change: the chip is seeded from the run store,
+which has no reason field, so a persistent "CPU paused" state would need the store change in P2.
+The immediate dialog and the notification are the UI contract for now.
 
 ## 6. P2 (not this change)
 
+- Persist the layout outcome in the run store (`reason=layout` in `meta`), add
+  `RunStatus.LayoutLost` (Home chip and sheet footer), and seed it on app start; prove the helper
+  cleanup and then allow a same-boot retry (clearing the boot-attempt marker) when the pauser
+  rotation allows it.
 - Report and check the remaining roles' actual CPUs: target leader, lockers, gate, sentinel, killer
   (killable), the rest of the spray set.
 - Re-derive the layout between stages when a role moves, instead of failing, if a target device
@@ -150,12 +185,16 @@ the retry guidance.
 - `make -C src timer` (NDK static aarch64, `-Wall -Wextra`, zero warnings).
 - `make -C src lint-tidy`, `make -C src native-host-tests` (the shared `cpu_pin_test` covers the pin
   core; `timer.c` is not host-buildable because of raw syscalls).
+- **App**: `./gradlew --offline :app:assembleDebug` (JDK 25) and the JVM test
+  `:app:testDebugUnitTest --tests 'com.sesame.app.shizuku.TimerVerdictTest'`, extended with the
+  `[-] layout:` → `LayoutLost` mapping and a "children did not reach euid 0" veto check that the
+  layout result never reads as success.
 - **Fault injection**: `TIMER_REFUSE_CPU=<n>` makes `pin_cpu(n)` return `EINVAL` without a vendor
   pauser, so the fallback-and-follow path is testable in QEMU and on the diting:
   - refuse the log CPU → discovery/base still find their ids; the logger follows; the run proceeds
     to the plant;
   - refuse the victim CPU → discovery/base fine, the leak child follows and reports its CPU, and
-    the plant fails closed with the layout line (no crash, no wedge).
+    the plant exits 4 with the layout line; the app shows the layout dialog (instrumented build).
 - **QEMU**: the HONOR 5.15.194 timer rig (`external/port/honor-timing-qemu-2026-12-04/`), with and
   without the injection.
 - **Device**: diting with `SKIP_CPU_HOLD=1` (the WALT pauser runs) around a timer run; then the
@@ -172,3 +211,8 @@ the retry guidance.
 - `sched_getcpu()` is vDSO; all new calls are outside the critical window.
 - The `child_hello`/`plant_ids` changes are internal to one binary; a stale staged tool from an
   older build fails the magic check and is replaced by the app's normal push.
+- Exit code 4 is a new Native↔Kotlin contract: the app must recognize it before the tool is
+  shipped, or the user sees the generic failure notice. Ship the native and the app in the same
+  build (they already are).
+- A layout failure still leaves the boot dirty (the `CLONE_VM` helpers), so the UI keeps the reboot
+  guidance; only P2 may relax it after the cleanup is proven.
