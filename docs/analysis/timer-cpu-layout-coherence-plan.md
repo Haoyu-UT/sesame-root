@@ -50,24 +50,57 @@ trace read keeps targeting the CPU that was refused.
    (exec, crasher, spray-on-victim) is the timing design; a fallback there is a different run.
 3. **A refusal is data, not a silent re-route.** Every pin returns where the thread landed; the
    layout and the readers consume that value; an unsatisfiable layout is a failure, not a retry.
+4. **A refusal falls back to the best free verified CPU, not the lowest ID.** The fallback uses the
+   same preference as the plan (fastest first), skips the CPUs the role must avoid and the CPUs
+   another role already holds, and claims what it takes. No candidate left is the layout failure in
+   rule 3.
 
 All reporting happens **outside** the exploit's critical window: at thread start, before the go, or
 after the walk. No new syscall enters the window.
 
 ## 4. Design
 
-### 4.1 Pins report the landed CPU
+### 4.1 Pins report the landed CPU, and the fallback is ranked and claimed
 
 `pin_cpu()` returns the CPU it holds (the exact read-back already proves it) or `-1`; `pin_role()`
 and `pin_away()` propagate that. Existing callers that do not need the value ignore it (no
-`warn_unused_result`). `pin_role()` gains an `avoid` argument for the roles that must not share the
-victim (the logger, and the roles `pin_away` already guards).
+`warn_unused_result`).
+
+`derive_cpus()` also builds `g_rank[]`: the verified CPUs ordered by the plan's preference
+(descending `cpu_max_freq`, ties by lower ID, CPUs with no cpufreq last). This is the order **both**
+the plan and every fallback use.
+
+A per-process claim bitmap (`g_claimed`, one bit per verified CPU) records what a role already
+holds. `pin_role(pref, avoid, who)` becomes:
+
+1. try `pref`, unless it is in `avoid` — the claim bitmap does **not** veto a planned CPU, because
+   the exec and the non-gate crasher share the victim by design;
+2. on refusal, walk `g_rank` for the first verified CPU other than `pref` that is not in `avoid`
+   and not claimed;
+3. on success, claim it, log `moved from cpu%d to cpu%d`, and return it;
+4. if no candidate exists, return `-1` (the layout failure).
+
+Today every refusal falls through `g_avail` in ascending order, so the main thread, the leak child
+and the spray all land on CPU 0 — the slowest core, and one buffer shared by unrelated roles. The
+ranked fallback keeps the replacement as close as possible to the plan: on the T3x with victim 4 and
+logger 5 refused, the logger moves to **CPU 6**, not 0; with victim 5, logger 6, the leak child moves
+to **CPU 4**. The claim bitmap keeps two roles off the same CPU.
+
+The claim scope is per process. The main process holds the logger and the spray threads; the leak
+child inherits a copy and claims its own exec CPU (the parent learns it from the hello); the target
+process holds the leader, exec, lockers, crasher and sentinel (the `CLONE_VM` helpers share the mm).
+The parent still checks the planned relationships against the reported actuals (§4.4).
+
+`pin_away()` is the same walk with the victim in `avoid`; its callers keep their own extra
+exclusions (the gate must not take the crasher's CPU, etc.).
 
 ### 4.2 The logger (main thread)
 
-`derive_cpus()` pins main to the planned logger with `avoid = victim`. If the fallback lands
-elsewhere, **update `g_cpus.log` to the landed CPU** (so `wake_cpu()`, `pick_free_cpu()`, the early
-spray exclusion list and the late fallbacks all see the real logger), log one line, and continue.
+`derive_cpus()` pins main to the planned logger with `avoid = victim`. A refusal takes the ranked,
+claimed fallback (§4.1) — the next-fastest verified CPU that is not the victim — and **updates
+`g_cpus.log` to the landed CPU** (so `wake_cpu()`, `pick_free_cpu()`, the early spray exclusion list
+and the late fallbacks all see the real logger). One line records the move; the run continues.
+
 If no verified CPU other than the victim accepts the pin, `derive_cpus()` returns -1 and the run
 exits 4 (`TimerVerdict.LayoutLost`; §5) with:
 
@@ -97,13 +130,18 @@ victim.
   The parent reads the child's hello record (not a bare int), uses `cpu` as the buffer to scan for
   the exec cred allocation, and treats `ok == 0` (no CPU accepted) as a layout failure, not a race
   miss. The parent's own fork/task allocation buffer is the parent's `sched_getcpu()` at fork time
-  (the logger's actual CPU). `[cred]` gains `ecpu=%d`.
+  (the logger's actual CPU). `[cred]` gains `ecpu=%d`. A refused victim takes the ranked walk with
+  the logger in `avoid` (so the exec allocations and the parent's scans stay on separate buffers)
+  and claims its CPU; the hello carries that CPU.
 - **Plant victim capture** (`:2406`): `struct plant_ids` gains `int cpu; int crasher_cpu;` (and
   `killer_cpu` for the killable trigger). The exec thread fills `cpu` with its landed CPU; the
   crasher/killer publish theirs in shared atomics and the exec waits briefly (outside the window)
   before sending the ids. The parent scans `read_cpu(ids.cpu)`.
 - **Spray** (P1): each spray thread stores its landed CPU in a shared array; the parent waits
   (bounded) before the release and checks that a thread planned for the victim actually holds it.
+  Non-victim spray threads take the ranked, claimed fallback — they spread across the free verified
+  CPUs instead of stacking on CPU 0. The thread planned for the victim is a choreography role: its
+  refusal is fail-closed (§4.4), not a diverse fallback.
 
 ### 4.4 Fail-closed layout checks
 
@@ -122,6 +160,8 @@ same-boot retry (the CPU is gone; §5 shows the user-facing result):
   CPU); gate arm: `crasher_cpu != victim` (it must not compete). Fail the plant otherwise.
 - **Logger shared with the victim** — already excluded by §4.2.
 - **Spray-on-victim** — if no thread planned for the victim holds it, fail the plant (§4.3).
+- **No candidate for a role** — the ranked walk of §4.1 exhausted the verified CPUs (all avoided or
+  claimed); the same layout result.
 
 The tool does not park on this path: it kills the leaked child (`C`) and the plant target, then
 exits 4. The `CLONE_VM` helpers (lockers/crasher/sentinel) can outlive the target in today's
@@ -202,14 +242,15 @@ through `pin_cpu`, so the layout probe still verifies the CPU and only the role 
 
 | injection | expected |
 |---|---|
-| `5:main` | `[cpu] main: cpu5 refused`, `moved … to cpu0`; `[ids]` names CPU 0 and the pairing succeeds; the run continues |
-| `5:leak child` | the child reports `ecpu=0`; `[cred] … ecpu=0 recs>0`; the leak reaches the plant |
-| `5:exec` | `[-] layout: plantN exec landed cpu0, victim cpu5`; exit 4; the app shows the layout dialog and notification |
+| `5:main` | `[cpu] main: cpu5 refused`, `moved from cpu5 to cpu6` — the next-fastest free CPU, **not** CPU 0; `[ids]` names CPU 6 and the pairing succeeds; the run continues |
+| `5:leak child` | the child reports `ecpu=4` (next-fastest free; the logger's CPU is in `avoid`); `[cred] … ecpu=4 recs>0`; the leak reaches the plant |
+| `5:exec` | the exec's ranked fallback takes `cpu4`; `[-] layout: plantN exec landed cpu4, victim cpu5`; exit 4; the app shows the layout dialog and notification |
 | `5:crasher` (gate and non-gate) | the relationship check fails the plant before the route |
 | `5` with no role | every pin that names CPU 5 is refused; the logger path and the plant path both exercise their fail-closed branches |
+| `5:main` + `5:leak child` (two entries) | the two fallbacks claim different CPUs (6 and 4), not both CPU 0 — the claim bitmap |
 
-QEMU: the HONOR 5.15.194 timer rig (`external/port/honor-timing-qemu-2026-12-04/`) with the
-environment injection; the app-side UI is verified on the device (7.4).
+CPU numbers in the table are the T3x's; the QEMU rig has its own verified set (use its reachable
+CPUs in the injection), and the app-side UI is verified on the device (7.4).
 
 ### 7.3 Real kernel refusal — the diting's WALT pauser
 
