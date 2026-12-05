@@ -164,16 +164,13 @@ String copy (en / zh):
 
 The run log keeps the exact cause (`[-] layout: exec landed cpu0, victim cpu5`, plus the new
 `ecpu=` field on the leak lines), so the exported report still carries the measurement. The Home
-"last run" chip stays `RunStatus.Failure` in this change: the chip is seeded from the run store,
-which has no reason field, so a persistent "CPU paused" state would need the store change in P2.
-The immediate dialog and the notification are the UI contract for now.
+"last run" chip stays `RunStatus.Failure` — **operator decision 2026-12-05: a layout failure is a
+failure** — so no `RunStatus`/run-store change; the dialog and the notification are the UI contract.
 
 ## 6. P2 (not this change)
 
-- Persist the layout outcome in the run store (`reason=layout` in `meta`), add
-  `RunStatus.LayoutLost` (Home chip and sheet footer), and seed it on app start; prove the helper
-  cleanup and then allow a same-boot retry (clearing the boot-attempt marker) when the pauser
-  rotation allows it.
+- Prove the helper cleanup (`CLONE_VM` lockers/crasher/sentinel) and then allow a same-boot retry
+  (clearing the boot-attempt marker) when the pauser rotation allows it.
 - Report and check the remaining roles' actual CPUs: target leader, lockers, gate, sentinel, killer
   (killable), the rest of the spray set.
 - Re-derive the layout between stages when a role moves, instead of failing, if a target device
@@ -182,24 +179,73 @@ The immediate dialog and the notification are the UI contract for now.
 
 ## 7. Tests and gates
 
+### 7.1 Build gates
+
 - `make -C src timer` (NDK static aarch64, `-Wall -Wextra`, zero warnings).
 - `make -C src lint-tidy`, `make -C src native-host-tests` (the shared `cpu_pin_test` covers the pin
   core; `timer.c` is not host-buildable because of raw syscalls).
 - **App**: `./gradlew --offline :app:assembleDebug` (JDK 25) and the JVM test
   `:app:testDebugUnitTest --tests 'com.sesame.app.shizuku.TimerVerdictTest'`, extended with the
-  `[-] layout:` → `LayoutLost` mapping and a "children did not reach euid 0" veto check that the
-  layout result never reads as success.
-- **Fault injection**: `TIMER_REFUSE_CPU=<n>` makes `pin_cpu(n)` return `EINVAL` without a vendor
-  pauser, so the fallback-and-follow path is testable in QEMU and on the diting:
-  - refuse the log CPU → discovery/base still find their ids; the logger follows; the run proceeds
-    to the plant;
-  - refuse the victim CPU → discovery/base fine, the leak child follows and reports its CPU, and
-    the plant exits 4 with the layout line; the app shows the layout dialog (instrumented build).
-- **QEMU**: the HONOR 5.15.194 timer rig (`external/port/honor-timing-qemu-2026-12-04/`), with and
-  without the injection.
-- **Device**: diting with `SKIP_CPU_HOLD=1` (the WALT pauser runs) around a timer run; then the
-  T3x reporter retries the next build. Evidence in a tracked session directory (minimum kit:
-  `dmesg-tail.txt`, `kmsg-polled.txt`; excerpts for any cited conclusion).
+  `[-] layout:` → `LayoutLost` mapping and a veto check that the layout result never reads as
+  success.
+
+### 7.2 Deterministic — the refusal injection (tests the logic, not the kernel)
+
+`pin_cpu(cpu, who)` refuses `cpu` when the injection names it; `cpu_pin_probe()` does **not** go
+through `pin_cpu`, so the layout probe still verifies the CPU and only the role pin fails — the
+"verified, then taken away" signature, without a vendor pauser. Two carriers:
+
+- direct / QEMU: environment `TIMER_REFUSE_CPU=<cpu>[:<role>]` (role is the `who` string, e.g.
+  `5:main`, `5:leak child`, `5:exec`);
+- the Shizuku/app path: a file `<workDir>/timer-refuse` (the UserService's environment cannot be set
+  by the lab), same `cpu[:role]` syntax, read once at startup.
+
+| injection | expected |
+|---|---|
+| `5:main` | `[cpu] main: cpu5 refused`, `moved … to cpu0`; `[ids]` names CPU 0 and the pairing succeeds; the run continues |
+| `5:leak child` | the child reports `ecpu=0`; `[cred] … ecpu=0 recs>0`; the leak reaches the plant |
+| `5:exec` | `[-] layout: plantN exec landed cpu0, victim cpu5`; exit 4; the app shows the layout dialog and notification |
+| `5:crasher` (gate and non-gate) | the relationship check fails the plant before the route |
+| `5` with no role | every pin that names CPU 5 is refused; the logger path and the plant path both exercise their fail-closed branches |
+
+QEMU: the HONOR 5.15.194 timer rig (`external/port/honor-timing-qemu-2026-12-04/`) with the
+environment injection; the app-side UI is verified on the device (7.4).
+
+### 7.3 Real kernel refusal — the diting's WALT pauser
+
+The class is the vendor `core_ctl`, already measured and countered by
+`scripts/cpu-active-hold.sh`: it keeps `min_cpus` of each cluster in `cpu_active_mask` and rotates
+which, while `/sys/devices/system/cpu/online` and the cpusets still look perfect. The readout is
+`/sys/devices/system/cpu/hyp_core_ctl/status` (`active_cpus=` vs `online_cpus=`).
+
+- **Natural reproduction:** run the timer without the hold (`SKIP_CPU_HOLD=1`, or
+  `sh scripts/cpu-active-hold.sh off` before the run). The pauser then removes CPU 4/5/6 for
+  seconds at a time; repeat fresh-boot runs until `[cpu] … refused` appears. The diting's timer
+  series was 10/10 **because** the hold (`CPU hold 4,7`) was taken; removing it is the A/B.
+- **Give the pauser headroom deterministically:** as root, lower the cluster's `min_cpus`
+  (`echo 1 > /sys/devices/system/cpu/cpu4/core_ctl/min_cpus`; the stock values are recorded by
+  `cpu-active-hold.sh`). It still rotates *which* CPU, so it reproduces the class but not a chosen
+  CPU.
+- **Choose the CPU and the moment:** CPU hotplug is the direct stop —
+  `echo 0 > /sys/devices/system/cpu/cpu5/online` (root), verify with `taskset 20 true` (toybox
+  parses `20` hex = CPU 5; it must fail `EINVAL`), then `echo 1` to restore. Whether the vendor
+  lets a gold CPU go offline is unmeasured (the pauser works without changing `online`); if it is
+  refused, a cgroup cpuset that excludes CPU 5 (write the timer process into it after the layout
+  probe) is the equivalent lever. Both are timed against a probe→pin window of ~1 ms, so they are
+  best-effort; the injection in 7.2 is the deterministic version of the same refusal.
+- The T3x reproduces it naturally; the reporter's retry of the next build is the real-device gate,
+  with the export's `[cpu]`/`[ids]`/`[-] layout:` lines read as the measurement.
+
+### 7.4 UI wiring
+
+On the diting with the instrumented build and a `timer-refuse` file (`5:exec` is the reliable
+fail-closed), one timer run must show: the layout dialog (not the generic reboot-first notice), the
+layout notification, and `timer verdict=4 (a CPU was paused; nothing was planted)` in the run log.
+A second run with `5:main` must NOT show the dialog and must proceed past discovery — that is the
+reader-follow path.
+
+Evidence in a tracked session directory (minimum kit: `dmesg-tail.txt`, `kmsg-polled.txt`;
+excerpts for any cited conclusion).
 
 ## 8. Risks
 
