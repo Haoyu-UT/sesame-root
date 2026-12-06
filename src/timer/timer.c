@@ -288,14 +288,14 @@ struct plant_stage
     _Atomic unsigned gate_vmas;
 };
 static struct plant_stage *g_stage_page;
-/* The preflight's calibrated post-handshake margin (ns); 0 keeps the
- * iteration spin. */
+/* The preflight's measured post-handshake margin (ns): diagnostic only, never
+ * wired into the window (the exec thread keeps the iteration spin). */
 static unsigned long long g_preflight_margin_ns;
 static unsigned g_preflight_n = 2;
 static unsigned g_preflight_factor = 3;
 static unsigned long long g_preflight_floor_ns = 200000ull;
 static unsigned long long g_preflight_cap_ns = 2000000ull;
-static int g_preflight_on = -1;
+static int g_preflight_on; /* 0 = off (default); 1 = diagnostic rehearsal only */
 
 static unsigned long long now_ns(void)
 {
@@ -1707,18 +1707,10 @@ static void *exec_thread(void *x)
                     atomic_store(&g_stage_page->t[3], t3);
                     atomic_store(&g_stage_page->stage, 3);
                 }
-                if (g_preflight_margin_ns)
-                {
-                    unsigned long long until = t3 + g_preflight_margin_ns;
-
-                    while (now_ns() < until)
-                        ;
-                }
-                else
-                {
-                    for (i = 0; i < g_gate_spin; i++)
-                        __asm__ volatile("" ::: "memory");
-                }
+                /* No calibration wiring: the measured margin is diagnostic
+                 * only, and the window keeps the iteration spin. */
+                for (i = 0; i < g_gate_spin; i++)
+                    __asm__ volatile("" ::: "memory");
             }
         }
     }
