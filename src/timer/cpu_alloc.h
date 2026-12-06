@@ -33,6 +33,16 @@ enum cpu_alloc_status {
     CPU_ALLOC_E_TRIGGER = -4,
 };
 
+enum cpu_alloc_role {
+    CPU_ALLOC_ROLE_VICTIM = 0,
+    CPU_ALLOC_ROLE_LOGGER,
+    CPU_ALLOC_ROLE_LOCKER,
+    CPU_ALLOC_ROLE_GATE,
+    CPU_ALLOC_ROLE_CRASH,
+    CPU_ALLOC_ROLE_WAKE,
+    CPU_ALLOC_ROLE_LEAK,
+};
+
 /* One CPU's facts. The core_ctl fields are zero with ctl_present = 0 when the
  * controller is absent or unreadable; probes == 0 means the census did not
  * run for this CPU. */
@@ -75,6 +85,16 @@ struct cpu_plan {
 
 /* Returns CPU_ALLOC_OK or a negative cpu_alloc_status. */
 int cpu_alloc(const struct cpu_fact *facts, int n, int trigger, struct cpu_plan *out);
+
+/* The runtime fallback after a planned CPU is refused at pin time. Uses the
+ * role's rank order and class limit; skips the role's avoid set and the CPUs
+ * already held by other roles (their actuals). The caller passes the refused
+ * CPU in avoid or taken; a retry of it is a separate, explicit step.
+ * Returns a CPU >= 0, or the role's failure code (E_VICTIM / E_TRIGGER /
+ * E_NO_CPU). */
+int cpu_alloc_fallback(const struct cpu_fact *facts, int n, int role,
+                       const int *avoid, int n_avoid,
+                       const int *taken, int n_taken);
 
 const char *cpu_alloc_status_name(int status);
 

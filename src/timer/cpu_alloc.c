@@ -128,6 +128,94 @@ static void add_mask(int *mask, int *n_mask, int cpu)
     mask[(*n_mask)++] = cpu;
 }
 
+static int in_list(const int *list, int n, int cpu)
+{
+    int i;
+
+    if (list == NULL)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (list[i] == cpu)
+            return 1;
+    return 0;
+}
+
+/* The class limit each role may fall back to: the timing roles S0/S1, the
+ * lockers S0-S2, the logger/leak any (they are followed and report). */
+static int role_class_limit(int role)
+{
+    switch (role) {
+    case CPU_ALLOC_ROLE_VICTIM:
+    case CPU_ALLOC_ROLE_GATE:
+    case CPU_ALLOC_ROLE_CRASH:
+    case CPU_ALLOC_ROLE_WAKE:
+        return CLS_S1;
+    case CPU_ALLOC_ROLE_LOCKER:
+        return CLS_S2;
+    default: /* LOGGER, LEAK */
+        return CLS_S3;
+    }
+}
+
+static int (*role_cmp(int role))(const struct cand *, const struct cand *)
+{
+    switch (role) {
+    case CPU_ALLOC_ROLE_VICTIM:
+    case CPU_ALLOC_ROLE_GATE:
+    case CPU_ALLOC_ROLE_CRASH:
+        return cmp_fast;
+    case CPU_ALLOC_ROLE_LOCKER:
+    case CPU_ALLOC_ROLE_WAKE:
+        return cmp_low;
+    default: /* LOGGER, LEAK */
+        return cmp_stable;
+    }
+}
+
+static int role_fail(int role)
+{
+    switch (role) {
+    case CPU_ALLOC_ROLE_VICTIM:
+        return CPU_ALLOC_E_VICTIM;
+    case CPU_ALLOC_ROLE_GATE:
+    case CPU_ALLOC_ROLE_CRASH:
+        return CPU_ALLOC_E_TRIGGER;
+    default:
+        return CPU_ALLOC_E_NO_CPU;
+    }
+}
+
+int cpu_alloc_fallback(const struct cpu_fact *facts, int n, int role,
+                       const int *avoid, int n_avoid,
+                       const int *taken, int n_taken)
+{
+    struct cand c[CPU_ALLOC_MAX_CPUS];
+    int (*cmp)(const struct cand *, const struct cand *);
+    int n_c = 0;
+    int limit;
+    int i;
+
+    if (role < CPU_ALLOC_ROLE_VICTIM || role > CPU_ALLOC_ROLE_LEAK || facts == NULL || n <= 0)
+        return CPU_ALLOC_E_NO_CPU;
+    limit = role_class_limit(role);
+    cmp = role_cmp(role);
+    for (i = 0; i < n && n_c < CPU_ALLOC_MAX_CPUS; i++) {
+        if (!verified(&facts[i]))
+            continue;
+        if (cpu_class(&facts[i]) > limit)
+            continue;
+        if (in_list(avoid, n_avoid, facts[i].cpu) || in_list(taken, n_taken, facts[i].cpu))
+            continue;
+        c[n_c].f = &facts[i];
+        c[n_c].cls = cpu_class(&facts[i]);
+        n_c++;
+    }
+    if (n_c == 0)
+        return role_fail(role);
+    sort_cand(c, n_c, cmp);
+    return c[0].f->cpu;
+}
+
 int cpu_alloc(const struct cpu_fact *facts, int n, int trigger, struct cpu_plan *out)
 {
     struct cand all[CPU_ALLOC_MAX_CPUS];

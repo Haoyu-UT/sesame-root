@@ -1,7 +1,7 @@
 # Timer route — CPU allocation specification (2026-12-06)
 
 **Status: allocator implemented and host-tested 2026-12-06** (`src/timer/cpu_alloc.{c,h}`,
-`core/tests/cpu_alloc_test.cpp`: 60 checks, 0 failed; all V1–V6 vectors and the killable case). The
+`core/tests/cpu_alloc_test.cpp`: 68 checks, 0 failed; all V1–V6 vectors, the killable case and the fallback vectors). The
 gather/apply integration in `timer.c` (affinity, probes, census, core_ctl reads, the pin shapes,
 the hello/ids reports, the fail-closed path) and the UI wiring are still pending. This is the single description of how the
 timer's threads are placed. It turns `timer-cpu-layout-coherence-plan.md` and
@@ -111,6 +111,26 @@ The plan is a snapshot. The pipeline refreshes the facts (sysfs + census) at eac
 The victim band and the logger are fixed at startup; the later roles avoid the logger's **actual**
 CPU, not its planned one.
 
+### 4.1 The runtime fallback
+
+The plan is a snapshot; a planned CPU can be refused between the plan and the pin. The apply layer
+calls `cpu_alloc_fallback(facts, n, role, avoid, n_avoid, taken, n_taken)`:
+
+- the role's rank: victim/gate/crash `rank_fast`, logger/leak `rank_stable`, lockers/wake
+  `rank_low`;
+- the role's class limit: victim/gate/crash/wake ≤ S1, lockers ≤ S2, logger/leak any;
+- it skips the role's `avoid` set and the CPUs other roles already hold (their actuals);
+- the refused CPU is passed in `avoid`/`taken`, so the fallback never returns it — retrying it is a
+  separate, explicit step (and only after a new census);
+- no candidate returns the role's failure: `E_VICTIM` / `E_TRIGGER` / `E_NO_CPU`, which the caller
+  maps to sharing the logger or failing the run.
+
+This is where the fallback diversity lives: the replacement walks the same rank the plan used, not
+`g_avail` ascending, and the claims keep two roles off the same CPU. The test vectors cover a
+refused logger (the next stable CPU, not the victim or the refused one), a refused victim (the
+remaining gold, then a little as the spec's S0/S1 limit), a refused gate (the role failure), and the
+4-core logger/locker replacements.
+
 ## 5. Invariants and failures
 
 - **I1** `class(victim) <= S1` and the victim's band is the fastest band with any S0/S1 CPU.
@@ -181,7 +201,8 @@ refusals put 5 and 7 in S3 without the sysfs.
   Output: the plan + a failure code + a reason string. No syscalls, no I/O.
 - `src/timer/timer.c` — the gather/apply layer: `sched_getaffinity`, the exact probes, the census,
   the core_ctl reads, the class computation, then `cpu_alloc()`, then the pins
-  (`pin_exact`/`pin_set`) and the actual-CPU reports (`sched_getcpu`, hello, ids).
+  (`pin_exact`/`pin_set`), `cpu_alloc_fallback()` on a refusal, and the actual-CPU reports
+  (`sched_getcpu`, hello, ids).
 - Host test `core/tests/cpu_alloc_test` — feeds V1–V6 and asserts the plan and the failure codes.
   Added to `NATIVE_HOST_TESTS`.
 - Device tests: the injection (`cpu:probe`, `cpu:role[:who]`) and the 4-core series.

@@ -242,6 +242,65 @@ void test_killable() {
     expect_int("K crash", p.crash, -1);
 }
 
+/* The runtime fallback: a refined plan CPU is refused at pin time; the role
+ * rank, its class limit, the avoid set and the other roles' actuals decide
+ * the replacement. */
+void test_fallback() {
+    cpu_fact stock[8] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(2, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(3, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(5, 2745600, 1, 2, 3, 2, 2, 1, 16, 9),
+        fact(6, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(7, 3187200, 1, 0, 1, 0, 0, 1, 16, 9),
+    };
+    cpu_fact held4[4] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(6, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+    };
+    const int victim = 4;
+    const int taken_gold[] = {4};
+    const int taken_victim_logger[] = {4, 6};
+    const int gate_avoid[] = {4, 0};
+    const int gate_taken[] = {1, 2, 3, 6};
+    const int logger_refused[] = {0};
+    const int logger_taken[] = {6};
+    const int leak_avoid[] = {0};
+
+    /* The logger's planned CPU 0 is refused: the caller passes it in taken,
+     * and the next stable CPU is 1 (not the victim 4, not the refused 0). */
+    expect_int("FB logger", cpu_alloc_fallback(stock, 8, CPU_ALLOC_ROLE_LOGGER,
+                                               &victim, 1, logger_refused, 1), 1);
+    /* The victim 4 is refused: the fastest remaining S0/S1 is the gold 6. */
+    expect_int("FB victim", cpu_alloc_fallback(stock, 8, CPU_ALLOC_ROLE_VICTIM,
+                                               nullptr, 0, taken_gold, 1), 6);
+    /* Both gold CPUs are gone: the victim falls to a little S0 (the spec's
+     * S0/S1 limit; a timing risk the caller may choose to fail on). */
+    expect_int("FB victim little", cpu_alloc_fallback(stock, 8, CPU_ALLOC_ROLE_VICTIM,
+                                                      nullptr, 0, taken_victim_logger, 2), 0);
+    /* No S0/S1 left for the gate: the role failure, so the caller shares the
+     * logger. */
+    expect_int("FB gate none", cpu_alloc_fallback(stock, 8, CPU_ALLOC_ROLE_GATE,
+                                                  gate_avoid, 2, gate_taken, 4),
+               CPU_ALLOC_E_TRIGGER);
+    expect_int("FB wake none", cpu_alloc_fallback(stock, 8, CPU_ALLOC_ROLE_WAKE,
+                                                  gate_avoid, 2, gate_taken, 4),
+               CPU_ALLOC_E_NO_CPU);
+    /* 4 cores: the logger's 6 refused; the S0 little 0 wins over the victim 4. */
+    expect_int("FB 4c logger", cpu_alloc_fallback(held4, 4, CPU_ALLOC_ROLE_LOGGER,
+                                                  &victim, 1, logger_taken, 1), 0);
+    /* The locker's 6 refused; the low-ID S0 little 0 wins. */
+    expect_int("FB 4c locker", cpu_alloc_fallback(held4, 4, CPU_ALLOC_ROLE_LOCKER,
+                                                  &victim, 1, logger_taken, 1), 0);
+    /* The leak mask excludes the logger; the first stable CPU is 1. */
+    expect_int("FB leak", cpu_alloc_fallback(stock, 8, CPU_ALLOC_ROLE_LEAK,
+                                             leak_avoid, 1, nullptr, 0), 1);
+}
+
 } // namespace
 
 int main() {
@@ -253,6 +312,7 @@ int main() {
     test_v5_all_s3();
     test_v6_no_controller();
     test_killable();
+    test_fallback();
     std::printf("cpu_alloc_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
