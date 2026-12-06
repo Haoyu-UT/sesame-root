@@ -111,9 +111,9 @@ Two consequences:
 
 ### 3.2 Placement table
 
-`c1..c6` are six distinct CPUs (one owner each); `S1..S5` are sets; `S6/S7` are the spray's two
-schedules. A workload on the same `cN` as another shares that CPU deliberately; workloads on
-different `SN` are never concurrently busy.
+`c1..c6` are six distinct CPUs (one owner each). `S1` is the set of CPUs outside `c1..c6`; `S2` is
+all verified CPUs, used only after the trigger window. "Attached" means the workload runs on a
+trigger CPU it does not own; its window does not add a core.
 
 | workload | busy window | placement |
 |---|---|---|
@@ -121,20 +121,20 @@ different `SN` are never concurrently busy.
 | gate | trigger | **c2** |
 | crasher | trigger (gate arm) | **c3** (non-gate: c1) |
 | locker ×3 | trigger | **c4, c5, c6** |
-| leader | start → crash | c1 (attached to the victim) / **S1** with `leader_away` |
-| sentinel | parked | c4 (attached to locker 1) / **S2** |
-| logger (parent) | all windows | **S3** |
-| leak child — exec | leak | **S4** |
-| leak child — spin / wake | plant | **S5** |
-| spray ×8 | early burst | **S6** (outside c1–c6) |
-| spray ×8 | after-zombie burst | **S7** (all CPUs) |
+| leader | start → crash | c1 (attached to the victim) / c4 (attached, `leader_away`) |
+| sentinel | parked | c4 (attached to locker 1) |
+| logger (parent) | all windows | **S1** |
+| leak child — exec | leak | **S1** |
+| leak child — spin / wake | plant | **S1** |
+| spray ×8 — early burst | trigger | **S1** |
+| spray ×8 — after-zombie | post-trigger | **S2** (all CPUs) |
 
-Live diting instantiation: `c1..c6 = 4, 6, 3, 0, 1, 2`; the only CPUs outside that set are the two
-spares `{5, 7}`, so `S1..S5` all draw from those two. They are kept disjoint at runtime by the
-claim: the logger and the leak child never hold the same actual CPU, and the wake spin takes what
-the leak child releases. On a device with more than eight CPUs the sets can be physically disjoint.
-`S6` is the spares (the early spray avoids the trigger CPUs); `S7` is every verified CPU, because
-the freed page is zone-shared.
+Live diting instantiation: `c1..c6 = 4, 6, 3, 0, 1, 2`; `S1 = {5, 7}` (the only CPUs outside the
+six). The logger, the leak child and the wake share `S1`; the runtime claim keeps the logger and
+the leak child on different *actual* CPUs while both are live (the logger takes the better spare,
+the leak child the other, the wake reuses what the leak releases). `S2` overlaps `c1..c6` only
+temporally: the after-zombie spray runs when the trigger roles have released their cores. On a
+device with more than eight CPUs, `S1` holds more than two members and the sharing becomes freer.
 
 ## 4. Assignment
 
@@ -164,8 +164,8 @@ choose_layout(plan):
     crash = first {cls <= S1, != victim, != gate, != log}
     if gate or crash missing: layout failure (exit 4)
     lockers = first 3 {cls <= S2, != victim, != gate/crash, != log}
-    spray  = sets: early over the verified CPUs outside victim/log/lockers,
-             after-zombie over all; no exact role, no fail-closed
+    spray  = sets: early over S1 (the CPUs outside c1..c6, the gate/crash CPUs
+             reported in ids), after-zombie over all; no exact role, no fail-closed
     wake   = first {outside victim/log/lockers/gate/crash}, preferring the risky spares
              (it is the leak child's spin CPU after the hello; competing with a critical
              role there is not acceptable); else log
@@ -218,7 +218,7 @@ Assume the census confirms 5 and 7 refuse, and 0–4/6 are clean:
 | crasher (gate arm) | exact, S0/S1 away | 3 |
 | lockers (plant) | exact ×3 | 0, 1, 2 |
 | sentinel | shares a locker (parks) | 0 |
-| spray ×8 | sets: early over the non-trigger CPUs, after-zombie over all | e.g. `{0,2,3,5,7}` and all |
+| spray ×8 | S1 (early) / all (after) | `{5,7}` / all |
 | wake (leak spin) | risky spare outside the roles | 5 |
 | leader | shares the victim | 4 |
 
