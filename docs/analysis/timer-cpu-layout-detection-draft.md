@@ -163,8 +163,16 @@ Practically:
 
 So the detection's feasibility check is the required set, not the six: if the three trigger CPUs
 (all S0/S1) and one logger CPU cannot be found, the layout fails with the layout verdict; if they
-can, the lockers/the rest degrade and the run logs it. A 4-core phone is a candidate, not an
-exclusion; its `core_state` success rate is unmeasured (no such rig has run the timer route yet).
+can, the lockers/the rest degrade and the run logs it.
+
+**Measured 2026-12-06 (n=1):** a 4-CPU affinity (`{0,1,4,6}`, taskset 53, CPU-active hold 4,6) ran
+the current frequency layout — `victim=4 log=6 lockers=0,1,0`, the gate/crasher/wake on the logger's
+CPU 6 — and completed all three stages on the first attempt (child `uid=0 euid=-120`, worker
+`u:r:kernel:s0`, enforce restored). So a 4-core phone is a candidate, not an exclusion, and even the
+worst sharing the current code can produce was tolerated once. Record:
+[`external/port/timer-4core-2026-12-06/`](../../../external/port/timer-4core-2026-12-06/README.md).
+The current layout's duplicate locker (`0,1,0`) and the free-CPU fallback are still bugs to fix; a
+4-core series (n≥10) is the next measurement.
 
 ## 4. Assignment
 
