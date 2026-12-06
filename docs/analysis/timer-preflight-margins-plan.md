@@ -3,11 +3,12 @@
 Level: **L** — core_state trigger, attack-critical path. Plan first, then code
 (`AGENTS.md`); this document is the operator-approval artifact.
 
-Status: **implemented 2026-12-06 (`bf588e59`); device-gated on the diting 5.15.41 (both
-A/B arms carried the chain) and on the 5.10.236 stock (the route completed); see
-`device-gates/timer-preflight-ab-2026-12-06.md`. The preflight measures the store→fault gap
-(104–417 ns on the rigs), so the margin sits at the 200 µs floor; the gate count is 50000
-with the shrink fallback. Remaining: the POCO/OnePlus preflight values and the session
+Status: **implemented 2026-12-06 (`bf588e59`, `54593875`, `71fb94d2`); device-gated on the
+diting 5.15.41 (both A/B arms carried the chain) and on the 5.10.236 stock (the route
+completed); see `device-gates/timer-preflight-ab-2026-12-06.md`. The preflight is an
+always-on diagnostic: it logs the store→fault gap (104–417 ns on the rigs) but its margin is
+not wired into the window — the exec thread keeps the iteration spin. The gate count is
+50000 with the shrink fallback. Remaining: the POCO/OnePlus values and the session
 records.**
 
 ## Baseline
@@ -39,11 +40,11 @@ records.**
 
 ## Goal and constraints
 
-Goal: replace the iteration margins with **time margins measured on the device by an
-in-process preflight** that runs after the execution button press and before the first real
-plant, raise the gate's hold floor to the VMA count the device needs, and stamp the stages in
-every real plant so the margins and the hold are visible in situ and the parent can decide
-proceed-vs-replant from the stage word before the next stage.
+Goal: measure the device's timing with an **in-process preflight** that runs after the
+execution button press and before the first real plant, raise the gate's hold floor to the
+VMA count the device needs, and stamp the stages in every real plant so the stages, the hold
+and the measured gap are visible in situ. The measurement is diagnostic: the exec thread
+keeps the iteration spin, and the parent uses the stage word to decide proceed-vs-replant.
 
 Constraints:
 
@@ -55,8 +56,8 @@ Constraints:
 - The preflight must not leave a process behind: its helpers are killed by process group
   (`setpgid` in the target, `kill(-T, SIGKILL)`), because the gate/locker helpers otherwise
   loop on `g_stop` in a dead mm.
-- Preflight failure falls back to the current constants; `TIMER_PREFLIGHT=0` restores
-  today's behavior exactly.
+- The preflight never gates the plant: a failed rehearsal logs and the window keeps the
+  iteration spin. There is no off switch (the rehearsal costs two short target lifetimes).
 - No change to the lockers, the CPU layout, the choreography, or the killable trigger.
   The gate range's VMA count becomes a parameter (step 7); its structure — the fragmented
   memfd range and the one long `mprotect` — is unchanged.
@@ -83,18 +84,19 @@ the crasher-side pre-fault delay; adaptive tuning across the stage attempts.
    ready/ack/ids handshake and releases the timer-go pipe; it waits for the target to exit,
    reads the stage page, and computes
    `margin = clamp(k * (t_crash_fault - t_crash_flag), floor, cap)`, `k = 3`,
-   `floor = 200 µs`, `cap = 2 ms`. Two rehearsals (`TIMER_PREFLIGHT_N`), take the max gap.
+   `floor = 200 µs`, `cap = 2 ms`. Two rehearsals (`TIMER_PREFLIGHT_N` via the tuning), take
+   the max gap; the result is logged for diagnosis only.
    The clamp is two-sided: the floor keeps a small or lucky sample from shortening the
    margin below the known-working ~0.26 ms spin; the cap keeps a preemption outlier from
    reproducing the +5.8 ms perturbation that inverted the order.
-   Then `kill(-T, SIGKILL)` and reap. Called from the parent's run setup after
-   `derive_cpus()` and before the first `run_plant()`, only for the core_state trigger and
-   only when `TIMER_PREFLIGHT` is not `0`.
-5. Consumption: in the exec thread, after the `g_crashing` handshake, replace the
-   `for (i < g_gate_spin)` loop with `wait_until(t_after_handshake + g_preflight_margin_ns)`;
-   keep the iteration loop as the fallback when the preflight is off or failed.
+   Then `kill(-T, SIGKILL)` and reap. Called after the base calibration and the credential
+   leak, immediately before the first `run_plant()`, for the core_state trigger with the
+   gate; there is no off switch.
+5. No consumption: the exec thread always runs the `for (i < g_gate_spin)` loop after the
+   `g_crashing` handshake. The preflight's margin is stored and logged for diagnosis only;
+   the window's behavior is the pre-change behavior, plus the stage stamps.
 6. Internal tuning, not the config schema: a `struct timer_tuning` holding the compiled
-   defaults for every knob (gate VMA count, preflight on/N, factor, floor/cap, fallback spin,
+   defaults for every knob (gate VMA count, preflight N, factor, floor/cap, fallback spin,
    crash wait, stage attempts, spray schedule, leader-away, kill-dump). The tool reads an
    optional **internal** JSON document (`--tuning <path>`, parsed with the existing `gl_json`)
    — a private file, not part of the profile, not exposed to the user, not in the goldens; the
@@ -130,15 +132,16 @@ sequenceDiagram
     T->>P: stages, t_crash_flag, t_crash_fault
     N->>N: read page, margin = clamp(k*gap, floor, cap)
     N->>T: kill(-T, SIGKILL), reap
-    N->>E: real run_plant(): fork inherits margin
+    N->>E: real run_plant(): fork inherits the stage page (margin is diagnostic)
     E->>P: stages with timestamps (real plant)
     N->>N: log stages + margin; verdict
 ```
 
-The margin is a plain global read by the exec thread; the stage page is created by the
-parent before each plant and is inherited through the fork (the crasher is a `CLONE_VM`
-child and sees it). The rehearsal and every real plant run the same gate count; the chosen
-count and the measured hold are logged with the stages. Nothing in the window does a syscall.
+The stage page is created by the parent before each plant and is inherited through the fork
+(the crasher is a `CLONE_VM` child and sees it). The rehearsal and every real plant run the
+same gate count; the chosen count and the measured hold are logged with the stages. The
+margin is diagnostic only — it is never read in the window, which keeps the iteration spin.
+Nothing in the window does a syscall.
 
 ## Compatibility and rollback
 
@@ -160,7 +163,7 @@ count and the measured hold are logged with the stages. Nothing in the window do
 | build | `make -C src ghostlock` | 0 warnings |
 | lint | `make -C src lint-tidy` | exit 0 |
 | window | `cmp_disasm.py <baseline> <new>` | per-target instruction counts; exec thread's syscall set unchanged |
-| diting 5.15 A/B | `TIMER_PREFLIGHT=1` vs `0`, fresh RAM boot each | stage-4 store class not worse than the 5/6 checkpoint control; the logged margin inside the measured band |
+| diting 5.15 A/B | preflight on vs off (the off arm used the then-available tuning switch; the final build has no off switch) | stage-4 store class not worse than the 5/6 checkpoint control; the logged gap and hold |
 | diting 5.10 | the standing rig's timer series | no regression (the route's 10/10 baseline) |
 | gate count | `TIMER_GATE_VMAS=8000 / 20000 / 50000` on the diting 5.15 | the hold's low tail rises; the stage-4 store class is not worse than the 5/6 baseline; the chosen count and hold are logged; plant time and memory stay within budget |
 | map-count fallback | a count above the device limit (e.g. 60000 on the diting) | `prepare_gate_range()` shrinks, logs the chosen count, and the plant still runs |
@@ -168,10 +171,10 @@ count and the measured hold are logged with the stages. Nothing in the window do
 | cross-kernel | POCO 6.1.138 / OnePlus 6.6.66 | the preflight's gap and margin differ per kernel; the run logs show the adapted margin and hold |
 | record | device-gates entry | PASS/FAIL with logs, margin and stage times |
 
-Acceptance criterion for this change: the margin is measured per device, consumed in the
-window, and visible in every plant's log; the gate hold and chosen count are logged; the
-stage-4 store rate does not regress at the chosen count. It is not a new pass class — the
-intended plant still dies with `status=0xb`.
+Acceptance criterion for this change: the preflight's gap/margin is logged on every run and
+in every plant; the gate hold and chosen count are logged; the window's behavior is the
+pre-change iteration spin; the stage-4 store rate does not regress at the chosen count. It is
+not a new pass class — the intended plant still dies with `status=0xb`.
 
 ## Kept
 
