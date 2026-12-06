@@ -109,6 +109,33 @@ Two consequences:
   spare set `{5,7}` (followed), or a code change that moves the parent's trigger-time polling to a
   helper thread on a spare, freeing a stable core for the logger (P2).
 
+### 3.2 Placement table
+
+`c1..c6` are six distinct CPUs (one owner each); `S1..S5` are sets; `S6/S7` are the spray's two
+schedules. A workload on the same `cN` as another shares that CPU deliberately; workloads on
+different `SN` are never concurrently busy.
+
+| workload | busy window | placement |
+|---|---|---|
+| exec (victim) | trigger | **c1** |
+| gate | trigger | **c2** |
+| crasher | trigger (gate arm) | **c3** (non-gate: c1) |
+| locker ×3 | trigger | **c4, c5, c6** |
+| leader | start → crash | c1 (attached to the victim) / **S1** with `leader_away` |
+| sentinel | parked | c4 (attached to locker 1) / **S2** |
+| logger (parent) | all windows | **S3** |
+| leak child — exec | leak | **S4** |
+| leak child — spin / wake | plant | **S5** |
+| spray ×8 | early burst | **S6** (outside c1–c6) |
+| spray ×8 | after-zombie burst | **S7** (all CPUs) |
+
+Live diting instantiation: `c1..c6 = 4, 6, 3, 0, 1, 2`; the only CPUs outside that set are the two
+spares `{5, 7}`, so `S1..S5` all draw from those two. They are kept disjoint at runtime by the
+claim: the logger and the leak child never hold the same actual CPU, and the wake spin takes what
+the leak child releases. On a device with more than eight CPUs the sets can be physically disjoint.
+`S6` is the spares (the early spray avoids the trigger CPUs); `S7` is every verified CPU, because
+the freed page is zone-shared.
+
 ## 4. Assignment
 
 ```
