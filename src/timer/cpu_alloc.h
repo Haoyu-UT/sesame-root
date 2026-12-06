@@ -52,6 +52,7 @@ struct cpu_fact {
     int probe_ok;
     unsigned long freq; /* kHz; 0 = unknown */
     int ctl_present;
+    int ctl_cluster;
     int ctl_enable;
     int ctl_min;
     int ctl_max;
@@ -85,6 +86,9 @@ struct cpu_plan {
 
 /* Returns CPU_ALLOC_OK or a negative cpu_alloc_status. */
 int cpu_alloc(const struct cpu_fact *facts, int n, int trigger, struct cpu_plan *out);
+
+/* The fact's stability class (0 = S0 ... 3 = S3), for diagnostics. */
+int cpu_alloc_class(const struct cpu_fact *f);
 
 /* The runtime fallback after a planned CPU is refused at pin time. Uses the
  * role's rank order and class limit; skips the role's avoid set and the CPUs

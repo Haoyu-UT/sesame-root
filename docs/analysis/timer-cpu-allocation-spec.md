@@ -1,9 +1,12 @@
 # Timer route — CPU allocation specification (2026-12-06)
 
-**Status: allocator implemented and host-tested 2026-12-06** (`src/timer/cpu_alloc.{c,h}`,
-`core/tests/cpu_alloc_test.cpp`: 68 checks, 0 failed; all V1–V6 vectors, the killable case and the fallback vectors). The
-gather/apply integration in `timer.c` (affinity, probes, census, core_ctl reads, the pin shapes,
-the hello/ids reports, the fail-closed path) and the UI wiring are still pending. This is the single description of how the
+**Status: implemented 2026-12-07.** The pure allocator and the ranked fallback are in
+`src/timer/cpu_alloc.{c,h}` (68 host checks); the timer backend wiring is in `timer.c` (the
+`cpu_fact` gatherer with the 16-probe census and the `core_ctl` reads, `cpu_alloc()`, the
+`pin_planned`/`pin_mask` apply with the fallback, the hello/`ids` actual-CPU reports, the exact
+victim/crasher checks, exit 4, and the target-side error propagation). Two 4-core device runs
+complete (`external/port/timer-alloc-wiring-2026-12-07/`). Still pending: the app-side mapping of
+exit 4 (`TimerVerdict.LayoutLost`, the dialog/notification/strings) and the injection tests. This is the single description of how the
 timer's threads are placed. It turns `timer-cpu-layout-coherence-plan.md` and
 `timer-cpu-layout-detection-draft.md` into a deterministic algorithm and a test list. The allocation
 is a **pure function**; the syscalls are a thin gather/apply layer.

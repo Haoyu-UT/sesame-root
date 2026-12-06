@@ -216,6 +216,11 @@ int cpu_alloc_fallback(const struct cpu_fact *facts, int n, int role,
     return c[0].f->cpu;
 }
 
+int cpu_alloc_class(const struct cpu_fact *f)
+{
+    return f == NULL ? CLS_S3 : cpu_class(f);
+}
+
 int cpu_alloc(const struct cpu_fact *facts, int n, int trigger, struct cpu_plan *out)
 {
     struct cand all[CPU_ALLOC_MAX_CPUS];
