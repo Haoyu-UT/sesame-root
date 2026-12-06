@@ -21,17 +21,19 @@ Status: **proposed; awaiting approval.** No code has been written.
   crasher). Every control plant that reached stage 4 and stored died with `status=0xb` —
   that is the *intended* class (the zap sets `mm->core_state`, `exec_mmap` then returns
   `-EINTR` after `de_thread`); "exec succeeded" is the retryable miss.
-- The pre-exploit profiling (`.diting` dry runs, 2026-12-06) validated `/proc` first-`D`
-  observation against kprobes on both diting kernels (lag 0.03–0.61 ms). It also showed
-  the rehearsal's load is not the plant's load (the gate hold collapses from 4–11 ms in
-  situ to ~0.9 ms without the payload), so a rehearsal's numbers are floors/margins, not
-  a schedule.
+- The pre-exploit profiling (diting dry runs, 2026-12-06) validated `/proc` first-`D`
+  observation against kprobes: the instrument's own error is the poll phase (~50–100 µs);
+  the larger 0.3–0.6 ms differences on 5.10 are the function-entry→block path, not
+  measurement noise. It also showed the rehearsal's load is not the plant's load (the gate
+  hold collapses from 4–11 ms in situ to ~0.9 ms without the payload), so a rehearsal's
+  numbers are floors/margins, not a schedule.
 
 ## Goal and constraints
 
 Goal: replace the iteration margins with **time margins measured on the device by an
 in-process preflight** that runs after the execution button press and before the first real
-plant, and stamp the stages in every real plant so the margins are visible in situ.
+plant, and stamp the stages in every real plant so the margins are visible in situ and the
+parent can decide proceed-vs-replant from the stage word before the next stage.
 
 Constraints:
 
@@ -72,6 +74,9 @@ delay; adaptive tuning across the stage attempts.
    reads the stage page, and computes
    `margin = clamp(k * (t_crash_fault - t_crash_flag), floor, cap)`, `k = 3`,
    `floor = 200 µs`, `cap = 2 ms`. Two rehearsals (`TIMER_PREFLIGHT_N`), take the max gap.
+   The clamp is two-sided: the floor keeps a small or lucky sample from shortening the
+   margin below the known-working ~0.26 ms spin; the cap keeps a preemption outlier from
+   reproducing the +5.8 ms perturbation that inverted the order.
    Then `kill(-T, SIGKILL)` and reap. Called from the parent's run setup after
    `derive_cpus()` and before the first `run_plant()`, only for the core_state trigger and
    only when `TIMER_PREFLIGHT` is not `0`.
