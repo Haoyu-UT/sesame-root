@@ -47,7 +47,8 @@ trace read keeps targeting the CPU that was refused.
 1. **A trace read names the CPU the producer actually ran on**, as reported by the producer at use
    time — not the CPU the role was planned for.
 2. **A role the choreography depends on is either held exactly or the stage fails.** The victim
-   (exec, crasher, spray-on-victim) is the timing design; a fallback there is a different run.
+   (exec, crasher) is the timing design; a fallback there is a different run. The spray is a set
+   role: the freed page is zone-shared, so it is not part of the exact set.
 3. **A refusal is data, not a silent re-route.** Every pin returns where the thread landed; the
    layout and the readers consume that value; an unsatisfiable layout is a failure, not a retry.
 4. **A refusal falls back to the best free verified CPU, not the lowest ID.** The fallback uses the
@@ -89,7 +90,7 @@ recomputed before each stage rather than once at startup.
 
 **Pin shapes.** Two shapes, both report where the thread actually is:
 
-- `pin_exact(cpu)` — the **choreography roles** (victim/exec, crasher, spray-on-victim, target
+- `pin_exact(cpu)` — the **choreography roles** (victim/exec, crasher, gate, lockers, target
   leader): one CPU. A refusal takes the ranked fallback; if the role requires the victim and lands
   elsewhere, the plant fails closed (§4.4).
 - `pin_set(mask)` — the roles that only need *a* stable CPU (the **logger** and the **leak child**):
@@ -162,20 +163,19 @@ victim.
   `killer_cpu` for the killable trigger). The exec thread fills `cpu` with its landed CPU; the
   crasher/killer publish theirs in shared atomics and the exec waits briefly (outside the window)
   before sending the ids. The parent scans `read_cpu(ids.cpu)`.
-- **Spray** (P1): each spray thread stores its landed CPU in a shared array; the parent waits
-  (bounded) before the release and checks that a thread planned for the victim actually holds it.
-  Non-victim spray threads take the ranked, claimed fallback — they spread across the free verified
-  CPUs instead of stacking on CPU 0. The thread planned for the victim is a choreography role: its
-  refusal is fail-closed (§4.4), not a diverse fallback.
+- **Spray** (P1): each spray thread pins a **set** — the early schedule over the verified CPUs
+  outside the trigger roles, the after-zombie schedule over all. The freed page is in the zone's
+  shared buddy lists, so no spray thread needs the victim exactly; there is no spray fail-closed.
+  The threads do not need to report their CPUs (their allocations are not scanned).
 
 ### 4.4 Fail-closed layout checks
 
 These are terminal for the run — **exit code 4** (`TimerVerdict.LayoutLost`), a distinctive line, no
 same-boot retry (the CPU is gone; §5 shows the user-facing result):
 
-- **Exec thread not on the victim.** The timer's trigger (crasher sharing the victim CPU, spray on
-  the victim, the free event on the victim) is arranged around `g_cpus.victim`. If `ids.cpu !=
-  g_cpus.victim`, fail before the route:
+- **Exec thread not on the victim.** The timer's trigger (crasher sharing the victim CPU, the free
+  event on the victim) is arranged around `g_cpus.victim`. If `ids.cpu != g_cpus.victim`, fail before
+  the route:
 
   ```
   [-] layout: plant%d exec landed cpu%d, victim cpu%d; nothing was planted
@@ -184,7 +184,6 @@ same-boot retry (the CPU is gone; §5 shows the user-facing result):
 - **Crasher relation.** Non-gate core_state: `crasher_cpu == victim` (it must share the exec's
   CPU); gate arm: `crasher_cpu != victim` (it must not compete). Fail the plant otherwise.
 - **Logger shared with the victim** — already excluded by §4.2.
-- **Spray-on-victim** — if no thread planned for the victim holds it, fail the plant (§4.3).
 - **No candidate for a role** — the ranked walk of §4.1 exhausted the verified CPUs (all avoided or
   claimed); the same layout result.
 

@@ -70,13 +70,44 @@ timing roles (gate, crasher, 3 lockers) plus the victim. The policy:
    set shifts to the risky one (logged; the lockers have cadence redundancy, the gate/crasher do
    not).
 4. **The lockers may take S2** (best remaining); **the sentinel and wake share** (their placement
-   does not decide the store); **the spray spreads** over everything, with the victim's spray exact.
+   does not decide the store); **the spray is a set** over the non-trigger CPUs (early) or all
+   (after-zombie) — the freed page is zone-shared, so no spray thread needs a named CPU.
 5. If the logger's mask has no usable member at all, it takes the best remaining verified CPU and
    logs the degradation; if there is none, the layout fails.
 
 The victim's frequency band still matters: the prime (7) is the fastest but S3 on this rig, so the
 victim comes from the gold band (4/6). If the gold band has no S0/S1 CPU, the layout fails rather
 than putting the trigger on a little core.
+
+### 3.1 Busy windows — who actually needs a core of their own
+
+"Needs a dedicated core" is really "is CPU-bound at the same time as another role". The roles split
+by their active interval:
+
+| role | busy window | shape | can share with |
+|---|---|---|---|
+| exec (victim) | go → `exec_mmap` | exact | nothing during the window |
+| gate | release → hold return | exact | nothing |
+| crasher | crash → coredump | exact | nothing |
+| lockers ×3 | go → stop (mprotect loops) | exact ×3 | nothing (CPU-bound loops) |
+| leader | start → crash | exact victim, or an away set | the victim by design; with `leader_away` a non-trigger set |
+| sentinel | parked | set | anything (it only holds a SIGKILL target) |
+| logger (parent) | discovery/base, **trigger polling**, plant scans | mask | nothing during the trigger (its 1 ms `wait_zombie` wakeups preempt the role it shares with — the measured R3b.3 cost) |
+| leak child | exec at the leak, then the spin | set; reports its exec CPU | the wake set |
+| spray ×8 | early and after-zombie bursts | **set** | each other and idle roles; the freed page is in the zone's shared buddy lists, so **no spray thread needs the victim exactly** |
+| wake spin | plant | set | the risky spares |
+
+Two consequences:
+
+- The exact set is the six trigger roles (exec, gate, crasher, 3 lockers). Everything else —
+  leader, sentinel, leak child, spray, wake — takes a **set** and is robust by reporting or by
+  being idle outside its window. The "spray-on-victim must hold the victim" rule in the coherence
+  plan §4.4 was over-strict: the free is zone-shared, so the spray is a set role and its refusal
+  is not a layout failure.
+- The logger is the one role that is busy across every window (its trigger-time polling preempts
+  whatever it shares with), so it needs a core outside the six. On the diting that is the risky
+  spare set `{5,7}` (followed), or a code change that moves the parent's trigger-time polling to a
+  helper thread on a spare, freeing a stable core for the logger (P2).
 
 ## 4. Assignment
 
@@ -106,10 +137,13 @@ choose_layout(plan):
     crash = first {cls <= S1, != victim, != gate, != log}
     if gate or crash missing: layout failure (exit 4)
     lockers = first 3 {cls <= S2, != victim, != gate/crash, != log}
-    spray  = [victim] + every verified cpu (ranked)
+    spray  = sets: early over the verified CPUs outside victim/log/lockers,
+             after-zombie over all; no exact role, no fail-closed
     wake   = first {outside victim/log/lockers/gate/crash}, preferring the risky spares
              (it is the leak child's spin CPU after the hello; competing with a critical
              role there is not acceptable); else log
+    leader = the victim (default) or a set away from it (`leader_away`)
+    sentinel = a set (it only parks)
 ```
 
 The stage refreshes the census and re-derives the class table, but the **victim band and the logger
@@ -118,7 +152,7 @@ around it).
 
 ## 5. Pin shapes, claims, fallback
 
-- `pin_exact(cpu)` for the victim, gate, crasher, lockers, victim-spray, target leader.
+- `pin_exact(cpu)` for the victim, gate, crasher, lockers, target leader.
 - `pin_set(mask)` for the logger and the leak child; `sched_setaffinity` succeeds while any member
   is active; the thread reports `sched_getcpu()` before it is used.
 - Claims: a role claims what it actually holds, not the alternates in a mask (the alternates stay
@@ -156,9 +190,10 @@ Assume the census confirms 5 and 7 refuse, and 0–4/6 are clean:
 | gate (plant) | exact, S0/S1 away | 6 (after the leak child has moved to the wake CPU) |
 | crasher (gate arm) | exact, S0/S1 away | 3 |
 | lockers (plant) | exact ×3 | 0, 1, 2 |
-| sentinel | shares a locker | 0 |
-| spray | victim exact + all | 4, 0, 1, 2, 3, 5, 6, 7 |
+| sentinel | shares a locker (parks) | 0 |
+| spray ×8 | sets: early over the non-trigger CPUs, after-zombie over all | e.g. `{0,2,3,5,7}` and all |
 | wake (leak spin) | risky spare outside the roles | 5 |
+| leader | shares the victim | 4 |
 
 The leak child's mask CPU is only where its exec ran (the cred allocation); after the hello it
 re-pins to the wake CPU, so the gate can take the mask CPU later.
