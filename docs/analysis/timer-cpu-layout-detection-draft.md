@@ -136,6 +136,36 @@ the leak child the other, the wake reuses what the leak releases). `S2` overlaps
 temporally: the after-zombie spray runs when the trigger roles have released their cores. On a
 device with more than eight CPUs, `S1` holds more than two members and the sharing becomes freer.
 
+### 3.3 The minimum is not six
+
+The six-dedicated table is the diting's *preferred* arrangement, not a requirement. The code
+already degrades: `g_cpus.n_locker` can be 1..3 and the three locker processes wrap
+(`slot % n_locker`); `pick_free_cpu()` falls back to the log; the leader and sentinel share. The
+per-trigger minimum is what must run **concurrently** at the trigger:
+
+| trigger | must run concurrently | minimum distinct CPUs |
+|---|---|---|
+| `core_state` (the gate arm) | exec, gate, crasher | **3** |
+| `killable` | exec (the killer shares the victim) | **1** |
+
+The lockers are best-effort: up to three, sharing when fewer. Their job is the mmap contention
+(`VMA_COUNT_DEFAULT` 2,000, a measured 4× margin), so a shared locker cadence is a degradation,
+not a layout failure. The logger needs one CPU outside the trigger set, because its 1 ms
+`wait_zombie` polling would otherwise preempt a role it shares with (the measured R3b.3 cost).
+Practically:
+
+| device cores | `core_state` | `killable` |
+|---|---|---|
+| ≥ 7 | the full table (six dedicated, S1 spares) | victim + killer share; the rest free |
+| 5–6 | 3 trigger roles + logger; the lockers share the rest | victim + logger; the lockers share |
+| 4 | 3 trigger roles + logger; the lockers share the logger's CPU | victim + logger; the lockers share |
+| 2–3 | no CPU for the logger outside the trigger set → fail closed (or the P2 polling split) | victim + logger; the lockers share |
+
+So the detection's feasibility check is the required set, not the six: if the three trigger CPUs
+(all S0/S1) and one logger CPU cannot be found, the layout fails with the layout verdict; if they
+can, the lockers/the rest degrade and the run logs it. A 4-core phone is a candidate, not an
+exclusion; its `core_state` success rate is unmeasured (no such rig has run the timer route yet).
+
 ## 4. Assignment
 
 ```
@@ -159,11 +189,15 @@ choose_layout(plan):
     // leak child (at the leak stage, fresh census)
     leak_mask = top 2–3 {cpu != g_cpus.log} by (cls, freq desc)
 
-    // plant (at run_plant, fresh census; the child inherits the plan)
-    gate  = first {cls <= S1, != victim, != log}
-    crash = first {cls <= S1, != victim, != gate, != log}
-    if gate or crash missing: layout failure (exit 4)
+    // plant (fresh census; the child inherits the plan)
+    if TRIGGER == core_state:
+        gate  = first {cls <= S1, != victim, != log}
+        crash = first {cls <= S1, != victim, != gate, != log}
+        if gate or crash missing: layout failure (exit 4)
+    else:                            // killable: the killer shares the victim
+        gate = crash = -1
     lockers = first 3 {cls <= S2, != victim, != gate/crash, != log}
+              (best-effort: fewer than 3 shares, and the run logs the degraded cadence)
     spray  = sets: early over S1 (the CPUs outside c1..c6, the gate/crash CPUs
              reported in ids), after-zombie over all; no exact role, no fail-closed
     wake   = first {outside victim/log/lockers/gate/crash}, preferring the risky spares
