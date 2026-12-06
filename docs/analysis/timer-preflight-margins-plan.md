@@ -1,4 +1,4 @@
-# Timer route — preflight margins and in-run stage timing (plan, 2026-12-06)
+# Timer route — preflight margins, stage timing and the gate VMA count (plan, 2026-12-06)
 
 Level: **L** — core_state trigger, attack-critical path. Plan first, then code
 (`AGENTS.md`); this document is the operator-approval artifact.
@@ -21,6 +21,10 @@ Status: **proposed; awaiting approval.** No code has been written.
   crasher). Every control plant that reached stage 4 and stored died with `status=0xb` —
   that is the *intended* class (the zap sets `mm->core_state`, `exec_mmap` then returns
   `-EINTR` after `de_thread`); "exec succeeded" is the retryable miss.
+- The gate hold at 8000 VMAs measured 0.84–11.00 ms on the diting; the failed control
+  plant was the one whose hold collapsed to 0.99 ms (the release preceded the exec side's
+  queueing). On the HONOR's own Image in QEMU, 8000 pages lost the ordering and 40000
+  completed, so that kernel's hold floor is likely above 8000.
 - The pre-exploit profiling (diting dry runs, 2026-12-06) validated `/proc` first-`D`
   observation against kprobes: the instrument's own error is the poll phase (~50–100 µs);
   the larger 0.3–0.6 ms differences on 5.10 are the function-entry→block path, not
@@ -32,8 +36,9 @@ Status: **proposed; awaiting approval.** No code has been written.
 
 Goal: replace the iteration margins with **time margins measured on the device by an
 in-process preflight** that runs after the execution button press and before the first real
-plant, and stamp the stages in every real plant so the margins are visible in situ and the
-parent can decide proceed-vs-replant from the stage word before the next stage.
+plant, raise the gate's hold floor to the VMA count the device needs, and stamp the stages in
+every real plant so the margins and the hold are visible in situ and the parent can decide
+proceed-vs-replant from the stage word before the next stage.
 
 Constraints:
 
@@ -47,12 +52,12 @@ Constraints:
   loop on `g_stop` in a dead mm.
 - Preflight failure falls back to the current constants; `TIMER_PREFLIGHT=0` restores
   today's behavior exactly.
-- No change to the gate geometry, the lockers, the CPU layout, the choreography, or the
-  killable trigger.
+- No change to the lockers, the CPU layout, the choreography, or the killable trigger.
+  The gate range's VMA count becomes a parameter (step 7); its structure — the fragmented
+  memfd range and the one long `mprotect` — is unchanged.
 
-Non-goals (v2 candidates, explicitly out of this change): the gate VMA count (the operator
-considers 8000 large enough); locker tuning; CPU re-placement; the crasher-side pre-fault
-delay; adaptive tuning across the stage attempts.
+Non-goals (v2 candidates, explicitly out of this change): locker tuning; CPU re-placement;
+the crasher-side pre-fault delay; adaptive tuning across the stage attempts.
 
 ## Changes (per file)
 
@@ -85,6 +90,17 @@ delay; adaptive tuning across the stage attempts.
    keep the iteration loop as the fallback when the preflight is off or failed.
 6. Env: `TIMER_PREFLIGHT` (default 1 for core_state), `TIMER_PREFLIGHT_N` (default 2),
    `TIMER_PREFLIGHT_FACTOR` (default 3), `TIMER_PREFLIGHT_FLOOR_US` (default 200).
+7. Gate VMA count: `g_gate_vmas` becomes `TIMER_GATE_VMAS` (default 50000). The count must
+   satisfy the measured floor — the hold's low tail above the exec side's queue time
+   (0.68–0.73 ms dry, up to ~12 ms loaded; a few × the typical) — and the hard resource
+   limits: `N_gate + 2000 (fragment range) + the process's other maps <= vm.max_map_count`
+   (65530 on the diting; unknown on the HONOR; the tool cannot read it — the file is denied
+   to shell), ~200 B of kernel metadata and 4 KB of VA per VMA, and the ~linear walk time
+   (8000 → 0.84–11 ms; 50000 ≈ 6×). `prepare_gate_range()` therefore shrinks on failure:
+   try the requested count, and on a failed `mmap` munmap and retry at half down to a floor
+   (4000), logging the count it settled on; the `_exit(117)` path remains only if even the
+   floor fails. The gate helper writes its measured hold and the chosen count into the
+   stage page so the parent logs both without root.
 
 ## Data flow / control flow
 
@@ -109,7 +125,8 @@ sequenceDiagram
 
 The margin is a plain global read by the exec thread; the stage page is created by the
 parent before each plant and is inherited through the fork (the crasher is a `CLONE_VM`
-child and sees it). Nothing in the window does a syscall.
+child and sees it). The rehearsal and every real plant run the same gate count; the chosen
+count and the measured hold are logged with the stages. Nothing in the window does a syscall.
 
 ## Compatibility and rollback
 
@@ -132,24 +149,28 @@ child and sees it). Nothing in the window does a syscall.
 | window | `cmp_disasm.py <baseline> <new>` | per-target instruction counts; exec thread's syscall set unchanged |
 | diting 5.15 A/B | `TIMER_PREFLIGHT=1` vs `0`, fresh RAM boot each | stage-4 store class not worse than the 5/6 checkpoint control; the logged margin inside the measured band |
 | diting 5.10 | the standing rig's timer series | no regression (the route's 10/10 baseline) |
-| cross-kernel | POCO 6.1.138 / OnePlus 6.6.66 | the preflight's gap and margin differ per kernel; the run logs show the adapted margin |
+| gate count | `TIMER_GATE_VMAS=8000 / 20000 / 50000` on the diting 5.15 | the hold's low tail rises; the stage-4 store class is not worse than the 5/6 baseline; the chosen count and hold are logged; plant time and memory stay within budget |
+| map-count fallback | a count above the device limit (e.g. 60000 on the diting) | `prepare_gate_range()` shrinks, logs the chosen count, and the plant still runs |
+| cross-kernel | POCO 6.1.138 / OnePlus 6.6.66 | the preflight's gap and margin differ per kernel; the run logs show the adapted margin and hold |
 | record | device-gates entry | PASS/FAIL with logs, margin and stage times |
 
 Acceptance criterion for this change: the margin is measured per device, consumed in the
-window, and visible in every plant's log; the stage-4 store rate does not regress. It is
-not a new pass class — the intended plant still dies with `status=0xb`.
+window, and visible in every plant's log; the gate hold and chosen count are logged; the
+stage-4 store rate does not regress at the chosen count. It is not a new pass class — the
+intended plant still dies with `status=0xb`.
 
 ## Kept
 
-The gate's 8000-VMA geometry, the three lockers, the CPU layout, the crash-first handshake,
-the crasher's fault target, the killable trigger, the profile and route formats.
+The gate's fragmented-range structure and single long `mprotect` (the VMA count becomes a
+parameter), the three lockers, the CPU layout, the crash-first handshake, the crasher's
+fault target, the killable trigger, the profile and route formats.
 
 ## Progress
 
 - [ ] operator approval of this plan
-- [ ] implement steps 1–6
+- [ ] implement steps 1–7
 - [ ] build, lint, `cmp_disasm`
-- [ ] diting 5.15 A/B and gate record
+- [ ] diting 5.15 A/B and gate-count series, gate record
 - [ ] diting 5.10 no-regression
 - [ ] POCO / OnePlus preflight values
 - [ ] file the session records
