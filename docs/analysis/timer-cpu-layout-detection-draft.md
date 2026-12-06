@@ -1,0 +1,196 @@
+# Timer route — CPU layout detection (implementation draft, 2026-12-06)
+
+**Status: draft for review, no code.** Extends
+[`timer-cpu-layout-coherence-plan.md`](timer-cpu-layout-coherence-plan.md) §4. This is the
+"given the information, how do we place the threads" document.
+
+## 1. The information we have
+
+Per CPU, from three sources, in this order of authority:
+
+| source | how | what it gives |
+|---|---|---|
+| **affinity + exact probe** | `sched_getaffinity(0)`, then `cpu_pin_exact(cpu)` (the same syscall the role pin uses) | the CPU is allowed and currently pinnable |
+| **WALT `core_ctl`** (best-effort, read-only) | `/sys/devices/system/cpu/cpuN/core_ctl/{global_state,min_cpus,max_cpus,need_cpus,active_cpus,enable,not_preferred}` | the controller's own state: per CPU `Paused`, `Is busy`, `Busy%`, `Not preferred`; per cluster `min/max/need/active/enable` |
+| **availability census** | N exact probes per CPU, interleaved over ~160–200 ms | measured refusal rate — the local truth |
+
+Live diting 5.10.236, as `shell` (the files are `0444/0644`, no root needed):
+
+```
+cpu0 (little):  min=1 max=4 act=4 need=4 enable=0   ← core_ctl disabled: never pauses
+cpu4 (gold):    min=2 max=3 act=2 need=2 enable=1   ← one of 4/5/6 paused
+  CPU4 active, CPU5 Paused:1, CPU6 active; not_preferred all 0
+cpu7 (prime):   min=0 max=1 act=0 need=0 enable=1   ← can be fully off; Paused:1 now
+hyp_core_ctl:   enabled=0, thermal_cpus=            ← not a source here
+```
+
+The 60 s sample from `external/port/cpu-active-hold/`: CPU4 never paused, CPU5 ~61 %, CPU6 ~36 %,
+CPU7 ~90 %, little cluster 0 %. `not_preferred` is all zero on this rig, so the discriminator here
+is the cluster config + `Paused` + the census, not the not-preferred mask.
+
+Where the files are closed (6.1.138 POCO: `0400/0600 root`; 6.6.66 OnePlus: absent), the source is
+skipped silently and the census carries the decision.
+
+## 2. Stability classes
+
+From the snapshot + census, each verified CPU gets a class (lower is safer):
+
+| class | condition |
+|---|---|
+| **S0** | census refusals = 0 **and** (cluster `enable = 0` **or** `max − min = 0` **or** cluster files unknown) **and** not `Paused` |
+| **S1** | census refusals = 0 **and** cluster enabled with headroom, `need ≥ active` (stable/expanding), not `Paused` |
+| **S2** | census refusals = 0, but `active > need` (shrinking) or `Is busy` ambiguous |
+| **S3** | census refusals > 0 **or** `Paused` at the sample **or** `min = 0` with headroom (the prime trap) |
+
+`min = 0` is deliberately S3 even when the census is momentarily clean: the prime can be switched
+off at any time, and the sample shows it paused 90 % of the time.
+
+## 3. Temporal order, criticality and the CPU budget
+
+The roles do not pin at the same time, and that decides the assignment:
+
+- **startup** — the victim's frequency band is planned, then the **logger** pins (mask). It is the
+  first thread to hold a CPU and it is followed by the readers, so it is the role that can absorb
+  the risky CPUs.
+- **leak** — the leak child pins (mask, excluding the logger's actual); it reports where it ran.
+- **plant** — the gate, crasher (gate arm), three lockers, sentinel, exec/leader and spray pin. They
+  pin later, so they can avoid the logger's actual and the planned victim.
+
+The stable budget on the live diting is 6 CPUs (little 0–3 + gold 4/6) against the plant's five
+timing roles (gate, crasher, 3 lockers) plus the victim. The policy:
+
+1. **The victim never takes a risk** — S0/S1 only, and never the prime trap (`min=0`). If the
+   fastest band has no stable CPU, the layout fails.
+2. **The gate and crasher never take S3.** They decide the trigger's ordering; a layout that cannot
+   give them S0/S1 fails closed.
+3. **The logger prefers the CPUs the timing roles do not need** — the non-reserved set (on the
+   diting: gold 5, prime 7, and anything else not in the victim/gate/crash/locker plan). It is
+   robust by construction (reader-follow), so it is the role that takes the risky CPUs. If that
+   spare set is unusable at startup, the logger takes the best reserved CPU and the plant's locker
+   set shifts to the risky one (logged; the lockers have cadence redundancy, the gate/crasher do
+   not).
+4. **The lockers may take S2** (best remaining); **the sentinel and wake share** (their placement
+   does not decide the store); **the spray spreads** over everything, with the victim's spray exact.
+5. If the logger's mask has no usable member at all, it takes the best remaining verified CPU and
+   logs the degradation; if there is none, the layout fails.
+
+The victim's frequency band still matters: the prime (7) is the fastest but S3 on this rig, so the
+victim comes from the gold band (4/6). If the gold band has no S0/S1 CPU, the layout fails rather
+than putting the trigger on a little core.
+
+## 4. Assignment
+
+```
+choose_layout(plan):
+    probe_all()                      // allowed + exact pin, as today
+    read_core_ctl()                  // best-effort, per cluster
+    census(rounds=16, gap=10ms)      // interleaved exact probes
+    cls[cpu] = classify(cpu)
+
+    // victim: fastest band with an S0/S1 cpu; never S3
+    band = max frequency among {cpu: cls <= S1}
+    victim = argmax over {cpu: cls <= S1 and freq == band} (census refusals, -freq, id)
+    if none: layout failure (exit 4)
+
+    // logger: the spares the timing roles do not need, best first
+    spares = {cpu: cpu != victim, not planned for the plant}
+    log_mask = top 2–3 spares by (cls, freq desc)
+    if no usable spare: log_mask = best remaining cpu; log "degraded"
+    log = pin_set(log_mask, who="main", avoid=victim); g_cpus.log = actual
+
+    // leak child (at the leak stage, fresh census)
+    leak_mask = top 2–3 {cpu != g_cpus.log} by (cls, freq desc)
+
+    // plant (at run_plant, fresh census; the child inherits the plan)
+    gate  = first {cls <= S1, != victim, != log}
+    crash = first {cls <= S1, != victim, != gate, != log}
+    if gate or crash missing: layout failure (exit 4)
+    lockers = first 3 {cls <= S2, != victim, != gate/crash, != log}
+    spray  = [victim] + every verified cpu (ranked)
+    wake   = first {outside victim/log/lockers/gate/crash}, preferring the risky spares
+             (it is the leak child's spin CPU after the hello; competing with a critical
+             role there is not acceptable); else log
+```
+
+The stage refreshes the census and re-derives the class table, but the **victim band and the logger
+are fixed at startup** (the logger already holds its CPU; the plan only shifts the later roles
+around it).
+
+## 5. Pin shapes, claims, fallback
+
+- `pin_exact(cpu)` for the victim, gate, crasher, lockers, victim-spray, target leader.
+- `pin_set(mask)` for the logger and the leak child; `sched_setaffinity` succeeds while any member
+  is active; the thread reports `sched_getcpu()` before it is used.
+- Claims: a role claims what it actually holds, not the alternates in a mask (the alternates stay
+  available for the next role; if the logger later migrates onto a locker's CPU, the reader samples
+  start/end and the scans filter by pid — a logged, tolerated case).
+- Fallback: walk the rank for the first verified CPU not `avoid` and not claimed; the fallback
+  shape is the same class as the role (a critical role takes the best remaining stable CPU; the
+  logger takes the next mask member).
+- A refusal on a critical role that requires its exact CPU (victim) → the plant fails closed (exit
+  4). The gate/crasher/lockers may take a ranked fallback, but a gate/crash on an S3 CPU is logged
+  and the plant is failed (the trigger's ordering cannot be trusted there).
+
+## 6. Per-stage refresh
+
+The rank is a snapshot; the controller moves on a ~100 ms scale. The detection pipeline runs:
+
+| stage | when | consumes |
+|---|---|---|
+| startup | before the first pin | logger mask, victim band, locker list, spray list |
+| leak | immediately before `leak_cred`'s fork | leak mask |
+| plant | immediately before `run_plant`'s `fork()` (the child inherits the plan) | victim, gate, crash, lockers, spray, wake |
+
+The census adds ~200 ms per stage (~0.6 s total). All probes run at stage start, never inside the
+critical window.
+
+## 7. Worked example (live diting state)
+
+Assume the census confirms 5 and 7 refuse, and 0–4/6 are clean:
+
+| role | pin | CPU(s) |
+|---|---|---|
+| victim | exact, gold band | 4 |
+| logger (startup) | mask over the **spares** `{5,7}` → follows | e.g. 7 (risky by design; the reader follows) |
+| leak child (leak stage) | mask `{6,5}` (best remaining, excludes the logger) → reports; then re-pins to the wake CPU after the hello | 6 → 5 |
+| gate (plant) | exact, S0/S1 away | 6 (after the leak child has moved to the wake CPU) |
+| crasher (gate arm) | exact, S0/S1 away | 3 |
+| lockers (plant) | exact ×3 | 0, 1, 2 |
+| sentinel | shares a locker | 0 |
+| spray | victim exact + all | 4, 0, 1, 2, 3, 5, 6, 7 |
+| wake (leak spin) | risky spare outside the roles | 5 |
+
+The leak child's mask CPU is only where its exec ran (the cred allocation); after the hello it
+re-pins to the wake CPU, so the gate can take the mask CPU later.
+
+If `{5,7}` are both paused at startup (the mask pin fails), the logger falls back to the best
+remaining CPU (e.g. 6) and the plant's third locker takes the risky spare (5 or 7) — the gate and
+crasher keep S0/S1. The failure is logged either way.
+
+If the logger's risky CPU pauses mid-scan, the reader-follow (§4 of the coherence plan) reads the
+actual CPU(s); the discovery/base work from wherever the thread ran. If the logger cannot hold any
+CPU at all, it is the one role allowed to fail the run before the plant with the layout line.
+
+## 8. Edge cases
+
+- sysfs unreadable/absent → all clusters unknown → S0/S1 from the census + frequency; the prime
+  is no longer flagged by `min=0`, so the census must catch it (the prime refuses ~90 % in the
+  sample; 16 probes over 160 ms will).
+- every CPU S3 → layout failure (exit 4), UI dialog.
+- one stable CPU only → victim from it; the logger mask = that CPU or the leak child shares it (the
+  reader follows); the run is logged as degraded.
+- `--cpu <n>` diagnostic override: if the CPU is verified, it wins the victim slot; otherwise it is
+  ignored with a line (as today).
+
+## 9. Tests
+
+The injection from the plan gets the two phases:
+
+- `cpu:probe` — the census sees the refusal and the CPU drops to S3; the layout avoids it.
+- `cpu:role[:<who>]` — only the role pin refuses; the fallback/reader-follow/fail-closed branches
+  are exercised.
+
+The sysfs parser is host-testable from the captured diting samples; a device run with the real
+files confirms the read path; a run on the 5.15 rig (where `CONFIG_SCHED_WALT=m` and the perf HAL is
+unported) measures whether `sched_walt.ko` loads and what `min/max` it leaves, before the layout's
+sysfs prior is trusted there.
