@@ -108,6 +108,9 @@ child and sees it). Nothing in the window does a syscall.
 
 ## Compatibility and rollback
 
+- No separate diagnostic build: the in-run measurement ships with this change. The checkpoint
+  patch filed on 2026-12-06 is archive evidence only and is not applied to the tree; nothing
+  from it needs reverting.
 - `TIMER_PREFLIGHT=0` or a failed rehearsal reproduces today's iteration spin byte-for-byte
   in behaviour; the stage page stays additive.
 - No profile/wire format change; no route change; the killable trigger never runs the
