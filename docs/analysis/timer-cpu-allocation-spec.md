@@ -227,6 +227,13 @@ refusals put 5 and 7 in S3 without the sysfs.
 
 ## 8. Policy notes (measured, not normative)
 
+- **The victim's frequency band is a preference, not a hard limit.** The fallback may leave the
+  band within S0/S1 (e.g. both gold cores gone → a little S0); the apply layer logs the band drop
+  and continues. The hard limits are the stability class (S0/S1) and the exact choreography. The
+  band's cost is the trigger margin (the gate hold vs the exec's path to `exec_mmap`, 28–40 ms vs
+  ~8–19 ms on the measured rigs); a little-victim run is a measurement (the 4-core series), and the
+  response to a poor result is the preflight/gate tuning, not a hard allocator rule.
+
 - **V2 matches the 8-core series' measured layout** (victim 7, logger 4, lockers 0,1,2, gate 5,
   crasher 6; 10/10 with the hold). The class-first order is not a change there, because the hold
   makes the gold and prime cores S0 and the logger's frequency tie-break picks 4.
