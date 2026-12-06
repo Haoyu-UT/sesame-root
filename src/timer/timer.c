@@ -295,7 +295,7 @@ static unsigned g_preflight_n = 2;
 static unsigned g_preflight_factor = 3;
 static unsigned long long g_preflight_floor_ns = 200000ull;
 static unsigned long long g_preflight_cap_ns = 2000000ull;
-static int g_preflight_on; /* 0 = off (default); 1 = diagnostic rehearsal only */
+
 
 static unsigned long long now_ns(void)
 {
@@ -2375,7 +2375,6 @@ struct timer_tuning
     int spray_idle;  /* -1 auto */
     int leader_away; /* -1 auto */
     int kill_dump;   /* -1 auto */
-    int preflight;   /* -1 auto, 0/1 explicit */
     unsigned preflight_n;
     unsigned preflight_factor;
     unsigned long long preflight_floor_ns;
@@ -2396,7 +2395,6 @@ static struct timer_tuning g_tuning =
     .spray_idle = -1,
     .leader_away = -1,
     .kill_dump = -1,
-    .preflight = -1,
     .preflight_n = 2,
     .preflight_factor = 3,
     .preflight_floor_ns = 200000ull,
@@ -2441,8 +2439,6 @@ static void tuning_apply(void)
         g_leader_away = g_tuning.leader_away;
     if (g_tuning.kill_dump >= 0)
         g_kill_dump = g_tuning.kill_dump;
-    if (g_tuning.preflight >= 0)
-        g_preflight_on = g_tuning.preflight;
     g_preflight_n = g_tuning.preflight_n;
     g_preflight_factor = g_tuning.preflight_factor;
     g_preflight_floor_ns = g_tuning.preflight_floor_ns;
@@ -2503,8 +2499,6 @@ static int tuning_load(const char *path)
     }
     if ((o = gl_json_get(root, "preflight")) && o->type == GL_JSON_OBJECT)
     {
-        if (!tune_bool(o, "on", &b))
-            g_tuning.preflight = b;
         if (!tune_u64(o, "n", &v) && v >= 1 && v <= 4)
             g_tuning.preflight_n = (unsigned)v;
         if (!tune_u64(o, "factor", &v) && v >= 1 && v <= 10)
@@ -2540,10 +2534,10 @@ static int tuning_load(const char *path)
     gl_json_free(&doc);
     free(buf);
     logf("[+] tuning %s: gate=%d vmas=%u spin=%u crash_wait=%u attempts=%u "
-         "vma_count=%lu preflight=%d n=%u factor=%u floor=%lluus cap=%lluus\n",
+         "vma_count=%lu preflight n=%u factor=%u floor=%lluus cap=%lluus\n",
          path, g_tuning.gate, g_tuning.gate_vmas, g_tuning.gate_spin,
          g_tuning.crash_wait, g_tuning.stage_attempts, g_tuning.vma_count,
-         g_tuning.preflight, g_tuning.preflight_n, g_tuning.preflight_factor,
+         g_tuning.preflight_n, g_tuning.preflight_factor,
          g_tuning.preflight_floor_ns / 1000, g_tuning.preflight_cap_ns / 1000);
     return 0;
 }
@@ -2602,8 +2596,6 @@ static void plant_env_init(void)
         if (v >= 256 && v <= 60000)
             g_vma_count = v;
     }
-    if ((e = getenv("TIMER_PREFLIGHT")))
-        g_preflight_on = atoi(e) != 0;
     if ((e = getenv("TIMER_PREFLIGHT_N")))
         g_preflight_n = (unsigned)atoi(e);
     if ((e = getenv("TIMER_PREFLIGHT_FACTOR")))
@@ -2763,8 +2755,6 @@ static void preflight_run(void)
     unsigned long long gap_max = 0, margin;
 
     plant_env_init();
-    if (g_preflight_on == 0)
-        return;
     if (TRIGGER != TRIGGER_CORE_STATE)
         return;
     if (!g_gate_env)
