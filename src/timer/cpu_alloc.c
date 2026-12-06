@@ -1,0 +1,307 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * The timer route's CPU allocator. See cpu_alloc.h and
+ * docs/analysis/timer-cpu-allocation-spec.md.
+ */
+#include "cpu_alloc.h"
+
+#include <string.h>
+
+enum {
+    CLS_S0 = 0,
+    CLS_S1,
+    CLS_S2,
+    CLS_S3,
+};
+
+struct cand {
+    const struct cpu_fact *f;
+    int cls;
+};
+
+static int fact_valid(const struct cpu_fact *f)
+{
+    return f->cpu >= 0 && f->cpu < CPU_ALLOC_MAX_CPUS;
+}
+
+static int verified(const struct cpu_fact *f)
+{
+    return fact_valid(f) && f->allowed && f->probe_ok && f->probes > 0;
+}
+
+/* The stability class. A refusal or a paused CPU is S3; the controller's
+ * own state refines the rest. An absent controller makes a non-refusing CPU
+ * S0 (the census is then the only source). */
+static int cpu_class(const struct cpu_fact *f)
+{
+    if (f->refusals > 0 || f->ctl_paused)
+        return CLS_S3;
+    if (!f->ctl_present)
+        return CLS_S0;
+    if (f->ctl_enable == 0)
+        return CLS_S0;
+    if (f->ctl_max - f->ctl_min <= 0)
+        return CLS_S0;
+    if (f->ctl_min == 0)
+        return CLS_S3; /* the prime trap */
+    if (f->ctl_need >= f->ctl_active)
+        return CLS_S1;
+    return CLS_S2; /* active > need */
+}
+
+static int cmp_freq_desc(unsigned long a, unsigned long b)
+{
+    if (a == b)
+        return 0;
+    return a > b ? -1 : 1;
+}
+
+static int cmp_fast(const struct cand *a, const struct cand *b)
+{
+    int r = cmp_freq_desc(a->f->freq, b->f->freq);
+
+    if (r)
+        return r;
+    if (a->cls != b->cls)
+        return a->cls < b->cls ? -1 : 1;
+    if (a->f->refusals != b->f->refusals)
+        return a->f->refusals < b->f->refusals ? -1 : 1;
+    return a->f->cpu < b->f->cpu ? -1 : (a->f->cpu > b->f->cpu ? 1 : 0);
+}
+
+static int cmp_stable(const struct cand *a, const struct cand *b)
+{
+    if (a->cls != b->cls)
+        return a->cls < b->cls ? -1 : 1;
+    if (a->f->refusals != b->f->refusals)
+        return a->f->refusals < b->f->refusals ? -1 : 1;
+    {
+        int r = cmp_freq_desc(a->f->freq, b->f->freq);
+
+        if (r)
+            return r;
+    }
+    return a->f->cpu < b->f->cpu ? -1 : (a->f->cpu > b->f->cpu ? 1 : 0);
+}
+
+static int cmp_low(const struct cand *a, const struct cand *b)
+{
+    if (a->cls != b->cls)
+        return a->cls < b->cls ? -1 : 1;
+    if (a->f->refusals != b->f->refusals)
+        return a->f->refusals < b->f->refusals ? -1 : 1;
+    return a->f->cpu < b->f->cpu ? -1 : (a->f->cpu > b->f->cpu ? 1 : 0);
+}
+
+/* Deterministic insertion sort; the comparators end in the CPU id, so the
+ * order is total. */
+static void sort_cand(struct cand *v, int n, int (*cmp)(const struct cand *, const struct cand *))
+{
+    int i;
+
+    for (i = 1; i < n; i++) {
+        struct cand x = v[i];
+        int j = i - 1;
+
+        while (j >= 0 && cmp(&v[j], &x) > 0) {
+            v[j + 1] = v[j];
+            j--;
+        }
+        v[j + 1] = x;
+    }
+}
+
+static const struct cpu_fact *find_fact(const struct cand *v, int n, int cpu)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        if (v[i].f->cpu == cpu)
+            return v[i].f;
+    return NULL;
+}
+
+static void add_mask(int *mask, int *n_mask, int cpu)
+{
+    if (*n_mask >= CPU_ALLOC_MAX_CPUS)
+        return;
+    mask[(*n_mask)++] = cpu;
+}
+
+int cpu_alloc(const struct cpu_fact *facts, int n, int trigger, struct cpu_plan *out)
+{
+    struct cand all[CPU_ALLOC_MAX_CPUS];
+    struct cand order[CPU_ALLOC_MAX_CPUS];
+    int claimed[CPU_ALLOC_MAX_CPUS];
+    int n_all = 0;
+    int victim = -1, logger = -1;
+    const struct cpu_fact *log_fact;
+    int i;
+
+    if (out == NULL)
+        return CPU_ALLOC_E_NO_CPU;
+    memset(out, 0, sizeof(*out));
+    out->victim = -1;
+    out->logger = -1;
+    out->gate = -1;
+    out->crash = -1;
+    out->wake = -1;
+    out->leader = -1;
+    out->sentinel = -1;
+    memset(claimed, 0, sizeof(claimed));
+
+    if (facts == NULL || n <= 0)
+        return CPU_ALLOC_E_NO_CPU;
+    for (i = 0; i < n && n_all < CPU_ALLOC_MAX_CPUS; i++) {
+        if (!verified(&facts[i]))
+            continue;
+        all[n_all].f = &facts[i];
+        all[n_all].cls = cpu_class(&facts[i]);
+        n_all++;
+    }
+    if (n_all == 0)
+        return CPU_ALLOC_E_NO_CPU;
+
+    /* victim: the fastest stable CPU */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_fast);
+    for (i = 0; i < n_all; i++) {
+        if (order[i].cls <= CLS_S1) {
+            victim = order[i].f->cpu;
+            break;
+        }
+    }
+    if (victim < 0)
+        return CPU_ALLOC_E_VICTIM;
+    out->victim = victim;
+    claimed[victim] = 1;
+
+    /* logger: the most stable remaining CPU */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_stable);
+    for (i = 0; i < n_all; i++) {
+        if (order[i].f->cpu != victim) {
+            logger = order[i].f->cpu;
+            break;
+        }
+    }
+    if (logger < 0)
+        return CPU_ALLOC_E_LOGGER;
+    out->logger = logger;
+    claimed[logger] = 1;
+    log_fact = find_fact(all, n_all, logger);
+    if (log_fact == NULL)
+        return CPU_ALLOC_E_LOGGER;
+
+    /* lockers: up to three stable non-victim CPUs, low IDs first */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_low);
+    out->n_locker_cpu = 0;
+    for (i = 0; i < n_all && out->n_locker_cpu < CPU_ALLOC_LOCKERS; i++) {
+        int cpu = order[i].f->cpu;
+
+        if (cpu == victim || cpu == logger)
+            continue;
+        out->locker_cpu[out->n_locker_cpu++] = cpu;
+    }
+    if (out->n_locker_cpu == 0) {
+        out->locker_cpu[0] = logger;
+        out->n_locker_cpu = 1;
+    }
+    for (i = 0; i < CPU_ALLOC_LOCKERS; i++)
+        out->locker_slot[i] = out->locker_cpu[i % out->n_locker_cpu];
+    for (i = 0; i < out->n_locker_cpu; i++)
+        claimed[out->locker_cpu[i]] = 1;
+
+    /* gate and crasher: the fastest free stable CPUs, else share the logger */
+    if (trigger == CPU_ALLOC_TRIGGER_CORE_STATE) {
+        int n_free = 0;
+        int gate, crash;
+
+        for (i = 0; i < n_all; i++) {
+            if (all[i].cls <= CLS_S1 && !claimed[all[i].f->cpu])
+                order[n_free++] = all[i];
+        }
+        sort_cand(order, n_free, cmp_fast);
+        gate = n_free > 0 ? order[0].f->cpu : logger;
+        if (n_free > 1)
+            crash = order[1].f->cpu;
+        else if (cpu_class(log_fact) <= CLS_S1)
+            crash = logger;
+        else
+            crash = gate;
+        if ((gate == logger || crash == logger) && cpu_class(log_fact) > CLS_S1)
+            return CPU_ALLOC_E_TRIGGER;
+        out->gate = gate;
+        out->crash = crash;
+        claimed[gate] = 1;
+        claimed[crash] = 1;
+    }
+
+    /* wake: the low-ID stable CPU that is free, else the logger */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_low);
+    out->wake = logger;
+    for (i = 0; i < n_all; i++) {
+        if (order[i].cls <= CLS_S1 && !claimed[order[i].f->cpu]) {
+            out->wake = order[i].f->cpu;
+            break;
+        }
+    }
+
+    /* leak mask: the most stable CPUs excluding the logger (the victim may
+     * be the first member; that is the current leak-child placement) */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_stable);
+    out->n_leak = 0;
+    for (i = 0; i < n_all && out->n_leak < CPU_ALLOC_LEAK_MASK_MAX; i++)
+        if (order[i].f->cpu != logger)
+            out->leak_mask[out->n_leak++] = order[i].f->cpu;
+
+    /* early spray: the verified CPUs outside every role; if none, every
+     * non-victim CPU */
+    out->n_early = 0;
+    for (i = 0; i < n_all; i++) {
+        int cpu = all[i].f->cpu;
+        int used = cpu == victim || cpu == logger;
+
+        if (cpu == out->gate || cpu == out->crash)
+            used = 1;
+        for (int k = 0; k < out->n_locker_cpu; k++)
+            if (out->locker_cpu[k] == cpu)
+                used = 1;
+        if (!used)
+            add_mask(out->early_spray, &out->n_early, cpu);
+    }
+    if (out->n_early == 0) {
+        for (i = 0; i < n_all; i++)
+            if (all[i].f->cpu != victim)
+                add_mask(out->early_spray, &out->n_early, all[i].f->cpu);
+    }
+
+    out->n_after = 0;
+    for (i = 0; i < n_all; i++)
+        add_mask(out->after_spray, &out->n_after, all[i].f->cpu);
+
+    out->leader = victim;
+    out->sentinel = out->locker_cpu[0];
+    return CPU_ALLOC_OK;
+}
+
+const char *cpu_alloc_status_name(int status)
+{
+    switch (status) {
+    case CPU_ALLOC_OK:
+        return "ok";
+    case CPU_ALLOC_E_NO_CPU:
+        return "no verified cpu";
+    case CPU_ALLOC_E_VICTIM:
+        return "no stable victim";
+    case CPU_ALLOC_E_LOGGER:
+        return "no logger cpu";
+    case CPU_ALLOC_E_TRIGGER:
+        return "no stable gate/crasher";
+    default:
+        return "unknown";
+    }
+}

@@ -1,0 +1,258 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Host test for the timer CPU allocator (timer/cpu_alloc.c). The vectors are
+ * the ones in docs/analysis/timer-cpu-allocation-spec.md §6; V2 and V3 are
+ * the measured 8-core and 4-core layouts.
+ */
+#include "cpu_alloc.h"
+
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+int g_checks = 0;
+int g_failed = 0;
+
+void expect_int(const char *what, int got, int want) {
+    ++g_checks;
+    if (got != want) {
+        std::printf("FAIL %s: got %d want %d\n", what, got, want);
+        ++g_failed;
+    }
+}
+
+void expect_mask(const char *what, const int *got, int n_got, const int *want, int n_want) {
+    ++g_checks;
+    if (n_got != n_want || (n_got > 0 && std::memcmp(got, want,
+                                                     static_cast<size_t>(n_got) * sizeof(int)) != 0)) {
+        std::printf("FAIL %s: got [", what);
+        for (int i = 0; i < n_got; ++i) std::printf("%s%d", i ? "," : "", got[i]);
+        std::printf("] want [");
+        for (int i = 0; i < n_want; ++i) std::printf("%s%d", i ? "," : "", want[i]);
+        std::printf("]\n");
+        ++g_failed;
+    }
+}
+
+/* A fact with probe_ok derived from the census (a refusal means the exact
+ * probe failed). The controller is present unless present == 0. */
+cpu_fact fact(int cpu, unsigned long freq, int enable, int mn, int mx, int act, int need,
+              int paused, int probes, int refusals, int present = 1) {
+    cpu_fact f{};
+    f.cpu = cpu;
+    f.allowed = 1;
+    f.probe_ok = (probes > 0 && refusals == 0) ? 1 : 0;
+    f.freq = freq;
+    f.ctl_present = present;
+    f.ctl_enable = enable;
+    f.ctl_min = mn;
+    f.ctl_max = mx;
+    f.ctl_active = act;
+    f.ctl_need = need;
+    f.ctl_paused = paused;
+    f.probes = probes;
+    f.refusals = refusals;
+    return f;
+}
+
+/* V1 — diting 8 CPUs, stock pauser: little 0-3 S0, gold 4/6 S1, 5/7 paused
+ * and refused. */
+void test_v1() {
+    cpu_fact f[8] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(2, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(3, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(5, 2745600, 1, 2, 3, 2, 2, 1, 16, 9),
+        fact(6, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(7, 3187200, 1, 0, 1, 0, 0, 1, 16, 9),
+    };
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 8, CPU_ALLOC_TRIGGER_CORE_STATE, &p);
+    expect_int("V1 rc", rc, CPU_ALLOC_OK);
+    expect_int("V1 victim", p.victim, 4);
+    expect_int("V1 logger", p.logger, 0);
+    const int lockers[] = {1, 2, 3};
+    expect_mask("V1 locker_cpu", p.locker_cpu, p.n_locker_cpu, lockers, 3);
+    const int slots[] = {1, 2, 3};
+    expect_mask("V1 locker_slot", p.locker_slot, 3, slots, 3);
+    expect_int("V1 gate", p.gate, 6);
+    expect_int("V1 crash", p.crash, 0);
+    expect_int("V1 wake", p.wake, 0);
+    const int leak[] = {1, 2, 3};
+    expect_mask("V1 leak", p.leak_mask, p.n_leak, leak, 3);
+    const int early[] = {0, 1, 2, 3, 6};
+    expect_mask("V1 early", p.early_spray, p.n_early, early, 5);
+    const int after[] = {0, 1, 2, 3, 4, 6};
+    expect_mask("V1 after", p.after_spray, p.n_after, after, 6);
+    expect_int("V1 sentinel", p.sentinel, 1);
+}
+
+/* V2 — diting 8 CPUs, hold 4,7: every CPU S0, the prime fastest. */
+void test_v2() {
+    cpu_fact f[8] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(2, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(3, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(5, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(6, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(7, 3187200, 1, 1, 1, 1, 1, 0, 16, 0),
+    };
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 8, CPU_ALLOC_TRIGGER_CORE_STATE, &p);
+    expect_int("V2 rc", rc, CPU_ALLOC_OK);
+    expect_int("V2 victim", p.victim, 7);
+    expect_int("V2 logger", p.logger, 4);
+    const int lockers[] = {0, 1, 2};
+    expect_mask("V2 locker_cpu", p.locker_cpu, p.n_locker_cpu, lockers, 3);
+    expect_int("V2 gate", p.gate, 5);
+    expect_int("V2 crash", p.crash, 6);
+    expect_int("V2 wake", p.wake, 3);
+    const int leak[] = {7, 5, 6};
+    expect_mask("V2 leak", p.leak_mask, p.n_leak, leak, 3);
+    const int early[] = {3};
+    expect_mask("V2 early", p.early_spray, p.n_early, early, 1);
+}
+
+/* V3 — 4 CPUs {0,1,4,6}, held: the measured 4-core layout. */
+void test_v3_held() {
+    cpu_fact f[4] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(6, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+    };
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 4, CPU_ALLOC_TRIGGER_CORE_STATE, &p);
+    expect_int("V3 rc", rc, CPU_ALLOC_OK);
+    expect_int("V3 victim", p.victim, 4);
+    expect_int("V3 logger", p.logger, 6);
+    const int lockers[] = {0, 1};
+    expect_mask("V3 locker_cpu", p.locker_cpu, p.n_locker_cpu, lockers, 2);
+    const int slots[] = {0, 1, 0};
+    expect_mask("V3 locker_slot", p.locker_slot, 3, slots, 3);
+    expect_int("V3 gate", p.gate, 6);
+    expect_int("V3 crash", p.crash, 6);
+    expect_int("V3 wake", p.wake, 6);
+    const int leak[] = {4, 0, 1};
+    expect_mask("V3 leak", p.leak_mask, p.n_leak, leak, 3);
+    const int early[] = {0, 1, 6};
+    expect_mask("V3 early", p.early_spray, p.n_early, early, 3);
+}
+
+/* V3b — 4 CPUs {0,1,4,6}, no hold: the little is S0, the gold S1. */
+void test_v3_unheld() {
+    cpu_fact f[4] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(6, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+    };
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 4, CPU_ALLOC_TRIGGER_CORE_STATE, &p);
+    expect_int("V3b rc", rc, CPU_ALLOC_OK);
+    expect_int("V3b victim", p.victim, 4);
+    expect_int("V3b logger", p.logger, 0);
+    const int lockers[] = {1, 6};
+    expect_mask("V3b locker_cpu", p.locker_cpu, p.n_locker_cpu, lockers, 2);
+    const int slots[] = {1, 6, 1};
+    expect_mask("V3b locker_slot", p.locker_slot, 3, slots, 3);
+    expect_int("V3b gate", p.gate, 0);
+    expect_int("V3b crash", p.crash, 0);
+    expect_int("V3b wake", p.wake, 0);
+    const int leak[] = {1, 4, 6};
+    expect_mask("V3b leak", p.leak_mask, p.n_leak, leak, 3);
+}
+
+/* V4 — 2 CPUs {0,1}: the hypothesis row, not a support claim. */
+void test_v4() {
+    cpu_fact f[2] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2745600, 1, 1, 1, 1, 1, 0, 16, 0),
+    };
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 2, CPU_ALLOC_TRIGGER_CORE_STATE, &p);
+    expect_int("V4 rc", rc, CPU_ALLOC_OK);
+    expect_int("V4 victim", p.victim, 1);
+    expect_int("V4 logger", p.logger, 0);
+    const int lockers[] = {0};
+    expect_mask("V4 locker_cpu", p.locker_cpu, p.n_locker_cpu, lockers, 1);
+    const int slots[] = {0, 0, 0};
+    expect_mask("V4 locker_slot", p.locker_slot, 3, slots, 3);
+    expect_int("V4 gate", p.gate, 0);
+    expect_int("V4 crash", p.crash, 0);
+    expect_int("V4 wake", p.wake, 0);
+    const int leak[] = {1};
+    expect_mask("V4 leak", p.leak_mask, p.n_leak, leak, 1);
+}
+
+/* V5 — every verified CPU is S3 (probe ok, census refusals): no victim. */
+void test_v5_all_s3() {
+    cpu_fact f[4];
+    for (int i = 0; i < 4; ++i) {
+        f[i] = fact(i, 2016000, 1, 2, 3, 2, 2, 0, 16, 9);
+        f[i].probe_ok = 1; /* the exact probe succeeded; the census refused */
+    }
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 4, CPU_ALLOC_TRIGGER_CORE_STATE, &p);
+    expect_int("V5 rc", rc, CPU_ALLOC_E_VICTIM);
+}
+
+/* V6 — controller absent: the census alone; 5 and 7 refused are excluded. */
+void test_v6_no_controller() {
+    cpu_fact f[8];
+    for (int i = 0; i < 8; ++i) {
+        const unsigned long freq = i == 7 ? 3187200UL : (i >= 4 ? 2745600UL : 2016000UL);
+        const int refusals = (i == 5 || i == 7) ? 9 : 0;
+        f[i] = fact(i, freq, 0, 0, 0, 0, 0, 0, 16, refusals, 0);
+    }
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 8, CPU_ALLOC_TRIGGER_CORE_STATE, &p);
+    expect_int("V6 rc", rc, CPU_ALLOC_OK);
+    expect_int("V6 victim", p.victim, 4);
+    expect_int("V6 logger", p.logger, 6);
+    expect_int("V6 gate", p.gate, 3);
+    expect_int("V6 crash", p.crash, 6);
+    /* 5 and 7 never appear in any plan member. */
+    for (int i = 0; i < p.n_after; ++i)
+        if (p.after_spray[i] == 5 || p.after_spray[i] == 7) {
+            std::printf("FAIL V6: refused CPU %d in the verified set\n", p.after_spray[i]);
+            ++g_failed;
+        }
+    ++g_checks;
+}
+
+/* The killable trigger has no gate or crasher. */
+void test_killable() {
+    cpu_fact f[4] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(6, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+    };
+    cpu_plan p{};
+    const int rc = cpu_alloc(f, 4, CPU_ALLOC_TRIGGER_KILLABLE, &p);
+    expect_int("K rc", rc, CPU_ALLOC_OK);
+    expect_int("K victim", p.victim, 4);
+    expect_int("K gate", p.gate, -1);
+    expect_int("K crash", p.crash, -1);
+}
+
+} // namespace
+
+int main() {
+    test_v1();
+    test_v2();
+    test_v3_held();
+    test_v3_unheld();
+    test_v4();
+    test_v5_all_s3();
+    test_v6_no_controller();
+    test_killable();
+    std::printf("cpu_alloc_test: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

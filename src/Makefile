@@ -133,8 +133,8 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
-TIMER_HDR := timer/profile_fields.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
+TIMER_SRC := timer/timer.c timer/cpu_alloc.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
+TIMER_HDR := timer/cpu_alloc.h timer/profile_fields.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product
@@ -209,7 +209,7 @@ NATIVE_HOST_TESTS := \
   number_parse_test runtime_paths_test runtime_config_test handoff_probe_test victim_context_test \
   victim_spin_test vrko_tag_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
-  anchor_align_test cpu_select_test cpu_pin_test
+  anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -321,6 +321,11 @@ $(HOST_BUILD_DIR)/cpu_select_test: core/tests/cpu_select_test.cpp core/session/c
 $(HOST_BUILD_DIR)/cpu_pin_test: core/tests/cpu_pin_test.cpp core/support/cpu_pin.h core/support/cpu_affinity.hpp
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore $< -o $@
+
+$(HOST_BUILD_DIR)/cpu_alloc_test: core/tests/cpu_alloc_test.cpp timer/cpu_alloc.c timer/cpu_alloc.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Itimer -c timer/cpu_alloc.c -o $(HOST_BUILD_DIR)/cpu_alloc_test_alloc.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Itimer core/tests/cpu_alloc_test.cpp $(HOST_BUILD_DIR)/cpu_alloc_test_alloc.o -o $@
 
 $(HOST_BUILD_DIR)/backend_contract_test: core/tests/backend_contract_test.cpp \
   core/route/backend_contract.hpp core/route/backend_policy.hpp core/route/component_catalog.hpp \

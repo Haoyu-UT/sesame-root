@@ -1,6 +1,9 @@
 # Timer route — CPU allocation specification (2026-12-06)
 
-**Status: normative draft for review; no code yet.** This is the single description of how the
+**Status: allocator implemented and host-tested 2026-12-06** (`src/timer/cpu_alloc.{c,h}`,
+`core/tests/cpu_alloc_test.cpp`: 60 checks, 0 failed; all V1–V6 vectors and the killable case). The
+gather/apply integration in `timer.c` (affinity, probes, census, core_ctl reads, the pin shapes,
+the hello/ids reports, the fail-closed path) and the UI wiring are still pending. This is the single description of how the
 timer's threads are placed. It turns `timer-cpu-layout-coherence-plan.md` and
 `timer-cpu-layout-detection-draft.md` into a deterministic algorithm and a test list. The allocation
 is a **pure function**; the syscalls are a thin gather/apply layer.
