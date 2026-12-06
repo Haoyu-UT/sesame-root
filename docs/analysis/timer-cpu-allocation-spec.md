@@ -5,8 +5,9 @@
 `cpu_fact` gatherer with the 16-probe census and the `core_ctl` reads, `cpu_alloc()`, the
 `pin_planned`/`pin_mask` apply with the fallback, the hello/`ids` actual-CPU reports, the exact
 victim/crasher checks, exit 4, and the target-side error propagation). Two 4-core device runs
-complete (`external/port/timer-alloc-wiring-2026-12-07/`). Still pending: the app-side mapping of
-exit 4 (`TimerVerdict.LayoutLost`, the dialog/notification/strings) and the injection tests. This is the single description of how the
+complete (`external/port/timer-alloc-wiring-2026-12-07/`). The app-side mapping of exit 4 is in
+(`TimerVerdict.LayoutLost`, the dedicated dialog, the notification text, the en/zh strings; the
+JVM test is 7/7). Still pending: the injection tests and a device UI check of the dialog. This is the single description of how the
 timer's threads are placed. It turns `timer-cpu-layout-coherence-plan.md` and
 `timer-cpu-layout-detection-draft.md` into a deterministic algorithm and a test list. The allocation
 is a **pure function**; the syscalls are a thin gather/apply layer.

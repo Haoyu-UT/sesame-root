@@ -1,5 +1,6 @@
 package com.sesame.app.shizuku
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -50,5 +51,26 @@ class TimerVerdictTest {
     @Test
     fun ksuLoadedIsEnough() {
         assertTrue(TimerVerdict.rootedEvidence("KSU_LOADED"))
+    }
+
+    @Test
+    fun layoutMarkerIsALayoutFailure() {
+        assertEquals(
+            TimerVerdict.LayoutLost,
+            TimerVerdict.of("[-] layout: plant1 exec landed cpu0, victim cpu5"),
+        )
+        assertEquals(
+            TimerVerdict.LayoutLost,
+            TimerVerdict.of("[-] layout: no allocatable layout"),
+        )
+    }
+
+    @Test
+    fun layoutFailureIsNotRootEvidence() {
+        assertFalse(
+            TimerVerdict.rootedEvidence(
+                "[-] layout: plant1 exec landed cpu0, victim cpu5",
+            ),
+        )
     }
 }

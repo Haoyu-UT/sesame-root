@@ -19,6 +19,10 @@ internal object TimerVerdict {
     /** No terminal marker before the watchdog (a wedged run). */
     const val NoVerdict = 3
 
+    /** A layout failure: a planned CPU was refused; the tool exits 4 without
+     * planting anything. */
+    const val LayoutLost = 4
+
     /** The run never reached the tool (Shizuku not ready or the UserService failed). */
     const val NotStarted = -2
 
@@ -39,6 +43,7 @@ internal object TimerVerdict {
     fun of(line: String): Int? = when {
         line.contains("[+] done; fake cred page held") -> Success
         line.contains("[!] ") && line.contains("parking without reap") -> ParkedFailure
+        line.contains("[-] layout:") -> LayoutLost
         else -> null
     }
 }

@@ -385,7 +385,12 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         }
         /* A parked process is left running on purpose: it is what keeps the
          * fake cred page (or the failed-plant zombies) alive until reboot. */
-        callback.onLog("<b> timer verdict=$outcome (a parked tool is left running)")
+        val parked = if (outcome == TimerVerdict.LayoutLost) {
+            "a CPU was paused; nothing was planted"
+        } else {
+            "a parked tool is left running"
+        }
+        callback.onLog("<b> timer verdict=$outcome ($parked)")
         return outcome
     }
 
