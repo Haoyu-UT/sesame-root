@@ -131,6 +131,24 @@ refused logger (the next stable CPU, not the victim or the refused one), a refus
 remaining gold, then a little as the spec's S0/S1 limit), a refused gate (the role failure), and the
 4-core logger/locker replacements.
 
+### 4.2 Execution model
+
+A stage's plan is a snapshot and is applied **as-is**; the allocator is not re-run for the same role
+mid-stage.
+
+- Availability is re-measured only at the stage boundaries: startup (victim band + logger), before
+  the leak fork (leak mask), and before the plant fork (gate, crasher, lockers, wake, spray). The
+  victim band and the logger are fixed at startup; the later stages avoid the logger's **actual**
+  CPU.
+- Inside a stage, a refused pin means the snapshot is stale for that role. A role that may fall back
+  calls `cpu_alloc_fallback()`; the result is that role's actual CPU, recorded, and the readers
+  follow it.
+- The choreography roles are not silently re-arranged: the exec's exact pin must hold the planned
+  victim, otherwise the plant fails closed (exit 4). A mid-stage availability change therefore
+  becomes a logged fallback or a failure, never a different run.
+- A plan only goes outdated at a boundary (or as a refusal at a pin); the next stage's fresh
+  census/sysfs read is what sees a changed availability.
+
 ## 5. Invariants and failures
 
 - **I1** `class(victim) <= S1` and the victim's band is the fastest band with any S0/S1 CPU.
