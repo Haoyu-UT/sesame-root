@@ -3,7 +3,12 @@
 Level: **L** — core_state trigger, attack-critical path. Plan first, then code
 (`AGENTS.md`); this document is the operator-approval artifact.
 
-Status: **proposed; awaiting approval.** No code has been written.
+Status: **implemented 2026-12-06 (`bf588e59`); device-gated on the diting 5.15.41 (both
+A/B arms carried the chain) and on the 5.10.236 stock (the route completed); see
+`device-gates/timer-preflight-ab-2026-12-06.md`. The preflight measures the store→fault gap
+(104–417 ns on the rigs), so the margin sits at the 200 µs floor; the gate count is 50000
+with the shrink fallback. Remaining: the POCO/OnePlus preflight values and the session
+records.**
 
 ## Baseline
 
@@ -176,10 +181,10 @@ fault target, the killable trigger, the profile and route formats.
 
 ## Progress
 
-- [ ] operator approval of this plan
-- [ ] implement steps 1–7
-- [ ] build, lint, `cmp_disasm`
-- [ ] diting 5.15 A/B and gate-count series, gate record
-- [ ] diting 5.10 no-regression
+- [x] operator approval of this plan
+- [x] implement steps 1–7
+- [x] build, lint; window `svc` counts unchanged (the timer's own disassembly check; `cmp_disasm` targets the ghostlock symbols)
+- [x] diting 5.15 A/B and gate record (`device-gates/timer-preflight-ab-2026-12-06.md`)
+- [x] diting 5.10: the route completed with the moved preflight (a single run; the CPU-pause class noted)
 - [ ] POCO / OnePlus preflight values
 - [ ] file the session records
