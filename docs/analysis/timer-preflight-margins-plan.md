@@ -88,8 +88,15 @@ the crasher-side pre-fault delay; adaptive tuning across the stage attempts.
 5. Consumption: in the exec thread, after the `g_crashing` handshake, replace the
    `for (i < g_gate_spin)` loop with `wait_until(t_after_handshake + g_preflight_margin_ns)`;
    keep the iteration loop as the fallback when the preflight is off or failed.
-6. Env: `TIMER_PREFLIGHT` (default 1 for core_state), `TIMER_PREFLIGHT_N` (default 2),
-   `TIMER_PREFLIGHT_FACTOR` (default 3), `TIMER_PREFLIGHT_FLOOR_US` (default 200).
+6. Internal tuning, not the config schema: a `struct timer_tuning` holding the compiled
+   defaults for every knob (gate VMA count, preflight on/N, factor, floor/cap, fallback spin,
+   crash wait, stage attempts, spray schedule, leader-away, kill-dump). The tool reads an
+   optional **internal** JSON document (`--tuning <path>`, parsed with the existing `gl_json`)
+   — a private file, not part of the profile, not exposed to the user, not in the goldens; the
+   app never needs to know it. Validation and bounds live in one loader; an invalid document
+   logs and falls back to the defaults; the effective tuning is logged once. The legacy
+   `TIMER_*` environment variables stay as the diagnostic/A-B override the harness already
+   uses, but they are no longer the interface.
 7. Gate VMA count: `g_gate_vmas` becomes `TIMER_GATE_VMAS` (default 50000). The count must
    satisfy the measured floor — the hold's low tail above the exec side's queue time
    (0.68–0.73 ms dry, up to ~12 ms loaded; a few × the typical) — and the hard resource
@@ -135,8 +142,9 @@ count and the measured hold are logged with the stages. Nothing in the window do
   from it needs reverting.
 - `TIMER_PREFLIGHT=0` or a failed rehearsal reproduces today's iteration spin byte-for-byte
   in behaviour; the stage page stays additive.
-- No profile/wire format change; no route change; the killable trigger never runs the
-  preflight.
+- No profile/wire format change: the tuning is internal to the tool (its own JSON file or
+  the compiled defaults), not a section of the profile document. No route change; the killable
+  trigger never runs the preflight.
 - The preflight adds 2–3 rehearsal target lifetimes before the first plant; measured in the
   verification matrix, with the rehearsal's coredump noted as a normal self-crash.
 
@@ -151,6 +159,7 @@ count and the measured hold are logged with the stages. Nothing in the window do
 | diting 5.10 | the standing rig's timer series | no regression (the route's 10/10 baseline) |
 | gate count | `TIMER_GATE_VMAS=8000 / 20000 / 50000` on the diting 5.15 | the hold's low tail rises; the stage-4 store class is not worse than the 5/6 baseline; the chosen count and hold are logged; plant time and memory stay within budget |
 | map-count fallback | a count above the device limit (e.g. 60000 on the diting) | `prepare_gate_range()` shrinks, logs the chosen count, and the plant still runs |
+| tuning doc | `--tuning` with a bad document and with a valid document | invalid falls back to the defaults and logs; valid values are the ones logged and used |
 | cross-kernel | POCO 6.1.138 / OnePlus 6.6.66 | the preflight's gap and margin differ per kernel; the run logs show the adapted margin and hold |
 | record | device-gates entry | PASS/FAIL with logs, margin and stage times |
 
