@@ -1,10 +1,10 @@
 #!/bin/sh
 # Build every per-KMI sgpatch asset and stage it into the app.
 #
-#   sh build-assets.sh            build all three, verify, copy into assets/
+#   sh build-assets.sh            build all four, verify, copy into assets/
 #   sh build-assets.sh --check    verify the shipped assets only (no build)
 #
-# One build per KMI (android12-5.10, android14-6.1, android15-6.6): the KMI
+# One build per KMI (android12-5.10, android13-5.15, android14-6.1, android15-6.6): the KMI
 # fixes the module ABI, so the tree's patch level is not a build axis
 # (secureguard-patch-plan.md §15). Every build is checked before it is staged:
 # `.gnu.linkonce.this_module` must equal the size in that line's retail guard
@@ -112,7 +112,26 @@ verify() {
     if [ -n "$v_dest" ]; then cp "$v_ko" "$v_dest"; fi
 }
 
-# one <kmi> <tree> <image|-> <config> <localversion> <vendor-ko> [strip]
+# pin_sublevel <label> <tree> <sublevel>: a detached worktree whose Makefile
+# carries the target's SUBLEVEL. The ACK KMI branch can be a few patch levels
+# behind the device (android13-5.15 was 5.15.194 against a 5.15.197 target);
+# the base version is part of the vermagic, so pin it for a rebuild.
+pin_sublevel() {
+    ps_label=$1
+    ps_tree=$2
+    ps_sub=$3
+    ps_wt=$BUILD_ROOT/src-$ps_label-pin
+    if [ ! -d "$ps_wt" ]; then
+        mkdir -p "$BUILD_ROOT"
+        git -C "$ps_tree" worktree prune >/dev/null 2>&1 || true
+        git -C "$ps_tree" worktree add --detach "$ps_wt" "$(git -C "$ps_tree" rev-parse HEAD)" >/dev/null 2>&1 ||
+            { echo "cannot create a pinned worktree of $ps_tree" >&2; exit 1; }
+    fi
+    sed -i "s/^SUBLEVEL = .*/SUBLEVEL = $ps_sub/" "$ps_wt/Makefile"
+    echo "$ps_wt"
+}
+
+# one <kmi> <tree> <image|-> <config> <localversion> <vendor-ko> [strip] [sublevel]
 one() {
     o_kmi=$1
     o_tree=$2
@@ -121,6 +140,7 @@ one() {
     o_lv=$5
     o_vendor=$6
     o_strip=${7:-keep}
+    o_sub=${8:-}
     o_asset=$ASSETS/sgpatch-$o_kmi.ko
 
     if [ "$CHECK" -eq 1 ]; then
@@ -138,7 +158,11 @@ one() {
         o_cfgfile=$BUILD_ROOT/config-$o_kmi.txt
         config_from_image "$o_img" "$o_cfgfile" "$o_strip"
     fi
-    o_src=$(clean_tree "$o_kmi" "$o_tree")
+    if [ -n "$o_sub" ]; then
+        o_src=$(pin_sublevel "$o_kmi" "$o_tree" "$o_sub")
+    else
+        o_src=$(clean_tree "$o_kmi" "$o_tree")
+    fi
     echo "===== $o_kmi: building from $o_src"
     if ! sh "$HERE/build.sh" "$o_src" "$o_cfgfile" "$o_lv" "$BUILD_ROOT/$o_kmi" >"$BUILD_ROOT/$o_kmi.log" 2>&1; then
         echo "===== $o_kmi: BUILD FAILED (see $BUILD_ROOT/$o_kmi.log)" >&2
@@ -158,6 +182,13 @@ one android12-5.10 \
     "$REPO/external/port/gki-246/config-5.10.246.txt" \
     -android12-9-o-gb00bae9944f9 \
     "$REPO/external/port/ppj110-f10-guard-2026-11-27/modules/oplus_security_guard.ko"
+
+one android13-5.15 \
+    "$REPO/external/android13-5.15" - \
+    "$REPO/external/port/cph2613-nordce4-2026-12-08/config-5.15.197-nobtf.txt" \
+    -android13-8-o-01214-gbee5b6ef6244 \
+    "$REPO/external/port/cph2613-nordce4-2026-12-08/modules/oplus_security_guard.ko" \
+    keep 197
 
 one android14-6.1 \
     "$REPO/external/ack-6.1.138" \

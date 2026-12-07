@@ -30,7 +30,7 @@ object SgpatchAssets {
         File(context.filesDir, FORCE_MARKER).isFile
 
     /** The KMIs the tool builds one module each for (plan §15/§17). */
-    val KMIS = listOf("android12-5.10", "android14-6.1", "android15-6.6")
+    val KMIS = listOf("android12-5.10", "android13-5.15", "android14-6.1", "android15-6.6")
 
     /**
      * Copies every bundled asset into [destDir] (rewriting only when the bytes

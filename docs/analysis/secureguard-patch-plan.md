@@ -509,8 +509,19 @@ Record: `external/port/sgpatch-kmi-2026-11-28/`. The per-target `build.sh` path 
 fallback for a genuine KMI variant (page size, vendor config fork) or a layout-check failure; the
 earlier BTF-off 1024-vs-1088 failure was a config mistake, not a KMI boundary.
 
+**2026-12-08 — a fourth KMI: `android13-5.15`.** Issue #14 (OnePlus Nord CE4, OOS 16.0.5.1301,
+`5.15.197-android13-8-o-01214-gbee5b6ef6244`) is the **5.10 source family at 5.15**: the same
+handler symbols at the same roles (`oplus_root_check_pre/post_handler`, `oplus_root_check_succ`,
+`oplus_root_killed`, `is_unlocked`, `oplus_exe_block_ret_handler`), the same rules, and
+`this_module` 0x3c0. The asset `sgpatch-android13-5.15.ko` is built (ACK `android13-5.15`,
+SUBLEVEL pinned to 197, the target IKCONFIG) and **QEMU-gated on the exact Image + retail
+modules**: 2 handlers patched, the type-0 kill and the root `/data` exec block neutralised, and
+`delete_module` restoring both. It now ships in
+`SgpatchAssets.KMIS` and `build-assets.sh`. The reporter's device A/B is still open.
+
 **Asset selection and the loading gate.** The shipped assets are
-`sgpatch-android12-5.10.ko`, `sgpatch-android14-6.1.ko`, `sgpatch-android15-6.6.ko`. The root
+`sgpatch-android12-5.10.ko`, `sgpatch-android13-5.15.ko`, `sgpatch-android14-6.1.ko`,
+`sgpatch-android15-6.6.ko`. The root
 script, before the handoff's first sensitive exec, decides:
 
 1. **Presence** — `/proc/modules` contains `oplus_security_guard` / `oplus_secure_guard` /
@@ -574,8 +585,9 @@ them. Concretely, in the tree at `1c1e5377`:
 approval before code):
 
 1. **Build and ship the asset.** `tools/secureguard_patch/build-assets.sh` (added 2026-11-29)
-   builds all three KMIs, checks each build's `.gnu.linkonce.this_module` against that line's
-   retail guard module, and stages `app/src/main/assets/modules/sgpatch-<kmi>.ko`; `--check`
+   builds all four KMIs (5.15 added 2026-12-08), checks each build's
+   `.gnu.linkonce.this_module` against that line's retail guard module, and stages
+   `app/src/main/assets/modules/sgpatch-<kmi>.ko`; `--check`
    re-verifies the shipped assets without a build. Inputs are the ACK trees, the target Images'
    IKCONFIG configs and the retail modules already on disk (the script documents each). Record
    the sha256 in the run log and in a build note (§15 says derive, not ship observed parameters;
@@ -632,8 +644,8 @@ prep raised the supply 3–5×. Record:
 The `oplus_sepolicy_reload` type-13 audit is report-only (§16) and is not in either patch scope.
 
 Status: **implemented 2026-11-29** (build 974, working tree) — slices 1–4 and 6, for the W1,
-DirtyFrag and **timer** paths. `tools/secureguard_patch/build-assets.sh` builds all three KMIs,
-layout-checks each against its retail guard module and stages
+DirtyFrag and **timer** paths. `tools/secureguard_patch/build-assets.sh` builds all four KMIs
+(5.15 added 2026-12-08), layout-checks each against its retail guard module and stages
 `assets/modules/sgpatch-<kmi>.ko` (sha256 in the build note); `SgpatchAssets` stages them for the
 direct, DirtyFrag and Shizuku/timer paths (`GHOSTLOCK_SGPATCH_DIR`); the shared core defines
 `sgpatch_load` (called by `handoff_run`), the GhostLock prologue calls it early before the policy
@@ -643,7 +655,8 @@ the line mirrored into the run store's meta (`sgpatch=`). Gates: native build 0 
 `cmp_disasm` vs build 973 — identical instruction counts (layout-shift annotations and the known
 missing-symbol control only). Device: **E2 done** on the 6.6 unit with the armed copy (§18 result: `patched=3`, the exec events
 silenced, `sgpatch=` in the meta). **E3 pending** — a retail-locked unit, and the 6.1 `su` kill
-(the reporter's Neo7).
+(the reporter's Neo7). The 5.15 KMI (Nord CE4, §15 amendment) is built and QEMU-gated (E1) and
+ships in the same set; its fresh-boot device A/B is the open leg.
 
 ## 18. On-device protocol — the armed copy on the unlocked OnePlus (E2, 2026-11-29)
 
