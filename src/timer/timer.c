@@ -77,6 +77,12 @@
 /* How many verified repair rounds the fake stage may spend before it settles
  * for an honest failure (child and parent count the same rounds in lock-step). */
 #define UID_VERIFY_ROUNDS 6
+/* How long a helper waits for the plant's go before giving up.  The normal
+ * wait is the parent's capture/arm (tens to hundreds of ms); a helper whose
+ * target died pre-go must not spin forever -- it would keep the shared mm and
+ * its inherited descriptors (including the leak child's go-pipe write end)
+ * alive, leaving the parent's waitpid hanging. */
+#define HELPER_WAIT_MS 5000
 /* The lockers' mprotect range.  The hold it buys is the trigger's
  * contention, not a correctness constant; 50,000 (195 MB, the PoC's value)
  * was 10-35 ms per hold, and on 6.1 that stretched the plant's kill past the
@@ -283,10 +289,15 @@ static unsigned g_gate_vmas_used;
 struct plant_stage
 {
     _Atomic unsigned stage, err, timeout;
-    _Atomic unsigned long long t[6]; /* 1 gate-in, 2 crash released,
-                                      3 crasher seen, 4 entering execve,
-                                      5 execve returned */
+    _Atomic unsigned long long t[6]; /* core_state: 1 gate-in, 2 crash
+                                      * released, 3 crasher seen; killable:
+                                      * 1 ack, 2 timers done, 3 lockers
+                                      * started; both: 4 entering execve,
+                                      * 5 execve returned */
     _Atomic unsigned long long t_crash_flag, t_crash_fault;
+    /* The killable killer: the group-SIGKILL dispatch and its result. */
+    _Atomic unsigned long long t_kill;
+    _Atomic int kill_ret, kill_errno;
     _Atomic unsigned long long gate_hold_us;
     _Atomic unsigned gate_vmas;
 };
@@ -1744,8 +1755,19 @@ static int locker_fn(void *x)
             }
         }
     }
-    while (!atomic_load(&g_go))
-        sched_yield();
+    {
+        unsigned long long deadline = now_ns() + (HELPER_WAIT_MS * 1000000ull);
+
+        while (!atomic_load(&g_go))
+        {
+            if (now_ns() > deadline)
+            {
+                logf("[!] locker: go timeout; exiting\n");
+                _exit(0);
+            }
+            sched_yield();
+        }
+    }
     atomic_fetch_add(&g_locker_started, 1);
     while (!atomic_load(&g_stop))
     {
@@ -1826,17 +1848,48 @@ static int killer_fn(void *x)
     (void)x;
     if (pin_planned(CPU_ALLOC_ROLE_VICTIM, g_cpus.victim, NULL, 0, "killer") < 0)
         _exit(127);
-    while (!(tid = atomic_load(&g_exec_tid)))
-        sched_yield();
-    tgid = atomic_load(&g_target_tgid);
-    for (;;)
     {
-        long r = syscall(SYS_tgkill, tgid, tid, 0);
-        if (r < 0 && errno == ESRCH)
-            break;
-        sched_yield();
+        unsigned long long deadline = now_ns() + (HELPER_WAIT_MS * 1000000ull);
+
+        while (!(tid = atomic_load(&g_exec_tid)))
+        {
+            if (now_ns() > deadline)
+            {
+                logf("[!] killer: exec tid timeout; exiting\n");
+                _exit(0);
+            }
+            sched_yield();
+        }
     }
-    syscall(SYS_tgkill, tgid, tgid, SIGKILL);
+    tgid = atomic_load(&g_target_tgid);
+    {
+        unsigned long long deadline = now_ns() + (HELPER_WAIT_MS * 1000000ull);
+
+        for (;;)
+        {
+            long r = syscall(SYS_tgkill, tgid, tid, 0);
+
+            if (r < 0 && errno == ESRCH)
+                break;
+            if (now_ns() > deadline)
+            {
+                logf("[!] killer: exec tid never vanished; exiting\n");
+                _exit(0);
+            }
+            sched_yield();
+        }
+    }
+    if (g_stage_page)
+        atomic_store(&g_stage_page->t_kill, now_ns());
+    {
+        long kr = syscall(SYS_tgkill, tgid, tgid, SIGKILL);
+
+        if (g_stage_page)
+        {
+            atomic_store(&g_stage_page->kill_ret, (int)kr);
+            atomic_store(&g_stage_page->kill_errno, kr < 0 ? errno : 0);
+        }
+    }
     atomic_store(&g_stop, 1);
     _exit(0);
 }
@@ -1935,6 +1988,10 @@ static void *exec_thread(void *x)
         _exit(117);
     if (read(g_ack_r, &ack, 1) != 1)
         _exit(118);
+    /* Killable timeline: 1 ack, 2 timers done, 3 lockers started.  Core_state
+     * keeps the gate meanings for the same slots. */
+    if (TRIGGER != TRIGGER_CORE_STATE)
+        stage_mark(1);
 
     for (int i = 0; i < NTIMERS; i++)
     {
@@ -1945,6 +2002,8 @@ static void *exec_thread(void *x)
         if (i == VICTIM_IDX && timer_settime(t, 0, &dormant, NULL))
             _exit(121);
     }
+    if (TRIGGER != TRIGGER_CORE_STATE)
+        stage_mark(2);
     {
         struct plant_ids ids;
 
@@ -1972,6 +2031,9 @@ static void *exec_thread(void *x)
         sched_yield();
     if (atomic_load(&g_layout_err))
         _exit(119);
+    /* Killable: the lockers are in their mprotect loop from here. */
+    if (TRIGGER != TRIGGER_CORE_STATE)
+        stage_mark(3);
     for (volatile unsigned long i = 0; i < 5000000UL; i++)
         __asm__ volatile("" ::: "memory");
     /* The crasher first (it shares this CPU and must win its race), then the
@@ -2941,8 +3003,9 @@ static void plant_env_init(void)
  * ran).  The relative unit is microseconds. */
 static void log_plant_stage(int tag, const char *when)
 {
-    unsigned long long t1, t2, t3, t4, t5, cf, cx;
-    long long r2, r3, r4, r5, rcf, rcx;
+    unsigned long long t1, t2, t3, t4, t5, cf, cx, tk, now;
+    long long r2, r3, r4, r5, rcf, rcx, rk, kd, kz;
+    int krc, kerr;
 
     if (!g_stage_page)
         return;
@@ -2953,6 +3016,10 @@ static void log_plant_stage(int tag, const char *when)
     t5 = atomic_load(&g_stage_page->t[5]);
     cf = atomic_load(&g_stage_page->t_crash_flag);
     cx = atomic_load(&g_stage_page->t_crash_fault);
+    tk = atomic_load(&g_stage_page->t_kill);
+    krc = atomic_load(&g_stage_page->kill_ret);
+    kerr = atomic_load(&g_stage_page->kill_errno);
+    now = now_ns();
     if (t1)
     {
         r2 = (long long)(t2 - t1) / 1000;
@@ -2961,6 +3028,7 @@ static void log_plant_stage(int tag, const char *when)
         r5 = (long long)(t5 - t1) / 1000;
         rcf = (long long)(cf - t1) / 1000;
         rcx = (long long)(cx - t1) / 1000;
+        rk = tk ? (long long)(tk - t1) / 1000 : -1;
         if (!t2) r2 = -1;
         if (!t3) r3 = -1;
         if (!t4) r4 = -1;
@@ -2976,16 +3044,29 @@ static void log_plant_stage(int tag, const char *when)
         r5 = t5 ? (long long)(t5 / 1000) : -1;
         rcf = cf ? (long long)(cf / 1000) : -1;
         rcx = cx ? (long long)(cx / 1000) : -1;
+        rk = tk ? (long long)(tk / 1000) : -1;
     }
+    /* kd: the killer's latency after the exec entered execve (us).
+     * kz: the parent's observation time minus the kill (us): kill->zombie at
+     * the zombie log, kill->reap at the reap log. */
+    kd = (t4 && tk) ? (long long)(tk - t4) / 1000 : -1;
+    kz = tk ? (long long)(now - tk) / 1000 : -1;
+    if (!tk)
+    {
+        krc = -1;
+        kerr = -1;
+    }
+    else if (krc >= 0)
+        kerr = 0;
     logf("[stage] plant%d %s stage=%u err=%u timeout=%u hold=%lluus vmas=%u "
          "margin=%lluns t1=%lld t2=%lld t3=%lld t4=%lld t5=%lld "
-         "cf=%lld cx=%lld us(%s)\n",
+         "cf=%lld cx=%lld kill=%lld kd=%lld kz=%lld krc=%d kerr=%d us(%s)\n",
          tag, when, atomic_load(&g_stage_page->stage),
          atomic_load(&g_stage_page->err), atomic_load(&g_stage_page->timeout),
          atomic_load(&g_stage_page->gate_hold_us),
          atomic_load(&g_stage_page->gate_vmas), g_preflight_margin_ns,
-         (long long)(t1 ? 0 : -1), r2, r3, r4, r5, rcf, rcx,
-         t1 ? "rel" : "abs");
+         (long long)(t1 ? 0 : -1), r2, r3, r4, r5, rcf, rcx, rk, kd, kz,
+         krc, kerr, t1 ? "rel" : "abs");
 }
 
 /* One payload-free rehearsal of the target choreography.  Returns the
