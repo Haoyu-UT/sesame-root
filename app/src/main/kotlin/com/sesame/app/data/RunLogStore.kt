@@ -122,8 +122,11 @@ internal object RunLogStore {
     }.getOrDefault(false)
 
     internal fun zip(dir: File, out: OutputStream): Boolean = runCatching {
+        /* The meta line travels with the run: the index summarises it, but the
+         * per-run file carries the state/native-exit detail the analyst needs
+         * and the index line is too short for. */
         val files = dir.listFiles().orEmpty()
-            .filter { it.isFile && it.name != MetaName }
+            .filter { it.isFile }
             .sortedBy { it.name }
         if (files.isEmpty()) return@runCatching false
         var written = 0
@@ -208,7 +211,7 @@ internal object RunLogStore {
     private fun zipDir(dir: File, prefix: String, zip: ZipOutputStream): Int {
         var written = 0
         for (file in dir.listFiles().orEmpty()
-            .filter { it.isFile && it.name != MetaName }
+            .filter { it.isFile }
             .sortedBy { it.name }) {
             val copied = runCatching {
                 /* Open before declaring the entry: a file that cannot be read

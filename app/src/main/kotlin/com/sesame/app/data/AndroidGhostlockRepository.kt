@@ -6,6 +6,7 @@ import android.net.IpSecAlgorithm
 import android.net.IpSecManager
 import android.net.IpSecTransform
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.system.Os
@@ -994,6 +995,18 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
          * failed plants). A run that never reached the tool clears it below. */
         runCatching { preferences.edit { putString(PrefTimerAttemptBoot, bootId) } }
         val code = withDebugAttackLog("timer", onLog) { archivedLog, _, _, writeSidecar ->
+            /* The app-side half of the run environment: the screen state the
+             * app runs under (the display policy and the top-app cpuset follow
+             * it) and this process's cgroup.  The service logs the CPU side. */
+            val power = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            archivedLog("<k> screen interactive=${power?.isInteractive}")
+            archivedLog(
+                "<k> app cgroup=${
+                    runCatching {
+                        File("/proc/self/cgroup").readText().trim().replace("\n", ";")
+                    }.getOrNull()
+                }",
+            )
             val release = deviceRelease()
             val document = profileController.renderTimerDocument(release) ?: run {
                 archivedLog("<s> error: no way-2 timer profile for $release")
