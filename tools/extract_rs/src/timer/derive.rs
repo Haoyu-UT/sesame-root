@@ -207,6 +207,19 @@ impl Symbols {
         self.text_base
     }
 
+    /// The symbol table as the shared `RelSymbols` view, for derivations that
+    /// live outside this module (the image cache sizes).
+    pub fn rel_map(&self) -> crate::derive::RelSymbols {
+        self.table
+            .iter()
+            .map(|(name, rel)| (name.clone(), std::collections::BTreeSet::from([*rel])))
+            .collect()
+    }
+
+    pub fn sorted(&self) -> &[u64] {
+        &self.sorted
+    }
+
     pub fn rel(&self, name: &str) -> Option<u64> {
         if let Some(rel) = self.table.get(name) {
             return Some(*rel);
@@ -766,6 +779,9 @@ pub struct Analysis {
     pub sources: BTreeMap<String, Source>,
     /// Per profile field: the runtime check that agreed with it.
     pub corroborated: BTreeMap<String, Source>,
+    /// Per profile field: two per-image sources disagreed; the value is
+    /// withheld (the policy's `suspect` state).
+    pub suspect: BTreeMap<String, String>,
     pub order: Option<ExecOrder>,
     pub del: Option<TimerDelCheck>,
     /// How `exec_mmap()` can be failed (the SIGKILL trigger's prerequisite).
@@ -1232,6 +1248,7 @@ pub fn analyze(
         trace_gfp_size: None,
         sources: BTreeMap::new(),
         corroborated: BTreeMap::new(),
+        suspect: BTreeMap::new(),
         order: None,
         del: None,
         trigger: None,
@@ -1337,6 +1354,7 @@ pub fn analyze(
                 analysis.timer_node_off = Some(template.timer_node_off);
                 analysis.trace_gfp_off = Some(template.trace_gfp_off);
                 analysis.trace_gfp_size = Some(template.trace_gfp_size);
+                sources.insert("timer_node_offset".to_string(), Source::Template);
                 sources.insert("trace.gfp_offset".to_string(), Source::Template);
                 sources.insert("trace.gfp_size".to_string(), Source::Template);
                 for field in [
@@ -1376,10 +1394,123 @@ pub fn analyze(
         };
         apply_overrides(&mut layout, &mut sizes, &mut cred, &options.overrides, &mut sources)?;
 
+        /* Image first: the cache request sizes are compile-time constants in
+         * the image (`kmem_cache_create*(name, sizeof(struct …), …)`).
+         * With BTF they are a same-domain witness (agree = verified,
+         * disagree = suspect and the block is not emitted); without BTF they
+         * supersede the labelled release template with a vendor-delta line.
+         * The cred stride is not a BTF fact — the create flags decide it. */
+        /* The init-function shapes are handled for the 5.x and 6.x stores
+         * (CFI thunk vs body, `add x0` vs `add xN; mov x0, xN`). */
+        let image = crate::cache_sizes::derive(kernel, &syms.rel_map(), syms.sorted());
+        if image.task_struct_dynamic {
+            analysis.warnings.push(
+                "timer: task_alloc_size: the image loads arch_task_struct_size from a \
+                 runtime variable; BTF (or the labelled template) is the source"
+                    .to_string(),
+            );
+        }
+        if let Some(mut sizes_now) = sizes.take() {
+            let mut suspect = false;
+            for (field, image_value, slot) in [
+                ("timer_object_size", image.posix_timers, &mut sizes_now.timer_alloc),
+                ("task_alloc_size", image.task_struct, &mut sizes_now.task_bytes),
+                ("cred_request_size", image.cred, &mut sizes_now.cred_req),
+            ] {
+                let Some(value) = image_value else { continue };
+                if *slot == value {
+                    if sources.get(field) == Some(&Source::Btf) {
+                        analysis.corroborated.insert(field.to_string(), Source::Image);
+                    } else {
+                        sources.insert(field.to_string(), Source::Image);
+                    }
+                    continue;
+                }
+                if btf.is_some() && sources.get(field) == Some(&Source::Btf) {
+                    analysis.warnings.push(format!(
+                        "timer: {field}: BTF says {}; the image's allocator constant is \
+                         {value}; suspect, not emitted",
+                        *slot
+                    ));
+                    analysis.suspect.insert(
+                        field.to_string(),
+                        format!("btf {} vs image {value}", *slot),
+                    );
+                    suspect = true;
+                } else {
+                    analysis.warnings.push(format!(
+                        "timer: {field}: the 5.10 template {} is superseded by the \
+                         image's allocator constant {value}",
+                        *slot
+                    ));
+                    *slot = value;
+                    sources.insert(field.to_string(), Source::Image);
+                }
+            }
+            if let Some(value) = image.cred_alloc {
+                if sizes_now.cred_alloc != value {
+                    analysis.warnings.push(format!(
+                        "timer: cred_alloc_size: {} superseded by the image's create \
+                         flags ({value})",
+                        sizes_now.cred_alloc
+                    ));
+                }
+                sizes_now.cred_alloc = value;
+                sources.insert("cred_alloc_size".to_string(), Source::Image);
+            }
+            sizes = if suspect { None } else { Some(sizes_now) };
+        }
+
         // timer_node_off: the k_itimer `it` member starts with cpu_timer.node.
+        // BTF is the primary; `common_timer_create`'s `add x0, x0, #imm` before
+        // `bl hrtimer_init` is the same-domain witness (or the primary when
+        // the image has no BTF).
         if let Some(btf) = btf {
             if let Some(it) = btf.field("k_itimer", "it") {
                 analysis.timer_node_off = Some(it as u64);
+                sources.insert("timer_node_offset".to_string(), Source::Btf);
+            }
+        }
+        if let Some(image_node) =
+            crate::cache_sizes::node_offset(kernel, &syms.rel_map(), syms.sorted())
+        {
+            match (analysis.timer_node_off, btf.is_some()) {
+                (Some(current), true) if current != image_node => {
+                    analysis.warnings.push(format!(
+                        "timer: node_offset: BTF says {current:#x}; common_timer_create \
+                         passes +{image_node:#x}; suspect, not emitted"
+                    ));
+                    analysis.suspect.insert(
+                        "timer_node_offset".to_string(),
+                        format!("btf {current:#x} vs image {image_node:#x}"),
+                    );
+                    analysis.timer_node_off = None;
+                }
+                (Some(current), _) if current != image_node => {
+                    analysis.warnings.push(format!(
+                        "timer: node_offset: the 5.10 template {current:#x} is superseded \
+                         by common_timer_create's +{image_node:#x}"
+                    ));
+                    analysis.timer_node_off = Some(image_node);
+                    sources.insert("timer_node_offset".to_string(), Source::Image);
+                }
+                (None, _) => {
+                    analysis.timer_node_off = Some(image_node);
+                    sources.insert("timer_node_offset".to_string(), Source::Image);
+                }
+                _ => {
+                    /* Equal values: BTF stays the primary and the image
+                     * argument is its same-domain witness; a template value
+                     * is superseded with the image as the source. */
+                    if sources.get("timer_node_offset") == Some(&Source::Btf) {
+                        analysis.corroborated.insert(
+                            "timer_node_offset".to_string(),
+                            Source::Image,
+                        );
+                    } else {
+                        sources.insert("timer_node_offset".to_string(), Source::Image);
+                    }
+                }
             }
         }
         if let (Some(node), Some(source)) = (

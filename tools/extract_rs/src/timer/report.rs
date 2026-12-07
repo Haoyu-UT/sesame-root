@@ -8,8 +8,119 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use crate::fact::{Confidence, Domain, Fact, FactTable, Source as FactSource};
 use crate::timer::derive::{Analysis, TriggerCheck, TriggerShape, Verdict};
+use crate::timer::facts::Source;
 use crate::error::{ExtractError, Result};
+
+/// Map the timer analyser's source onto the shared fact model.
+fn fact_source(source: Option<&Source>) -> FactSource {
+    match source {
+        Some(Source::Image) => FactSource::Disassembly,
+        Some(Source::Btf) => FactSource::Btf,
+        Some(Source::Slabinfo | Source::Runtime) => FactSource::RuntimeMeasurement,
+        Some(Source::Template) => FactSource::ReleaseTemplate,
+        Some(Source::Explicit) => FactSource::Operator,
+        Some(Source::Compile) => FactSource::CompiledDefault,
+        None => FactSource::Unknown,
+    }
+}
+
+fn fact_confidence(source: FactSource) -> Confidence {
+    match source {
+        FactSource::Btf | FactSource::Disassembly | FactSource::Kallsyms => Confidence::Derived,
+        FactSource::RuntimeMeasurement => Confidence::Measured,
+        FactSource::ReleaseTemplate => Confidence::Heuristic,
+        FactSource::Bootloader => Confidence::Derived,
+        FactSource::Operator | FactSource::CompiledDefault => Confidence::Default,
+        FactSource::Unknown => Confidence::Unknown,
+    }
+}
+
+fn fact_confidence_for(analysis: &Analysis, key: &str, source: FactSource) -> Confidence {
+    if analysis.corroborated.contains_key(key) {
+        Confidence::Verified
+    } else {
+        fact_confidence(source)
+    }
+}
+
+fn push_source_fact(
+    table: &mut FactTable,
+    analysis: &Analysis,
+    key: &str,
+    label: &str,
+    value: impl std::fmt::Display,
+    domain: Domain,
+) {
+    let source = fact_source(analysis.sources.get(key));
+    let confidence = fact_confidence_for(analysis, key, source);
+    table.push(label.to_string(), Fact::new(value.to_string(), domain, source, confidence));
+}
+
+/// Append the timer block's facts to the `--explain` table, in the same
+/// domain/source/confidence vocabulary as the native derivation.
+pub fn push_fact_rows(table: &mut FactTable, analysis: &Analysis) {
+    if let Some(sizes) = &analysis.sizes {
+        push_source_fact(table, analysis, "timer_object_size", "timer.object_size",
+                         sizes.timer_alloc, Domain::SizeOf);
+        push_source_fact(table, analysis, "task_alloc_size", "timer.task_alloc_size",
+                         sizes.task_bytes, Domain::SizeOf);
+        push_source_fact(table, analysis, "cred_request_size", "timer.cred.request_size",
+                         sizes.cred_req, Domain::SizeOf);
+        push_source_fact(table, analysis, "cred_alloc_size", "timer.cred.alloc_size",
+                         sizes.cred_alloc, Domain::SlabStride);
+    }
+    if let Some(node) = analysis.timer_node_off {
+        push_source_fact(table, analysis, "timer_node_offset", "timer.node_offset",
+                         node, Domain::FieldOffset);
+    }
+    if let Some(sites) = analysis.sites {
+        push_source_fact(table, analysis, "timer_site_lower_21bit", "timer.sites.timer",
+                         format!("0x{:x}", sites.timer_low21()), Domain::ImageOffset);
+        push_source_fact(table, analysis, "task_alloc_site_lower_21bit",
+                         "timer.sites.task_alloc",
+                         format!("0x{:x}", sites.copy_process_low21()), Domain::ImageOffset);
+    }
+    if let Some(trigger) = &analysis.trigger {
+        table.push(
+            "timer.trigger",
+            Fact::new(trigger.shape.as_str().to_string(), Domain::EnumValue,
+                      FactSource::Disassembly, Confidence::Derived),
+        );
+    }
+    for (key, description) in &analysis.suspect {
+        let label = match key.as_str() {
+            "timer_object_size" => "timer.object_size",
+            "task_alloc_size" => "timer.task_alloc_size",
+            "cred_request_size" => "timer.cred.request_size",
+            "cred_alloc_size" => "timer.cred.alloc_size",
+            "timer_node_offset" => "timer.node_offset",
+            other => other,
+        };
+        let domain = match key.as_str() {
+            "timer_object_size" | "task_alloc_size" | "cred_request_size" => Domain::SizeOf,
+            "cred_alloc_size" => Domain::SlabStride,
+            _ => Domain::FieldOffset,
+        };
+        table.push(
+            label,
+            Fact::new(description.as_str(), domain, FactSource::Unknown, Confidence::Suspect),
+        );
+    }
+    table.push(
+        "timer.match_bits",
+        Fact::new(21u32, Domain::EnumValue, FactSource::CompiledDefault, Confidence::Default),
+    );
+    if let Some(offset) = analysis.trace_gfp_off {
+        push_source_fact(table, analysis, "trace.gfp_offset", "timer.trace.gfp.offset",
+                         offset, Domain::FieldOffset);
+    }
+    if let Some(size) = analysis.trace_gfp_size {
+        push_source_fact(table, analysis, "trace.gfp_size", "timer.trace.gfp.size",
+                         size, Domain::FieldOffset);
+    }
+}
 
 /// The constant sets an emitted block may carry: the real five, the fake
 /// group, or both.

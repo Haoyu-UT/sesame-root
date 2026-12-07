@@ -489,6 +489,12 @@ fn phys_provenance(source: &str) -> (Source, Confidence) {
 
 fn task_provenance(prov: &Provenance<'_>, name: &str, present: bool) -> (Source, Confidence) {
     if let Some(source) = prov.field_sources.get(name) {
+        if source.starts_with("verified:") {
+            return (Source::Btf, Confidence::Verified);
+        }
+        if source.starts_with("suspect:") {
+            return (Source::Unknown, Confidence::Suspect);
+        }
         if source.starts_with("derived:") {
             return (Source::Disassembly, Confidence::Derived);
         }
@@ -516,6 +522,12 @@ fn cred_group(key: &str) -> &'static str {
 
 fn cred_provenance(prov: &Provenance<'_>, key: &str, major: Option<u32>) -> (Source, Confidence) {
     if let Some(source) = prov.field_sources.get(cred_group(key)) {
+        if source.starts_with("verified:") {
+            return (Source::Btf, Confidence::Verified);
+        }
+        if source.starts_with("suspect:") {
+            return (Source::Unknown, Confidence::Suspect);
+        }
         if source.starts_with("derived:") {
             return (Source::Disassembly, Confidence::Derived);
         }

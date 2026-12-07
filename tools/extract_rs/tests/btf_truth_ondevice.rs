@@ -120,7 +120,7 @@ fn no_btf_derivation_equals_btf_truth_on_5_10() {
             }
         }
 
-        let cred = structs::derive_cred_layout_5_10(&boot.kernel, init_cred_off, base)
+        let cred = structs::derive_cred_layout_5_10(&boot.kernel, init_cred_off, base, family::CRED_COPY_SIZE as usize)
             .expect("cred layout did not close");
         let btf_caps = btf
             .field("cred", "cap_inheritable")

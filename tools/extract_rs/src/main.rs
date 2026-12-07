@@ -9,6 +9,7 @@ use ghostlock_extract::analysis;
 use ghostlock_extract::anchor;
 use ghostlock_extract::boot::{BootImage, MTK_DEFAULT_PHYS_LOAD, MTK_VADDR_BASE};
 use ghostlock_extract::btf::Btf;
+use ghostlock_extract::cache_sizes;
 use ghostlock_extract::derive::{
     PSELECT_ROUTE_NFDS, derive_cred_5x, derive_nf_logger_registration, derive_pselect_layout,
     ensure_rtmutex_43499_unpatched, relative_symbols,
@@ -898,7 +899,12 @@ fn run(cli: &Cli) -> Result<i32> {
     let mut field_sources: BTreeMap<String, String> = BTreeMap::new();
     // Per-image derivation first: init_task and copy_process locate the fields
     // the image itself can prove. A field that does not close stays absent.
-    if btf.is_none() && cli.format == "conf" && !cli.no_disasm {
+    // With BTF the same anchors are the same-domain witness: agreement is
+    // `verified`, a contradiction is `suspect` and the field is withheld.
+    if cli.format == "conf"
+        && !cli.no_disasm
+        && (btf.is_none() || release.as_deref().is_some_and(family::is_5_10))
+    {
         let init_task = kallsyms::unique(&symbols, "init_task");
         let init_cred = kallsyms::unique(&symbols, "init_cred");
         let root_task_group = kallsyms::unique(&symbols, "root_task_group");
@@ -916,16 +922,40 @@ fn run(cli: &Cli) -> Result<i32> {
                 root_task_group.unwrap_or(0),
             );
             if !derived.values.is_empty() {
+                let mut witness_conflicts = 0usize;
                 for (name, value) in &derived.values {
-                    struct_offsets.insert((*name).to_string(), Some(*value));
-                    if let Some(source) = derived.sources.get(name) {
-                        field_sources.insert((*name).to_string(), format!("derived:{source}"));
+                    let source = derived
+                        .sources
+                        .get(name)
+                        .map(|source| source.to_string())
+                        .unwrap_or_else(|| "image".to_string());
+                    match (btf.is_some(), struct_offsets.get(*name).copied().flatten()) {
+                        (true, Some(btf_value)) if btf_value == *value => {
+                            field_sources
+                                .insert((*name).to_string(), format!("verified:btf+{source}"));
+                        }
+                        (true, Some(btf_value)) => {
+                            eprintln!(
+                                "warning: {name}: BTF says {btf_value}; the image anchor says \
+                                 {value}; suspect, not emitted"
+                            );
+                            struct_offsets.insert((*name).to_string(), None);
+                            field_sources
+                                .insert((*name).to_string(), format!("suspect:btf+{source}"));
+                            witness_conflicts += 1;
+                        }
+                        _ => {
+                            struct_offsets.insert((*name).to_string(), Some(*value));
+                            field_sources.insert((*name).to_string(), format!("derived:{source}"));
+                        }
                     }
                 }
-                eprintln!(
-                    "info: no BTF; task_struct derived from the image ({} fields)",
-                    derived.values.len()
-                );
+                let label = if btf.is_some() {
+                    format!("the image anchor agreed with BTF on {} fields, {witness_conflicts} suspected", derived.values.len())
+                } else {
+                    format!("no BTF; task_struct derived from the image ({} fields)", derived.values.len())
+                };
+                eprintln!("info: {label}");
             }
         }
     }
@@ -1575,10 +1605,15 @@ fn run(cli: &Cli) -> Result<i32> {
              before any execution"
         );
         let cred: Vec<(String, String)> = if major == Some(5) {
-            let derived_cred = btf.as_ref().and_then(|btf| {
-                let init_cred_off = symbol_offsets.get("off_init_cred").copied().flatten()?;
+            /* Image first: `sizeof(cred)` from `cred_init` bounds the
+             * `init_cred` scan, so the derivation no longer depends on the
+             * measured-series fingerprint (which only gates the template). */
+            let cache = cache_sizes::derive(&boot.kernel, &rel_symbols, &sorted_offsets);
+            let init_cred_off = symbol_offsets.get("off_init_cred").copied().flatten();
+            let btf_cred = btf.as_ref().and_then(|btf| {
+                let offset = init_cred_off?;
                 let size = btf.size("cred")?;
-                match derive_cred_5x(btf, &boot.kernel, init_cred_off) {
+                match derive_cred_5x(btf, &boot.kernel, offset) {
                     Ok(cred) => Some(report::conf_cred_5x(&cred, size)),
                     Err(err) => {
                         eprintln!("warning: 5.x credential derivation failed: {err}");
@@ -1586,18 +1621,19 @@ fn run(cli: &Cli) -> Result<i32> {
                     }
                 }
             });
-            match derived_cred {
+            let image_cred = init_cred_off.and_then(|offset| {
+                let bound = cache.cred.unwrap_or(family::CRED_COPY_SIZE as u64) as usize;
+                structs::derive_cred_layout_5_10(&boot.kernel, offset, base, bound)
+            });
+            match btf_cred {
                 Some(cred) => cred,
-                None if series_matched => {
-                    let init_cred_off = symbol_offsets.get("off_init_cred").copied().flatten();
-                    let derived = init_cred_off.and_then(|offset| {
-                        structs::derive_cred_layout_5_10(&boot.kernel, offset, base)
-                    });
-                    let cred = match derived {
+                None => {
+                    let copy_size = cache.cred.unwrap_or(family::CRED_COPY_SIZE as u64) as u32;
+                    let cred = match image_cred {
                         Some(cred) => {
                             eprintln!(
                                 "info: no BTF; cred caps and refs derived from init_cred \
-                                 ({} refs, caps at {:#x})",
+                                 ({} refs, caps at {:#x}, copy {copy_size})",
                                 cred.refs.len(),
                                 cred.caps_offset
                             );
@@ -1609,9 +1645,17 @@ fn run(cli: &Cli) -> Result<i32> {
                                 "cred_layout.refs".to_string(),
                                 "derived:init_cred".to_string(),
                             );
+                            field_sources.insert(
+                                "cred_layout.copy_size".to_string(),
+                                if cache.cred.is_some() {
+                                    "image:cred_init".to_string()
+                                } else {
+                                    "family-constant:5.10".to_string()
+                                },
+                            );
                             Some(cred)
                         }
-                        None => {
+                        None if series_matched => {
                             let fallback = init_cred_off.and_then(|offset| {
                                 family::cred_from_image(&boot.kernel, offset, base)
                             });
@@ -1632,18 +1676,21 @@ fn run(cli: &Cli) -> Result<i32> {
                             }
                             fallback
                         }
+                        None => None,
                     };
-                    field_sources.insert(
-                        "cred_layout.copy_size".to_string(),
-                        format!("template:{}", series.label()),
-                    );
+                    if series_matched && !field_sources.contains_key("cred_layout.copy_size") {
+                        field_sources.insert(
+                            "cred_layout.copy_size".to_string(),
+                            format!("template:{}", series.label()),
+                        );
+                    }
                     field_sources.insert(
                         "cred_layout.usage".to_string(),
                         "family-constant:5.10".to_string(),
                     );
                     match cred {
                         Some(cred) => {
-                            let mut entries = report::conf_cred_5x(&cred, family::CRED_COPY_SIZE);
+                            let mut entries = report::conf_cred_5x(&cred, copy_size);
                             entries.push((
                                 "usage_offset".to_string(),
                                 family::CRED_USAGE_OFFSET.to_string(),
@@ -1666,13 +1713,6 @@ fn run(cli: &Cli) -> Result<i32> {
                             Vec::new()
                         }
                     }
-                }
-                None => {
-                    eprintln!(
-                        "warning: credential template omitted; the built-in profile must \
-                         supply it"
-                    );
-                    Vec::new()
                 }
             }
         } else {
@@ -1937,10 +1977,11 @@ fn run(cli: &Cli) -> Result<i32> {
                 release: release_text,
                 layouts: &layouts,
             };
-            eprint!(
-                "{}",
-                fact::explain_conf(&inputs, &provenance, cli.device.as_deref()).render()
-            );
+            let mut table = fact::explain_conf(&inputs, &provenance, cli.device.as_deref());
+            if let Some(analysis) = &timer_analysis {
+                timer::report::push_fact_rows(&mut table, analysis);
+            }
+            eprint!("{}", table.render());
         }
         let feasible_routes = option_superset
             .routes
@@ -2060,7 +2101,10 @@ fn timer_layout_template(boot: &BootImage, btf: Option<&Btf>, cli: &Cli) -> Opti
     }
     let release = boot.release()?;
     if release.starts_with("5.10.") {
-        eprintln!("info: timer: no BTF; using the labelled 5.10 layout template");
+        eprintln!(
+            "info: timer: no BTF; using the labelled 5.10 struct template \
+             (cache sizes and node offset are image-derived when found)"
+        );
         Some("5.10".to_string())
     } else {
         None
