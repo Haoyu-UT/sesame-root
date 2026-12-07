@@ -3,9 +3,12 @@
 
 Rule (CLAUDE.md): every store entry that has an option superset and at least
 one feasible route is shipped as a bundled profile. Entries with
-``corpus = btf-only | codegen | excluded``, entries without a superset, entries
-without a feasible route, and a hand-finished asset whose store entry cannot
-produce a complete document are exempt.
+``corpus = btf-only | codegen | excluded``, entries with ``profile_provenance =
+image-only | qemu-facts`` (corpus candidates whose native document is not a
+shippable golden),
+entries without a superset, entries without a feasible route, and a
+hand-finished asset whose store entry cannot produce a complete document are
+exempt.
 
 The bundle asset is the store entry's cleaned ``document`` — the v3 profile
 tree the extractor rendered, with every device pair already in
@@ -368,6 +371,11 @@ def candidates(store):
         corpus = meta.get("corpus", "")
         if corpus in SKIP_CORPUS:
             exempt.append((release, f"corpus = {corpus}"))
+            continue
+        # Provenance candidate: image-derived entry with no device/QEMU
+        provenance = meta.get("profile_provenance", "").strip().strip('"')
+        if provenance in ("image-only", "qemu-facts"):
+            exempt.append((release, f"candidate: profile_provenance = {provenance}"))
             continue
         found.append({"release": release, "directory": directory, "meta": meta})
     return found, exempt
