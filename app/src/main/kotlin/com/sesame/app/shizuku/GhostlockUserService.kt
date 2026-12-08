@@ -161,7 +161,12 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                         Thread.sleep(200)
                         tailer.interrupt()
                         tailer.join(1000)
-                        exitCode
+                        val layoutLost = runCatching {
+                            nativeLog.useLines { lines ->
+                                lines.any(RunVerdict::isCarrierLayoutError)
+                            }
+                        }.getOrDefault(false)
+                        RunVerdict.effective(exitCode, layoutLost)
                     }
             }.getOrElse { error ->
                 runCatching { callback.onLog("<s> error: ${error.message}") }

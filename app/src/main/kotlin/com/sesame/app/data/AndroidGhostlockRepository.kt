@@ -50,6 +50,7 @@ import com.sesame.app.domain.model.StrideProbeOutcome
 import com.sesame.app.domain.model.VrKoMode
 import com.sesame.app.domain.repository.GhostlockRepository
 import com.sesame.app.domain.repository.ProfileConfigController
+import com.sesame.app.shizuku.RunVerdict
 import com.sesame.app.shizuku.ShizukuExploitRunner
 import com.sesame.app.shizuku.TimerVerdict
 import kotlinx.coroutines.CancellationException
@@ -1982,7 +1983,15 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     onLog("<b> pipeline=dirtyfrag: W1 done; starting the DirtyFrag stage")
                     runDirtyfragStage(onLog, debugDir, targets)
                 } else {
-                    nativeCode
+                    /* The legacy/root-child path can exit generically (255)
+                     * before the catalogued pipeline's exit-5 mapping is
+                     * reached; the carrier's own error line is the verdict. */
+                    val layoutLost = runCatching {
+                        nativeLog.useLines { lines ->
+                            lines.any(RunVerdict::isCarrierLayoutError)
+                        }
+                    }.getOrDefault(false)
+                    RunVerdict.effective(nativeCode, layoutLost)
                 }
             } finally {
                 withContext(Dispatchers.IO) {
