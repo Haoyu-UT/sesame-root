@@ -21,6 +21,9 @@ namespace ghostlock::runtime {
         Completed,
         DiagnosticStop,
         Failed,
+        /* The backend could not place the carrier: nothing was planted, and a
+         * retry is the app's decision (exit 5; distinct from a generic 1). */
+        LayoutLost,
         Rejected,
     };
 
@@ -76,7 +79,10 @@ namespace ghostlock::runtime {
             switch (Backend::template run<Middleware>(exploit_session, decoded, debug_dir,
                                                       chain)) {
                 case session::StageResult::Failed:
-                    return RunResult{.code = RunCode::Failed, .stage = RunStage::Backend};
+                    return RunResult{
+                        .code = exploit_session.layout_lost ? RunCode::LayoutLost
+                                                            : RunCode::Failed,
+                        .stage = RunStage::Backend};
                 case session::StageResult::Done:
                     return RunResult{.code = RunCode::DiagnosticStop, .stage = RunStage::Backend};
                 case session::StageResult::Continue:

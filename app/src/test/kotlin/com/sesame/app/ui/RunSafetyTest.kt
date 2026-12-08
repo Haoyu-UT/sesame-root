@@ -16,6 +16,19 @@ class RunSafetyTest {
     """.trimIndent()
 
     @Test
+    fun carrierLayoutLossDoesNotPrompt() {
+        /* The carrier never reached W1: page_free was logged, the route could
+         * not be placed, and nothing was planted. Exit 5 is a retry notice,
+         * not a reboot one. */
+        val log = """
+            [*] page_free=1 reason=policy+scratch+anchor
+            [-] carrier layout: no stable carrier pair
+            carrier layout: route could not be placed; nothing planted
+        """.trimIndent()
+        assertFalse(RunSafety.needsRebootPrompt(log, 5))
+    }
+
+    @Test
     fun completedRunWithLandedFixupDoesNotPrompt() {
         val log = pageFreeW1 + "\n[ksu] [*] policyload before=0 after=2\n[ksu] [*] policy fixup rc=0\n"
         assertFalse(RunSafety.needsRebootPrompt(log, 0))

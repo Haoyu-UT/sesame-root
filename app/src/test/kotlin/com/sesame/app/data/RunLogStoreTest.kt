@@ -97,7 +97,7 @@ class RunLogStoreTest {
         assertTrue(log.startsWith(RunLogStore.BootTag))
         assertTrue(log.endsWith("<k> line\n"))
         assertEquals("release = \"x\"\n", entries["20261009-212803/profile.conf"])
-        assertFalse("internal bookkeeping stays out", entries.keys.any { it.endsWith("/meta") })
+        assertTrue("the run meta travels with the export", entries.keys.any { it.endsWith("/meta") })
     }
 
     @Test
@@ -136,7 +136,7 @@ class RunLogStoreTest {
             "[    0.000000] Booting Linux\n",
             entries["last-crash/20261010-101500-deadbeef/console-ramoops-0"],
         )
-        assertFalse(entries.keys.any { it.endsWith("/meta") })
+        assertTrue(entries.keys.any { it.endsWith("/meta") })
         /* The index and the entries must carry the same wall clock for a run:
          * the zip time is only a fallback for tools that drop the index. DOS
          * zip times have two-second granularity, hence the tolerance. */

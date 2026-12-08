@@ -70,9 +70,18 @@
     <string name="timer_shizuku_not_running_message">Shizuku is installed but not running. Start it from the Shizuku app, then run again.</string>
     <string name="timer_shizuku_permission_title">Grant Shizuku access</string>
     <string name="timer_shizuku_permission_message">Open the Shizuku app and allow this app, then run again.</string>
-    <string name="timer_layout_lost_title">CPU paused during the run</string>
-    <string name="timer_layout_lost_message">Android\'s CPU controller paused a core the timer route had picked, so the run could not start. Reboot to reset the CPU layout, then try again.</string>
-    <string name="run_notif_layout_text">The timer route did not start: a chosen CPU was paused. Reboot and try again.</string>
+    <!-- Reboot is mandatory for the timer: a run arms the one-attempt-per-boot
+         latch at launch, and a layout-lost run keeps it armed (only a run that
+         never reached the tool clears it). The reboot also resets the CPU
+         layout. -->
+    <string name="timer_layout_lost_title">Timer route did not start</string>
+    <string name="timer_layout_lost_message">Not enough usable CPUs. Reboot, then retry.</string>
+    <string name="timer_notif_layout_text">Timer route did not start: not enough usable CPUs. Reboot, then retry.</string>
+    <!-- The GhostLock carrier plants nothing on a layout loss and has no
+         boot contract, so the same failure is retried in the same boot. -->
+    <string name="run_layout_lost_title">Route did not start</string>
+    <string name="run_layout_lost_message">Not enough usable CPUs. Retry; reboot if it persists.</string>
+    <string name="run_notif_layout_text">Route did not start: not enough usable CPUs. Retry.</string>
     <string name="parse_lock_title">Lock source — choose one</string>
     <string name="parse_lock_page">Page — the lock lives in a reclaimed page; lower success.</string>
     <string name="parse_lock_anchor">Anchor — a zeroed .bss region; a wrong pick corrupts kernel data</string>

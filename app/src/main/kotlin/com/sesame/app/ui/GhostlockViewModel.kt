@@ -48,6 +48,7 @@ import com.sesame.app.domain.model.CrashEvidenceInfo
 import com.sesame.app.domain.model.RouteCandidate
 import com.sesame.app.domain.model.ShizukuStatus
 import com.sesame.app.data.profile.Timer98260
+import com.sesame.app.shizuku.RunVerdict
 import com.sesame.app.shizuku.TimerVerdict
 import com.sesame.app.domain.model.StrideProbe
 import com.sesame.app.domain.model.StrideProbeOutcome
@@ -1591,7 +1592,7 @@ class GhostlockViewModel(
                         when (code) {
                             0 -> "result: timer route completed"
                             TimerVerdict.LayoutLost ->
-                                "result: timer route did not start (a CPU was paused)"
+                                "result: timer route did not start (not enough usable CPUs)"
                             else -> "result: timer route failed (exit code=$code)"
                         },
                     )
@@ -1780,9 +1781,23 @@ class GhostlockViewModel(
             withContext(Dispatchers.IO) {
                 try {
                     val code = runExploitUseCase(config, useShizuku, plan, ::appendLog)
-                    appendLog(if (code == 0) "result: exploit completed" else "result: exploit failed (exit code=$code)")
+                    appendLog(
+                        when {
+                            code == 0 -> "result: exploit completed"
+                            RunVerdict.isLayoutLost(code) ->
+                                "result: route did not start (not enough usable CPUs)"
+                            else -> "result: exploit failed (exit code=$code)"
+                        },
+                    )
                     appendLog("exit code=$code")
                     finishRunStatus(code)
+                    /* The carrier could not be placed: nothing was planted and
+                     * a retry is legal in the same boot (unlike the timer's
+                     * one-attempt contract). */
+                    if (RunVerdict.isLayoutLost(code)) {
+                        showNotice(R.string.run_layout_lost_title,
+                                   R.string.run_layout_lost_message)
+                    }
                 } finally {
                     if (mutableState.value.session.run.status == RunStatus.Running) finishRunStatus(-1)
                     endOperation()
@@ -1807,7 +1822,8 @@ class GhostlockViewModel(
             )
         val message = application.getString(
             when {
-                code == TimerVerdict.LayoutLost -> R.string.run_notif_layout_text
+                code == TimerVerdict.LayoutLost -> R.string.timer_notif_layout_text
+                code == RunVerdict.LayoutLost -> R.string.run_notif_layout_text
                 rooted && dirtyfrag -> R.string.run_notif_success_text_dirtyfrag
                 rooted -> R.string.run_notif_success_text_ghostlock
                 else -> R.string.run_notif_failure_text

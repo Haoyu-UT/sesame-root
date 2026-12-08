@@ -364,6 +364,11 @@ namespace {
                     result.userspace_clean, result.kernel_disarmed,
                     static_cast<unsigned long long>(slot),
                     static_cast<unsigned long long>(lock_word));
+            if (result.step == ::ghostlock::compat::kCarrierStepLayoutLost) {
+                session::g_exploit_session.layout_lost = true;
+                pr_error("compat multicast: no stable CPU layout; stopping the run\n");
+                return false;
+            }
             if (result.status == 3U) { /* RouteResultCode::DirtyFailure */
                 pr_error("compat multicast: dirty attempt=%d; stopping the run\n",
                          attempt);
@@ -527,6 +532,11 @@ namespace ghostlock::route::compat {
                     result.kernel_disarmed,
                     static_cast<unsigned long long>(slot),
                     static_cast<unsigned long long>(lock_word));
+            if (result.step == ::ghostlock::compat::kCarrierStepLayoutLost) {
+                session::g_exploit_session.layout_lost = true;
+                pr_error("compat carrier: no stable CPU layout; stopping the run\n");
+                return false;
+            }
             if (result.status == 3U) { /* RouteResultCode::DirtyFailure */
                 pr_error("compat carrier: dirty attempt=%d; stopping the run\n",
                          attempt);

@@ -807,7 +807,7 @@ namespace ghostlock::compat {
                 log_value("compat-engine: layout status", layout);
                 log_line("compat-engine: no stable CPU pair; refusing the dance");
                 result->status = static_cast<uint32_t>(kRouteRetryable);
-                result->step = 34;
+                result->step = kCarrierStepLayoutLost;
                 result->error_number = EINVAL;
                 result->kernel_disarmed = 0;
                 return;

@@ -858,6 +858,7 @@ namespace ghostlock::session::backend {
             const int32_t layout_rc = cpu_alloc_carrier(facts, CPU_ALLOC_MAX_CPUS, &layout);
             if (layout_rc != CPU_ALLOC_OK) {
                 pr_error("carrier layout: %s\n", cpu_alloc_status_name(layout_rc));
+                session.layout_lost = true;
                 return StageResult::Failed;
             }
             auto &cfg = config::runtime_config_snapshot();
@@ -874,6 +875,7 @@ namespace ghostlock::session::backend {
             if (!pinned.exact) {
                 pr_error("carrier layout: driver cpu=%d refused errno=%d\n",
                          layout.driver, pinned.error);
+                session.layout_lost = true;
                 return StageResult::Failed;
             }
         }

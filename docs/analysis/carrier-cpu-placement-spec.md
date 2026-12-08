@@ -1,6 +1,7 @@
 # GhostLock route — CPU placement specification (all carriers, 2026-12-08)
 
-**Status: both carriers' placements are implemented (2026-12-08, 96 host checks).** The compat
+**Status: both carriers' placements are implemented (2026-12-08, 96 host checks), and a
+terminal layout loss reaches the app as its own verdict (exit 5).** The compat
 apply layer is in `src/core/compat/carrier_engine.cpp` (QEMU A/B: pre-fix 0/5 W1 writes,
 post-fix 3/3, the walk reads the anchor; the two-CPU degradation arm is 3/3). The native apply
 layer is `core/session/backend/cve_2026_43499_backend.cpp` (`run_setup`: census + plan + driver
@@ -269,6 +270,28 @@ per-stage checks only need to confirm the plan, not replace it.
 - **C6** the re-pin checks (3) and (4) confirm the same plan and never re-plan.
 - **C7** the census runs and the driver is pinned **before** the dance threads exist; no log or
   syscall is added between the copy and the walk.
+
+### 5.6 The layout-lost verdict (2026-12-08)
+
+A terminal layout loss — fewer than two distinct stable CPUs, or the driver refused at setup — is
+a clean outcome: nothing was placed, nothing was planted. It reaches the app as **exit 5**,
+distinct from the generic failure (1) and from the timer's layout code (4):
+
+- the compat helper reports `kCarrierStepLayoutLost` (35) at attempt entry when
+  `cpu_alloc_carrier()` fails; **step 34 stays the retryable pin refusal** (pair handshake, worker
+  entries), and the native side stops the attempt loop on 35;
+- the native `run_setup` sets `exploit_session.layout_lost` on the plan failure or the driver
+  refusal;
+- `route/pipeline.hpp` maps `StageResult::Failed` + the flag to `RunCode::LayoutLost`, and
+  `main.cpp` returns 5.
+
+The app (`RunVerdict.LayoutLost = 5`) shows "Route did not start — not enough usable CPUs. Retry;
+reboot if it persists." and **no** boot latch / dirty-boot notice: unlike the timer, the carrier
+has no one-attempt-per-boot contract, and the vendor's CPU state can change between attempts (the
+OnePlus measured 2 → 4 ≤ S1 cores on a wake). The cause itself is left to the log (the per-CPU
+fact block and the allocator's status name); the UI states only the observable fact and the
+action. The timer keeps its reboot wording, because a layout-lost timer run leaves
+`TimerBootContract` armed and only a run that never reached the tool clears it.
 
 ## 6. Test vectors and expected layouts
 
