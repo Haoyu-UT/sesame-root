@@ -24,6 +24,9 @@
 #include "route/route_policy.hpp"
 #include "session/handoff_probe.hpp"
 #include "session/victim_process.hpp"
+#include "support/cpu_affinity.hpp"
+#include "support/cpu_alloc.h"
+#include "support/cpu_facts.h"
 #include "support/decls.hpp"
 #include "support/fatal_error.hpp"
 #include "support/run_state.hpp"
@@ -831,8 +834,50 @@ namespace ghostlock::session::backend {
         attack::apply_iomem_cache();
         support::log_startup_context();
         support::init_p0_profile();
-        kernel::pin_to_core(static_cast<size_t>(config::runtime_config_snapshot().main_cpu));
-        pr_info("main thread running on cpu=%d\n", sched_getcpu());
+        /* The carrier placement (support/cpu_facts.h, support/cpu_alloc.h): one
+         * census per process, before the main pin. The plan replaces the
+         * recommended pair for every native route; the main (and the owner it
+         * creates) is the driver. With only two stable CPUs the driver shares
+         * the consumer; the waiter is never shared. */
+        {
+            struct cpu_fact facts[CPU_ALLOC_MAX_CPUS];
+            struct cpu_carrier_plan layout{};
+            (void) cpu_facts_gather(facts, CPU_ALLOC_MAX_CPUS,
+                                    CPU_FACTS_ALLOWED_PROBE,
+                                    CPU_FACTS_CENSUS_ROUNDS,
+                                    CPU_FACTS_CENSUS_GAP_US);
+            for (int i = 0; i < CPU_ALLOC_MAX_CPUS; i++) {
+                const struct cpu_fact *f = &facts[i];
+                pr_info("carrier layout: cpu%d %s freq=%lu cls=S%d probes=%d "
+                        "refusals=%d ctl=%d/%d/%d/%d/%d/%d%s\n",
+                        f->cpu, f->allowed ? "allowed" : "denied", f->freq,
+                        cpu_alloc_class(f), f->probes, f->refusals, f->ctl_present,
+                        f->ctl_enable, f->ctl_min, f->ctl_max, f->ctl_active,
+                        f->ctl_need, f->ctl_paused ? " paused" : "");
+            }
+            const int32_t layout_rc = cpu_alloc_carrier(facts, CPU_ALLOC_MAX_CPUS, &layout);
+            if (layout_rc != CPU_ALLOC_OK) {
+                pr_error("carrier layout: %s\n", cpu_alloc_status_name(layout_rc));
+                return StageResult::Failed;
+            }
+            auto &cfg = config::runtime_config_snapshot();
+            cfg.main_cpu = layout.waiter;
+            cfg.consumer_cpu = layout.consumer;
+            cfg.driver_cpu = layout.driver;
+            pr_info("carrier layout: waiter=%d consumer=%d driver=%d%s\n",
+                    layout.waiter, layout.consumer, layout.driver,
+                    layout.driver == layout.consumer
+                            ? " (driver shares the consumer)"
+                            : "");
+            const auto pinned =
+                    cpu_affinity::pin_current_thread(static_cast<int>(layout.driver));
+            if (!pinned.exact) {
+                pr_error("carrier layout: driver cpu=%d refused errno=%d\n",
+                         layout.driver, pinned.error);
+                return StageResult::Failed;
+            }
+        }
+        pr_info("main thread running on cpu=%d (driver)\n", sched_getcpu());
 
         /* Sampled with the main thread already pinned and immediately before the
          * clock starts: this is the machine state every attempt below runs in,

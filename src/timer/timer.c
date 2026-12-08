@@ -61,7 +61,8 @@
 #include "kbuilds.h"
 #include "profile_fields.h"
 #include "profile/json.h"
-#include "cpu_alloc.h"
+#include "support/cpu_alloc.h"
+#include "support/cpu_facts.h"
 #include "support/cpu_pin.h"
 #include "vrko/vrko_tag.h"
 
@@ -478,9 +479,8 @@ static int pin_role(int pref, const char *who)
 }
 
 /* --- the allocation facts and the plan (2026-12-07) -----------------------
- * gather_facts(): the affinity mask, the exact probes, the availability
- * census, the cpufreq and the vendor core_ctl state, for the pure allocator
- * (cpu_alloc.h).  pin_planned() applies a plan CPU and falls back through the
+ * gather_facts(): the shared syscall/sysfs gatherer (support/cpu_facts.h)
+ * fills the facts; the pure allocator is support/cpu_alloc.h.  pin_planned() applies a plan CPU and falls back through the
  * allocator's ranked selection when the pin is refused.  The normative
  * description is docs/analysis/timer-cpu-allocation-spec.md.
  */
@@ -492,12 +492,6 @@ static _Atomic int g_crasher_cpu = -1;
 static int g_taken[CPU_ALLOC_MAX_CPUS];
 static _Atomic int g_n_taken;
 static _Atomic int g_layout_err;
-
-static unsigned long cpu_max_freq(int cpu);
-
-#define CENSUS_ROUNDS 16
-#define CENSUS_GAP_US 10000
-#define CORE_CTL_PATH "/sys/devices/system/cpu/cpu%d/core_ctl/"
 
 static void layout_fail(const char *fmt, ...) __attribute__((noreturn));
 
@@ -529,164 +523,14 @@ static void target_layout_err(const char *fmt, ...)
     _exit(4);
 }
 
-static int read_int_file(const char *path)
-{
-    char line[64];
-    FILE *f = fopen(path, "r");
-    int v = -1;
-
-    if (!f)
-        return -1;
-    if (fgets(line, sizeof(line), f) != NULL && sscanf(line, "%d", &v) != 1)
-        v = -1;
-    fclose(f);
-    return v;
-}
-
-/* One core_ctl/global_state file: the per-CPU Paused / busy / not-preferred
- * flags, the cluster's Active/Need CPUs and its first CPU. */
-static void read_global_state(int cpu)
-{
-    char path[128], buf[8192];
-    FILE *f;
-    int cur = -1;
-    char *p = buf;
-    size_t n;
-
-    snprintf(path, sizeof(path), CORE_CTL_PATH "global_state", cpu);
-    f = fopen(path, "r");
-    if (!f)
-        return;
-    n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    while (p != NULL && *p != '\0')
-    {
-        char *nl = strchr(p, '\n');
-        char *q = p;
-
-        if (nl != NULL)
-            *nl = '\0';
-        while (*q == ' ' || *q == '\t')
-            q++;
-        if (!strncmp(q, "CPU: ", 5))
-            cur = atoi(q + 5);
-        else if (!strncmp(q, "First CPU: ", 11) && cur >= 0 &&
-                 cur < CPU_ALLOC_MAX_CPUS)
-        {
-            g_facts[cur].ctl_present = 1;
-            g_facts[cur].ctl_cluster = atoi(q + 11);
-        }
-        else if (cur >= 0 && cur < CPU_ALLOC_MAX_CPUS)
-        {
-            if (!strncmp(q, "Paused: ", 8))
-                g_facts[cur].ctl_paused = atoi(q + 8);
-            else if (!strncmp(q, "Is busy: ", 9))
-                g_facts[cur].ctl_busy = atoi(q + 9);
-            else if (!strncmp(q, "Not preferred: ", 15))
-                g_facts[cur].ctl_not_preferred = atoi(q + 15);
-            else if (!strncmp(q, "Active CPUs: ", 13))
-                g_facts[cur].ctl_active = atoi(q + 13);
-            else if (!strncmp(q, "Need CPUs: ", 11))
-                g_facts[cur].ctl_need = atoi(q + 11);
-        }
-        p = nl != NULL ? nl + 1 : NULL;
-    }
-}
-
-/* The per-cluster min/max/enable live at the cluster's first CPU; copy them
- * to every member.  A partially readable cluster is treated as absent (the
- * census then carries the class). */
-static void read_core_ctl(void)
-{
-    char path[128];
-
-    for (int i = 0; i < g_n_facts; i++)
-        read_global_state(g_facts[i].cpu);
-    for (int i = 0; i < g_n_facts; i++)
-    {
-        struct cpu_fact *f = &g_facts[i];
-
-        if (!f->ctl_present || f->ctl_cluster != f->cpu)
-            continue;
-        snprintf(path, sizeof(path), CORE_CTL_PATH "min_cpus", f->cpu);
-        f->ctl_min = read_int_file(path);
-        snprintf(path, sizeof(path), CORE_CTL_PATH "max_cpus", f->cpu);
-        f->ctl_max = read_int_file(path);
-        snprintf(path, sizeof(path), CORE_CTL_PATH "enable", f->cpu);
-        f->ctl_enable = read_int_file(path);
-        if (f->ctl_min < 0 || f->ctl_max < 0 || f->ctl_enable < 0)
-            f->ctl_present = 0;
-    }
-    for (int i = 0; i < g_n_facts; i++)
-    {
-        struct cpu_fact *f = &g_facts[i];
-
-        for (int j = 0; j < g_n_facts; j++)
-            if (f->ctl_cluster >= 0 && g_facts[j].cpu == f->ctl_cluster)
-            {
-                f->ctl_min = g_facts[j].ctl_min;
-                f->ctl_max = g_facts[j].ctl_max;
-                f->ctl_enable = g_facts[j].ctl_enable;
-                if (!g_facts[j].ctl_present)
-                    f->ctl_present = 0;
-                break;
-            }
-    }
-}
-
-/* The availability census: the same exact single-CPU pin the roles use,
- * interleaved over CENSUS_ROUNDS x CENSUS_GAP_US.  probe_ok is the first
- * round; the refusals are the measured availability. */
-static void census_facts(void)
-{
-    cpu_set_t saved;
-
-    if (!cpu_pin_read_mask(&saved))
-        return;
-    for (int r = 0; r < CENSUS_ROUNDS; r++)
-    {
-        for (int i = 0; i < g_n_facts; i++)
-        {
-            struct cpu_fact *f = &g_facts[i];
-            struct cpu_pin_result pr;
-
-            if (!f->allowed)
-                continue;
-            pr = cpu_pin_exact(f->cpu);
-            if (f->probes == 0)
-                f->probe_ok = (pr.set_ok && pr.exact) ? 1 : 0;
-            if (!pr.set_ok || !pr.exact)
-                f->refusals++;
-            f->probes++;
-        }
-        usleep(CENSUS_GAP_US);
-    }
-    (void)sched_setaffinity(0, sizeof(saved), &saved);
-}
-
+/* The shared facts/census gatherer (support/cpu_facts.h): the same 16 exact-
+ * pin rounds and core_ctl reads the compat carrier now uses, from one home. */
 static void gather_facts(void)
 {
-    cpu_set_t set;
-
-    memset(g_facts, 0, sizeof(g_facts));
-    g_n_facts = CPU_ALLOC_MAX_CPUS;
-    for (int c = 0; c < CPU_ALLOC_MAX_CPUS; c++)
-    {
-        g_facts[c].cpu = c;
-        g_facts[c].ctl_cluster = -1;
-    }
-    CPU_ZERO(&set);
-    if (!sched_getaffinity(0, sizeof(set), &set))
-    {
-        for (int c = 0; c < CPU_ALLOC_MAX_CPUS; c++)
-            g_facts[c].allowed = CPU_ISSET(c, &set) ? 1 : 0;
-    }
-    for (int c = 0; c < CPU_ALLOC_MAX_CPUS; c++)
-        if (g_facts[c].allowed)
-            g_facts[c].freq = cpu_max_freq(c);
-    read_core_ctl();
-    census_facts();
+    g_n_facts = cpu_facts_gather(g_facts, CPU_ALLOC_MAX_CPUS,
+                                 CPU_FACTS_ALLOWED_MASK,
+                                 CPU_FACTS_CENSUS_ROUNDS,
+                                 CPU_FACTS_CENSUS_GAP_US);
 }
 
 static unsigned long fact_freq(int cpu)
@@ -775,14 +619,6 @@ static int pin_mask(const int *mask, int n, const char *who)
     return sched_getcpu();
 }
 
-/* The CPU's hardware maximum frequency in kHz, or 0 when cpufreq is not
- * exposed.  The victim and the logger take the fastest verified CPUs (the
- * GhostLock rule): the exec path, the crash and the free all run there. */
-static unsigned long cpu_max_freq(int cpu)
-{
-    /* The shared core's cpuinfo_max_freq/scaling_max_freq read. */
-    return (unsigned long)cpu_pin_max_khz(cpu);
-}
 /*
  * Derive the layout from the running mask.  Each allowed CPU is probed once
  * (the pin's own read-back is the availability evidence); the victim and the

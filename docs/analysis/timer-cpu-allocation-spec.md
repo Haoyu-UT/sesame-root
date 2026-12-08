@@ -1,10 +1,11 @@
 # Timer route — CPU allocation specification (2026-12-06)
 
-**Status: implemented 2026-12-07.** The pure allocator and the ranked fallback are in
-`src/timer/cpu_alloc.{c,h}` (68 host checks); the timer backend wiring is in `timer.c` (the
-`cpu_fact` gatherer with the 16-probe census and the `core_ctl` reads, `cpu_alloc()`, the
-`pin_planned`/`pin_mask` apply with the fallback, the hello/`ids` actual-CPU reports, the exact
-victim/crasher checks, exit 4, and the target-side error propagation). Two 4-core device runs
+**Status: implemented 2026-12-07; gatherer extracted and the compat placement added 2026-12-08.**
+The pure allocator and the ranked fallback are in `src/core/support/cpu_alloc.{c,h}` (96 host
+checks); the shared gatherer (16-probe census, cpufreq, `core_ctl`) is in
+`src/core/support/cpu_facts.{c,h}`; the timer backend wiring is in `timer.c` over that gatherer
+(`cpu_alloc()`, the `pin_planned`/`pin_mask` apply with the fallback, the hello/`ids` actual-CPU
+reports, the exact victim/crasher checks, exit 4, and the target-side error propagation). Two 4-core device runs
 complete (`external/port/timer-alloc-wiring-2026-12-07/`). The app-side mapping of exit 4 is in
 (`TimerVerdict.LayoutLost`, the dedicated dialog, the notification text, the en/zh strings; the
 JVM test is 7/7). Still pending: the injection tests and a device UI check of the dialog. This is the single description of how the
@@ -219,15 +220,18 @@ refusals put 5 and 7 in S3 without the sysfs.
 
 ## 7. Implementation split (testability)
 
-- `src/timer/cpu_alloc.{c,h}` — the pure allocator. Inputs: the fact array, the trigger, LOCKERS.
-  Output: the plan + a failure code + a reason string. No syscalls, no I/O.
-- `src/timer/timer.c` — the gather/apply layer: `sched_getaffinity`, the exact probes, the census,
-  the core_ctl reads, the class computation, then `cpu_alloc()`, then the pins
-  (`pin_exact`/`pin_set`), `cpu_alloc_fallback()` on a refusal, and the actual-CPU reports
-  (`sched_getcpu`, hello, ids).
-- Host test `core/tests/cpu_alloc_test` — feeds V1–V6 and asserts the plan and the failure codes.
-  Added to `NATIVE_HOST_TESTS`.
-- Device tests: the injection (`cpu:probe`, `cpu:role[:who]`) and the 4-core series.
+- `src/core/support/cpu_alloc.{c,h}` — the pure allocator. Inputs: the fact array, the trigger,
+  LOCKERS. Output: the plan + a failure code + a reason string. No syscalls, no I/O. Also
+  `cpu_alloc_carrier()` (the carrier's map; `carrier-cpu-placement-spec.md` §3).
+- `src/core/support/cpu_facts.{c,h}` — the shared syscall/sysfs gatherer: the affinity, the exact
+  probe census, the cpufreq and the `core_ctl` reads. Used by the timer and by the compat helper
+  (`CPU_FACTS_ALLOWED_MASK` / `CPU_FACTS_ALLOWED_PROBE`).
+- `src/timer/timer.c` — the apply layer: `cpu_alloc()`, the pins (`pin_exact`/`pin_set`),
+  `cpu_alloc_fallback()` on a refusal, and the actual-CPU reports (`sched_getcpu`, hello, ids).
+- Host test `core/tests/cpu_alloc_test` — feeds V1–V6 and the compat vectors and asserts the plans
+  and the failure codes (96 checks). Added to `NATIVE_HOST_TESTS`.
+- Device tests: the injection (`cpu:probe`, `cpu:role[:who]`) and the 4-core series; the compat
+  acceptance is the QEMU G1 `INIT_PIN_CPU=0` arm (§9).
 
 ## 8. Policy notes (measured, not normative)
 
@@ -250,3 +254,15 @@ refusals put 5 and 7 in S3 without the sysfs.
 - **V3b (4 CPUs, unheld)** is the stability-first 4-core variant (logger 0, not 6); untested.
 - The 4-core series (n≥10) is still the measurement that decides the degradation row; V3/V3b are
   hypotheses until then.
+
+
+## 9. The compat carrier's placement (2026-12-08)
+
+The GhostLock carriers (native and compat) use the same facts, classes, ranks and
+gatherer with a separate role map (waiter / consumer / driver), fail-closed at the
+pin, and the same placement across every route. The only share is the driver on the
+consumer when only two stable CPUs exist (the waiter is never shared). Their
+normative specification — role tables, pin stages, failure semantics, degradation
+policy and test vectors — is
+[`carrier-cpu-placement-spec.md`](carrier-cpu-placement-spec.md). The timer's own
+best-effort fallbacks (§4.1) are deliberately not reused there.

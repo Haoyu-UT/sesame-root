@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT
  *
- * Host test for the timer CPU allocator (timer/cpu_alloc.c). The vectors are
- * the ones in docs/analysis/timer-cpu-allocation-spec.md §6; V2 and V3 are
- * the measured 8-core and 4-core layouts.
+ * Host test for the shared CPU allocator (support/cpu_alloc.c). The timer
+ * vectors are the ones in docs/analysis/timer-cpu-allocation-spec.md §6; the
+ * compat vectors are docs/analysis/carrier-cpu-placement-spec.md §3.6. V2 and
+ * V3 are the measured 8-core and 4-core layouts.
  */
-#include "cpu_alloc.h"
+#include "support/cpu_alloc.h"
 
 #include <cstdio>
 #include <cstring>
@@ -301,6 +302,106 @@ void test_fallback() {
                                              leak_avoid, 1, nullptr, 0), 1);
 }
 
+/* The compat carrier's fail-closed placement (support/cpu_alloc.h). */
+void expect_compat(const char *what, const cpu_carrier_plan &p, int waiter, int consumer,
+                   int driver) {
+    expect_int(what, p.waiter, waiter);
+    /* one message is enough for the failure report; the other two follow */
+    char key[96];
+    std::snprintf(key, sizeof(key), "%s consumer", what);
+    expect_int(key, p.consumer, consumer);
+    std::snprintf(key, sizeof(key), "%s driver", what);
+    expect_int(key, p.driver, driver);
+}
+
+void test_compat() {
+    /* V1 stock: the most stable waiter (little S0), the fastest free stable
+     * consumer (gold S1), the low-ID driver (little) -- the paused 5 and the
+     * prime-trap 7 are never picked. */
+    cpu_fact stock[8] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(2, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(3, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(5, 2745600, 1, 2, 3, 2, 2, 1, 16, 9),
+        fact(6, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(7, 3187200, 1, 0, 1, 0, 0, 1, 16, 9),
+    };
+    cpu_carrier_plan p{};
+    expect_int("compat V1 rc", cpu_alloc_carrier(stock, 8, &p), CPU_ALLOC_OK);
+    expect_compat("compat V1", p, 0, 4, 1);
+
+    /* V2 held 4,7: every CPU S0; the prime 7 wins the stable rank on freq,
+     * the next-fastest 4 is the consumer, the low-ID 0 the driver. */
+    cpu_fact held8[8] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(2, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(3, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(5, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(6, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(7, 3187200, 1, 1, 1, 1, 1, 0, 16, 0),
+    };
+    p = cpu_carrier_plan{};
+    expect_int("compat V2 rc", cpu_alloc_carrier(held8, 8, &p), CPU_ALLOC_OK);
+    expect_compat("compat V2", p, 7, 4, 0);
+
+    /* V3 held 4 cores {0,1,4,6}: 4,6,0. */
+    cpu_fact held4[4] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+        fact(6, 2745600, 1, 3, 3, 3, 3, 0, 16, 0),
+    };
+    p = cpu_carrier_plan{};
+    expect_int("compat V3 rc", cpu_alloc_carrier(held4, 4, &p), CPU_ALLOC_OK);
+    expect_compat("compat V3", p, 4, 6, 0);
+
+    /* V3b unheld: the little S0 waiter beats the gold S1 (0,4,1). */
+    cpu_fact unheld4[4] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+        fact(6, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+    };
+    p = cpu_carrier_plan{};
+    expect_int("compat V3b rc", cpu_alloc_carrier(unheld4, 4, &p), CPU_ALLOC_OK);
+    expect_compat("compat V3b", p, 0, 4, 1);
+
+    /* V4 two CPUs: the driver shares the consumer (never the waiter). */
+    cpu_fact two[2] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2745600, 1, 2, 3, 2, 2, 0, 16, 0),
+    };
+    p = cpu_carrier_plan{};
+    expect_int("compat V4 rc", cpu_alloc_carrier(two, 2, &p), CPU_ALLOC_OK);
+    expect_compat("compat V4", p, 0, 1, 1);
+
+    /* Three CPUs with one unverified: only two stable remain, so the same
+     * degradation applies (the refused CPU is never eligible). */
+    cpu_fact refused3[3] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(1, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 1),
+    };
+    p = cpu_carrier_plan{};
+    expect_int("compat refused rc", cpu_alloc_carrier(refused3, 3, &p), CPU_ALLOC_OK);
+    expect_compat("compat refused", p, 0, 1, 1);
+
+    /* One stable CPU: no distinct pair, so the carrier refuses. */
+    cpu_fact single[2] = {
+        fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
+        fact(4, 2745600, 1, 2, 3, 2, 2, 0, 16, 1),
+    };
+    p = cpu_carrier_plan{};
+    expect_int("compat single rc", cpu_alloc_carrier(single, 2, &p), CPU_ALLOC_E_CARRIER);
+    expect_int("compat single waiter", p.waiter, 0);
+    expect_int("compat single consumer", p.consumer, -1);
+    expect_int("compat single driver", p.driver, -1);
+}
+
 } // namespace
 
 int main() {
@@ -313,6 +414,7 @@ int main() {
     test_v6_no_controller();
     test_killable();
     test_fallback();
+    test_compat();
     std::printf("cpu_alloc_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

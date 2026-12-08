@@ -354,8 +354,9 @@ verifies the write by `selinuxfs` enforce 1 → 0 (`status=0`, `calls=1`, `succe
 drain 0–1 ms, both Images). Two findings from the gate are in the engine: no syscall (a log
 write or `close(fd)`) between the copy and the consumer's walk, and the waiter/consumer CPU
 pair must differ (a same-CPU EL0 preemption over the spinning waiter writes its user PC into
-the strip). Remaining: the duchamp G2 (app seccomp/SELinux) and G3 (device series). No
-device run yet.
+the strip). The placement policy that now enforces both rules — the stable waiter, the fast
+consumer, and the separate driver CPU — is `carrier-cpu-placement-spec.md` §3. Remaining: the
+duchamp G2 (app seccomp/SELinux) and G3 (device series). No device run yet.
 
 ## Implementation status (G2, 2026-11-12)
 

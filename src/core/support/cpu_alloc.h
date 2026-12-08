@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT
  *
- * The timer route's CPU allocator: a pure function over the gathered facts.
- * Normative description: docs/analysis/timer-cpu-allocation-spec.md.
+ * The shared CPU allocator: the timer route's role map and the carrier
+ * (compat and native) placement, fail-closed at the pin. A pure function over
+ * the gathered facts. Normative descriptions: docs/analysis/timer-cpu-allocation-spec.md
+ * and docs/analysis/carrier-cpu-placement-spec.md.
  *
  * The allocator performs no syscalls and no I/O. timer.c gathers the facts
  * (affinity, exact probes, census, core_ctl sysfs), calls cpu_alloc(), and
@@ -31,6 +33,7 @@ enum cpu_alloc_status {
     CPU_ALLOC_E_VICTIM = -2,
     CPU_ALLOC_E_LOGGER = -3,
     CPU_ALLOC_E_TRIGGER = -4,
+    CPU_ALLOC_E_CARRIER = -5,
 };
 
 enum cpu_alloc_role {
@@ -86,6 +89,22 @@ struct cpu_plan {
 
 /* Returns CPU_ALLOC_OK or a negative cpu_alloc_status. */
 int cpu_alloc(const struct cpu_fact *facts, int n, int trigger, struct cpu_plan *out);
+
+/* The carrier placement (compat and native): the stamp-holding waiter,
+ * the consumer that drives the walk, and the driver thread (the helper's
+ * main/owner) that must stay off the waiter. Every role requires class <= S1
+ * (no refusals, not paused, not the prime trap). Waiter and consumer are
+ * always distinct; the driver takes a third distinct CPU when one exists,
+ * otherwise it shares the consumer (driver == consumer, logged) -- never the
+ * waiter. A missing pair is CPU_ALLOC_E_CARRIER, never a CPU outside the stable
+ * set; the caller retries with a fresh census, not with a different CPU. */
+struct cpu_carrier_plan {
+    int waiter;
+    int consumer;
+    int driver;
+};
+
+int cpu_alloc_carrier(const struct cpu_fact *facts, int n, struct cpu_carrier_plan *out);
 
 /* The fact's stability class (0 = S0 ... 3 = S3), for diagnostics. */
 int cpu_alloc_class(const struct cpu_fact *f);

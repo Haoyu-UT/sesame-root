@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT
  *
- * The timer route's CPU allocator. See cpu_alloc.h and
- * docs/analysis/timer-cpu-allocation-spec.md.
+ * The shared CPU allocator (the timer route and both carriers).
+ * See support/cpu_alloc.h, docs/analysis/timer-cpu-allocation-spec.md and
+ * docs/analysis/carrier-cpu-placement-spec.md.
  */
-#include "cpu_alloc.h"
+#include "support/cpu_alloc.h"
 
 #include <string.h>
 
@@ -381,6 +382,83 @@ int cpu_alloc(const struct cpu_fact *facts, int n, int trigger, struct cpu_plan 
     return CPU_ALLOC_OK;
 }
 
+/* The carrier placement (compat and native). The waiter and consumer are
+ * always distinct and every role is restricted to class <= S1 (no refusals,
+ * not paused, not the prime trap). The driver takes a third distinct stable CPU
+ * when one exists; with only two stable CPUs it shares the consumer's -- a
+ * wake there can delay the walk but cannot overwrite the waiter's stamp. The
+ * waiter is never shared. The caller logs driver == consumer. E_COMPAT means
+ * fewer than two distinct stable CPUs. */
+int cpu_alloc_carrier(const struct cpu_fact *facts, int n, struct cpu_carrier_plan *out)
+{
+    struct cand all[CPU_ALLOC_MAX_CPUS];
+    struct cand order[CPU_ALLOC_MAX_CPUS];
+    int n_all = 0;
+    int i;
+
+    if (out == NULL)
+        return CPU_ALLOC_E_NO_CPU;
+    out->waiter = -1;
+    out->consumer = -1;
+    out->driver = -1;
+    if (facts == NULL || n <= 0)
+        return CPU_ALLOC_E_NO_CPU;
+    for (i = 0; i < n && n_all < CPU_ALLOC_MAX_CPUS; i++) {
+        if (!verified(&facts[i]))
+            continue;
+        all[n_all].f = &facts[i];
+        all[n_all].cls = cpu_class(&facts[i]);
+        n_all++;
+    }
+    if (n_all == 0)
+        return CPU_ALLOC_E_NO_CPU;
+
+    /* waiter: the most stable CPU -- it holds the stamp and pays for any
+     * preemption; fastest among equals (rank_stable) */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_stable);
+    for (i = 0; i < n_all; i++) {
+        if (order[i].cls <= CLS_S1) {
+            out->waiter = order[i].f->cpu;
+            break;
+        }
+    }
+    if (out->waiter < 0)
+        return CPU_ALLOC_E_CARRIER;
+
+    /* consumer: the fastest remaining stable CPU -- it has to close the
+     * copy-to-walk window (rank_fast within the stable set) */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_fast);
+    for (i = 0; i < n_all; i++) {
+        if (order[i].cls <= CLS_S1 && order[i].f->cpu != out->waiter) {
+            out->consumer = order[i].f->cpu;
+            break;
+        }
+    }
+    if (out->consumer < 0)
+        return CPU_ALLOC_E_CARRIER;
+
+    /* driver: a third distinct stable CPU for the helper's main/owner when one
+     * exists. With only two stable CPUs the driver shares the consumer -- a
+     * wake there can delay the walk but cannot overwrite the waiter's stamp;
+     * the waiter (the measured clobber) is never shared. The caller logs the
+     * degradation (driver == consumer). */
+    memcpy(order, all, sizeof(order));
+    sort_cand(order, n_all, cmp_low);
+    for (i = 0; i < n_all; i++) {
+        if (order[i].cls <= CLS_S1 && order[i].f->cpu != out->waiter &&
+            order[i].f->cpu != out->consumer) {
+            out->driver = order[i].f->cpu;
+            break;
+        }
+    }
+    if (out->driver < 0)
+        out->driver = out->consumer;
+
+    return CPU_ALLOC_OK;
+}
+
 const char *cpu_alloc_status_name(int status)
 {
     switch (status) {
@@ -394,6 +472,8 @@ const char *cpu_alloc_status_name(int status)
         return "no logger cpu";
     case CPU_ALLOC_E_TRIGGER:
         return "no stable gate/crasher";
+    case CPU_ALLOC_E_CARRIER:
+        return "no stable carrier pair";
     default:
         return "unknown";
     }

@@ -64,6 +64,9 @@ namespace ghostlock::config {
     public:
         int32_t main_cpu = 0;
         int32_t consumer_cpu = 1;
+        /* The planned driver (the route main/owner CPU); -1 = no plan (the
+         * legacy per-thread resolve path). Set by the backend's setup stage. */
+        int32_t driver_cpu = -1;
         std::string home_dir = "/data/local/tmp";
         std::string root_script_path = "/data/local/tmp/.ghostlock_root.sh";
         /* Per-run KernelSU log (U01-S14): Kotlin passes GHOSTLOCK_KSU_LOG so a

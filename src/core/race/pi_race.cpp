@@ -5,7 +5,8 @@
 using namespace ghostlock;
 
 bool ghostlock::race::PiRace::reset(
-    uint32_t initial_delay_usec, int32_t main_cpu_value, int32_t consumer_cpu_value) noexcept {
+    uint32_t initial_delay_usec, int32_t main_cpu_value, int32_t consumer_cpu_value,
+    int32_t driver_cpu_value) noexcept {
     if (waiter_owner.joinable() || owner_owner.joinable() ||
         consumer_owner.joinable()) {
         return false;
@@ -36,6 +37,7 @@ bool ghostlock::race::PiRace::reset(
     fast_repair.store(0, std::memory_order_relaxed);
     main_cpu = main_cpu_value;
     consumer_cpu = consumer_cpu_value;
+    driver_cpu = driver_cpu_value;
     request = nullptr;
     route_status = route::RouteStatus{.code = route::ROUTE_RETRYABLE};
     return true;

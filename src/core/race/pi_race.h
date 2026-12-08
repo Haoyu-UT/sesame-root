@@ -29,7 +29,7 @@ namespace ghostlock::race {
         /* All state returns to its reset value. The fast_repair latch is owned by
          * the caller (reset_main_route_state preserves it across resets). */
         [[nodiscard]] bool reset(uint32_t initial_delay_usec, int32_t main_cpu,
-                                 int32_t consumer_cpu) noexcept;
+                                 int32_t consumer_cpu, int32_t driver_cpu = -1) noexcept;
 
         /* consumer -> owner -> waiter, matching the original creation order. On a
          * partial failure every already-started worker is asked to stop and joined
@@ -102,6 +102,9 @@ namespace ghostlock::race {
 
         int32_t main_cpu = 0;
         int32_t consumer_cpu = 0;
+        /* The planned driver (the route main/owner CPU); -1 = no plan, so the
+         * workers keep the legacy per-thread resolve path. */
+        int32_t driver_cpu = -1;
         ghostlock::support::PthreadOwner waiter_owner;
         ghostlock::support::PthreadOwner owner_owner;
         ghostlock::support::PthreadOwner consumer_owner;
