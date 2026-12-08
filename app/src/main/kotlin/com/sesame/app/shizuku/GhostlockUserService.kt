@@ -442,13 +442,19 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             return TimerVerdict.NoVerdict
         }
         /* A parked process is left running on purpose: it is what keeps the
-         * fake cred page (or the failed-plant zombies) alive until reboot. */
-        val parked = if (outcome == TimerVerdict.LayoutLost) {
-            "a CPU was paused; nothing was planted"
-        } else {
-            "a parked tool is left running"
+         * fake cred page (or the failed-plant zombies) alive until reboot.
+         * A hit's note must read as the expected end state, not a fault. */
+        val note = when (outcome) {
+            TimerVerdict.Success ->
+                "success; the parked helper holds the fake cred page until reboot (expected)"
+            TimerVerdict.ParkedFailure ->
+                "failed; the parked helper holds the failed plants until reboot"
+            TimerVerdict.LayoutLost -> "a CPU was paused; nothing was planted"
+            TimerVerdict.NoVerdict -> "no verdict; reboot before retrying"
+            TimerVerdict.NotStarted -> "not started; the boot is unchanged"
+            else -> "the tool exited; reboot before retrying"
         }
-        callback.onLog("<b> timer verdict=$outcome ($parked)")
+        callback.onLog("<b> timer verdict=$outcome ($note)")
         return outcome
     }
 

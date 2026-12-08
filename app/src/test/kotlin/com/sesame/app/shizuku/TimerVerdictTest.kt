@@ -16,7 +16,7 @@ class TimerVerdictTest {
         val log = """
             [child] woke uid=0 euid=0
             [+] cred writes landed, child released
-            [+] done; fake cred page held by this process, reboot to clean
+            [+] done; fake cred page held by this process until reboot (expected)
             KSU_LOADED
         """.trimIndent()
         assertTrue(TimerVerdict.rootedEvidence(log))
@@ -28,7 +28,7 @@ class TimerVerdictTest {
             [child] woke uid=2000 euid=2000
             [-] child uid is not 0: cred write did not land
             [!] child did not reach euid 0
-            [+] done; fake cred page held by this process, reboot to clean
+            [+] done; fake cred page held by this process until reboot (expected)
         """.trimIndent()
         assertFalse(TimerVerdict.rootedEvidence(log))
     }
@@ -38,7 +38,7 @@ class TimerVerdictTest {
         val log = """
             [+] cred writes landed, child released
             [!] child report missing (n=-1)
-            [+] done; fake cred page held by this process, reboot to clean
+            [+] done; fake cred page held by this process until reboot (expected)
         """.trimIndent()
         assertFalse(TimerVerdict.rootedEvidence(log))
     }
@@ -51,6 +51,16 @@ class TimerVerdictTest {
     @Test
     fun ksuLoadedIsEnough() {
         assertTrue(TimerVerdict.rootedEvidence("KSU_LOADED"))
+    }
+
+    @Test
+    fun parkedHitIsSuccess() {
+        assertEquals(
+            TimerVerdict.Success,
+            TimerVerdict.of(
+                "[+] done; fake cred page held by this process until reboot (expected)",
+            ),
+        )
     }
 
     @Test
