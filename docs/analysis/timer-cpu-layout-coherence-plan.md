@@ -1,8 +1,10 @@
 # Timer route — the CPU layout must follow the CPUs the threads actually hold (plan, 2026-12-05)
 
-**Status: proposed, no code yet. L-level** — it changes the timer route's execution layout, the CPUs
-its trace readers scan, and the Native↔Kotlin outcome contract (a new terminal timer result that the
-UI must show). Awaiting operator approval before implementation.
+**Status: superseded 2026-12-07 by [`timer-cpu-allocation-spec.md`](timer-cpu-allocation-spec.md).**
+The problem record below (the vivo T3x plan/pin mismatch) is kept as history; the implemented
+algorithm, the stability classes, the fallback, the failure codes and the device wiring are in the
+spec, and the gatherer is `support/cpu_facts.c`. The original plan status was "proposed, no code
+yet"; that is no longer the state.
 
 ## 1. Problem
 

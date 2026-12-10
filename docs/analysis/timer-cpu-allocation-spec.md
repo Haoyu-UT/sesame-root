@@ -1,7 +1,10 @@
 # Timer route — CPU allocation specification (2026-12-06)
 
-**Status: implemented 2026-12-07; gatherer extracted and the compat placement added 2026-12-08.**
-The pure allocator and the ranked fallback are in `src/core/support/cpu_alloc.{c,h}` (96 host
+**Status: implemented 2026-12-07; gatherer extracted and the compat placement added 2026-12-08;
+co-residency relation and the timing-group-first order 2026-12-10; the ordered release's rank
+relief 2026-12-11 (the gate no longer needs the slowest S0 and the crasher no longer needs the
+fastest CPU — the classes stay the floors).**
+The pure allocator and the ranked fallback are in `src/core/support/cpu_alloc.{c,h}` (177 host
 checks); the shared gatherer (16-probe census, cpufreq, `core_ctl`) is in
 `src/core/support/cpu_facts.{c,h}`; the timer backend wiring is in `timer.c` over that gatherer
 (`cpu_alloc()`, the `pin_planned`/`pin_mask` apply with the fallback, the hello/`ids` actual-CPU
@@ -40,158 +43,235 @@ A CPU is **verified** when `allowed && probe_ok && probes > 0`.
 
 Three rank orders:
 
-- `rank_fast`: `(freq desc, class asc, refusals asc, cpu asc)` — the **victim** (speed first within
-  the stable set).
+- `rank_fast`: `(freq desc, class asc, refusals asc, cpu asc)` — the **victim**, and the
+  **gate/crasher** over the free stable CPUs (speed first within the stable set).
 - `rank_stable`: `(class asc, refusals asc, freq desc, cpu asc)` — the **logger** and the
-  **gate/crasher** (the most stable first; among equals the fastest).
+  **leak** (the most stable first; among equals the fastest).
 - `rank_low`: `(class asc, refusals asc, cpu asc)` — the **lockers** and the **wake** (the most
   stable first; among equals the low IDs, i.e. the little cluster — the busy loops leave the gold
   cores to the trigger).
 
-## 3. Roles, shapes, requirements
+## 3. The model — status, requests, layout
 
-| role | shape | count | rank | must avoid | requirement |
-|---|---|---|---|---|---|
-| **victim** (exec, leader by default, non-gate crasher) | exact | 1 | `rank_fast` | — | S0/S1; the fastest frequency band containing an S0/S1 CPU |
-| **logger** (parent) | exact | 1 | `rank_stable` | victim | first; S3 only if nothing better (logged; the readers follow) |
-| **lockers** | exact, round-robin over the chosen list | 3 processes | `rank_low` | victim | up to 3 non-victim CPUs, preferring non-logger; if only the logger remains, share it; the slots wrap |
-| **gate** | exact | 1 | `rank_fast` over the free stable | victim, logger, lockers if possible | first free S0/S1; else the logger (which must be S0/S1) |
-| **crasher** | exact | 1 | `rank_fast` over the free stable | victim (gate arm) | the next free S0/S1 after the gate; else the logger if S0/S1; else the gate |
-| **wake** (leak spin) | exact | 1 | `rank_low` over the free | victim, logger, lockers, gate, crasher | first free S0/S1; else the logger |
-| **leak child** | mask (2–3) | 1 | `rank_stable` | logger | excluding the logger; the child reports its actual |
-| **sentinel** | attached | 1 | — | — | a locker's CPU (it only parks) |
-| **spray** | set | 8 threads | — | trigger roles | early: verified CPUs outside victim/logger/lockers/gate/crasher; after-zombie: all |
+Two runtime objects and one rule table:
 
-`killable` trigger: no gate and no crasher; the killer shares the victim.
+- **`struct cpu_status`** — the factful CPU status: the census, one `cpu_fact` per CPU, read-only.
+- **`struct pinning_layout`** — the planned and actual assignment: two CPU masks per request
+  (`planned[]`, `actual[]`; bit *i* is CPU *i*) plus an **`active` mask**. Only the active requests
+  consume or conflict CPUs, so a stage adds what it needs and removes what it has retired; the
+  inactive requests' masks are zero. Counts, state and sharing are derived; nothing is stored
+  twice.
+- **`struct pinning_request`** — one requester's rules, and nothing else:
 
-## 4. Algorithm
+| field | meaning |
+|---|---|
+| `name` | the request's identity; the relation refers to names (no numbered bitmask) |
+| `shape`, `count` | `PIN_EXACT` (up to count CPUs), `PIN_MASK` (up to count), `PIN_SET` (all eligible), `PIN_ATTACHED` (copy another request's first CPU) |
+| `cls_max` | the stability class limit |
+| `rank` | `PIN_FAST` / `PIN_STABLE` / `PIN_LOW` / `PIN_SLOW` (slow is currently unused by the shipped tables; the gate used it until 2026-12-11) |
+| `fail` | the status when no CPU and no share is possible |
+| `conflict[]` | requester names this one must never share a CPU with (checked both ways) |
+| `may_share[]` | requester names this one may share with, **terminal fallback only** |
+| `attach` | `PIN_ATTACHED`: the request whose first CPU is copied |
+| `empty_except` | `PIN_SET`: if no CPU is eligible, every verified CPU except this request's |
+| `stage_first`, `stage_last` | the lifetime interval; two requests compete only while their intervals overlap |
 
-Deterministic, in this order. `claim()` adds a CPU to the set later roles must avoid.
+The timer's `core_state` request table, in allocation priority order:
+
+| # | request | shape | count | class | rank | fail | conflicts | may share | note |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | victim | exact | 1 | S1 | fast | `E_VICTIM` | — | — | the exec thread |
+| 1 | logger | exact | 1 | S3 | stable | `E_LOGGER` | victim, gate, crash, locker, wake | — | the trace reader |
+| 2 | gate | exact | 1 | **S0** | stable | `E_TRIGGER` | victim, logger, crash, locker | — | the first hold: S0 is the no-pause floor; the C1 cover is the second hold (locker slot 0), so the slowest is not needed |
+| 3 | crash | exact | 1 | S1 | low | `E_TRIGGER` | victim, logger, gate, locker | logger | the second hold covers the coredump prewait; S1 stays the liveness floor |
+| 4 | locker | exact | 3 | S2 | low | `E_NO_CPU` | victim, logger, gate, crash, wake | logger | the slots wrap over the planned list |
+| 5 | wake | exact | 1 | S1 | low | `E_NO_CPU` | victim, logger, gate, crash, locker | logger | |
+| 6 | leak | mask | 3 | S3 | stable | `E_NO_CPU` | logger | — | the timing group is allowed (the leak precedes the plant) |
+| 7 | early-spray | set | — | S3 | fast | `E_NO_CPU` | victim, logger, gate, crash, locker | — | `empty_except = victim` |
+| 8 | after-spray | set | — | S3 | fast | `E_NO_CPU` | — | — | deliberately all (post-dance) |
+| 9 | sentinel | attached | 1 | S2 | low | `E_NO_CPU` | victim, logger, gate, crash | locker, logger | `attach = locker`; it only parks |
+| 10 | leader | attached | 1 | S2 | low | `E_NO_CPU` | logger, gate, crash | locker | `attach = victim`; the away option pins a locker |
+
+**The `early-spray` row is a host/timeline vector, not a runtime pin.** `plan_plant_cpus`
+activates `after-spray` but not `early-spray`; the timer builds the early spray's CPU list from
+the verified set minus the victim, logger and lockers and pins those threads with the best-effort
+`pin_role`. The early-spray masks in §6 are the allocator's vectors, not the runtime placement.
+The `after-spray` row is activated and used.
+
+The `killable` table is the same minus gate and crash (the killer shares the victim).
+
+**Co-residency is the `conflict` / `may_share` pair, by name.** A conflict declared in either row
+applies (the check is both ways, so the table does not repeat it); the requester's `may_share` is
+the only exception, and only as the terminal fallback. The class and rank say what is acceptable
+and preferred; the relation says who may stand on whose CPU. The table is validated at plan time
+(names resolve, no self-conflict, class/shape/count, attach and empty targets) — a bad table is
+`E_REQUEST`, never a device surprise.
+
+## 4. The planner
+
+`pinning_plan(status, requests, n, layout)` is deterministic and takes the requests in table
+order — that order is the priority.
 
 ```
-alloc(facts, trigger):
-    verified = {c: allowed(c) && probe_ok(c) && probes(c) > 0}
-    if verified empty: FAIL E_NO_CPU
-
-    victim = first(rank_fast(verified) where class <= S1)
-    if none: FAIL E_VICTIM            # no stable fast band
-    claim(victim)
-
-    logger = first(rank_stable(verified) where c != victim)
-    if none: FAIL E_LOGGER
-    claim(logger)
-
-    locker_list = first 3 of rank_low(verified) where c != victim && c != logger
-    if locker_list empty: locker_list = [logger]        # 2-core path: share the logger
-    lockers = round_robin(locker_list, LOCKERS)          # slot i -> list[i % n]
-    claim(locker_list)                                   # the CPUs, not the slots
-
-    free = rank_fast(verified) where class <= S1 && !claimed
-    if trigger == core_state:
-        gate  = free[0] else logger
-        crash = free[1] else (class(logger) <= S1 ? logger : gate)
-        if (gate == logger || crash == logger) && class(logger) > S1:
-            FAIL E_TRIGGER                                # cannot share an unsafe logger
-        claim(gate); claim(crash)
-    else:
-        gate = crash = -1
-
-    wake = first(rank_low(free after the claims)) else logger
-    leak_mask = first 2-3 of rank_stable(verified) where c != logger
-    early_spray = verified where c not in {victim, logger, lockers, gate, crash}
-    if early_spray empty: early_spray = verified where c != victim
-    after_spray = verified
-    leader = victim (default) or first free (leader_away)
-    sentinel = lockers[0]
-
-    return plan
+for each request r in order:
+    if r.shape == ATTACHED:
+        layout.planned[r] = first_cpu(layout.planned[r.attach])
+        continue
+    m = eligible(r, planned only)     # verified, class <= r.cls_max, and not the
+                                      # planned CPU of a conflicting request
+    if m == 0:
+        for p in r.may_share:         # the terminal share
+            if planned[p] and class_of(planned[p]) <= r.cls_max:
+                m = first_cpu(planned[p]); break
+    if m == 0 and r.empty_except:
+        m = verified & ~planned[r.empty_except]
+    if m == 0: FAIL r.fail
+    layout.planned[r] = (r.shape == SET) ? m : best(m, r.count, r.rank)
 ```
 
-The plan is a snapshot. The pipeline refreshes the facts (sysfs + census) at each stage:
+`eligible()` is the same function the runtime uses; there it also excludes the conflicting
+requests' **actual** CPUs and the call-time `avoid` CPU. The conflict check is both ways; the
+share is the requester's `may_share` only. The plan is a snapshot; the actual masks start empty.
 
-| stage | when | uses |
-|---|---|---|
-| startup | before the first pin | victim band, logger (pinned here) |
-| leak | before the leak fork | leak_mask |
-| plant | before `run_plant`'s fork | gate, crasher, lockers, wake, spray (the logger's actual is claimed) |
+### 4.1 The pin and the fallback
 
-The victim band and the logger are fixed at startup; the later roles avoid the logger's **actual**
-CPU, not its planned one.
+`pinning_pin(layout, status, req, cpu)` validates a landed CPU: verified, within the request's
+class limit, and not held by a conflicting request (both ways) — except the request's `may_share`
+partner. It records the CPU in `actual[req]`.
 
-### 4.1 The runtime fallback
+On a refused planned CPU (or a pin refused by the relation), the apply layer calls
+`pinning_fallback(layout, status, req, refused)`:
 
-The plan is a snapshot; a planned CPU can be refused between the plan and the pin. The apply layer
-calls `cpu_alloc_fallback(facts, n, role, avoid, n_avoid, taken, n_taken)`:
+- the same eligibility over the planned **and** actual masks, excluding the refused CPU;
+- the best CPU by the request's rank; if none,
+- the request's `may_share` partner's actual (or planned) CPU, when the class limit admits it and
+  that CPU is still verified and is not the refused one; if none,
+- else the request's failure code (`E_VICTIM` / `E_LOGGER` / `E_TRIGGER` / `E_NO_CPU`).
 
-- the role's rank: victim/gate/crash `rank_fast`, logger/leak `rank_stable`, lockers/wake
-  `rank_low`;
-- the role's class limit: victim/gate/crash/wake ≤ S1, lockers ≤ S2, logger/leak any;
-- it skips the role's `avoid` set and the CPUs other roles already hold (their actuals);
-- the refused CPU is passed in `avoid`/`taken`, so the fallback never returns it — retrying it is a
-  separate, explicit step (and only after a new census);
-- no candidate returns the role's failure: `E_VICTIM` / `E_TRIGGER` / `E_NO_CPU`, which the caller
-  maps to sharing the logger or failing the run.
+A `PIN_MASK`/`PIN_SET` planned mask is a **view, not a held CPU**: only the exact/attached
+requests reserve their planned CPU, so a spray set cannot block a pin. A pinned actual stays
+reserved. The pause/fallback host test checks each request in its own stage: the victim has no
+share (fail), the gate fails closed (no share; it requires a free S0), the crash's fallback is its
+rank pick and its terminal share is the logger, a share never returns the paused CPU, and every
+replacement is verified, within the class and conflict-free.
 
-This is where the fallback diversity lives: the replacement walks the same rank the plan used, not
-`g_avail` ascending, and the claims keep two roles off the same CPU. The test vectors cover a
-refused logger (the next stable CPU, not the victim or the refused one), a refused victim (the
-remaining gold, then a little as the spec's S0/S1 limit), a refused gate (the role failure), and the
-4-core logger/locker replacements.
+The terminal share is directional and logged (`pinning_shared_with`): the crash, locker and wake
+may share the S0/S1 logger, the sentinel may share the locker or the logger, and the leader the
+locker; the **gate has no share** (it requires a free S0 — I4), and the victim, logger and leak
+have none. A refused fallback is the request's failure: the timer maps gate/crash/exec failures to
+exit 4 (layout lost); the lockers keep a last-resort direct logger pin, logged.
+
+The apply layer logs every landing (`[cpu] gate landed cpuN`, `[cpu] crasher landed cpuN`,
+`[cpu] who shares cpuN with logger`). The `[cpu] layout` line is the plan.
 
 ### 4.2 Execution model
 
-A stage's plan is a snapshot and is applied **as-is**; the allocator is not re-run for the same role
-mid-stage.
-
-- Availability is re-measured only at the stage boundaries: startup (victim band + logger), before
-  the leak fork (leak mask), and before the plant fork (gate, crasher, lockers, wake, spray). The
-  victim band and the logger are fixed at startup; the later stages avoid the logger's **actual**
-  CPU.
-- Inside a stage, a refused pin means the snapshot is stale for that role. A role that may fall back
-  calls `cpu_alloc_fallback()`; the result is that role's actual CPU, recorded, and the readers
-  follow it.
-- The choreography roles are not silently re-arranged: the exec's exact pin must hold the planned
-  victim, otherwise the plant fails closed (exit 4). A mid-stage availability change therefore
-  becomes a logged fallback or a failure, never a different run.
-- A plan only goes outdated at a boundary (or as a refusal at a pin); the next stage's fresh
-  census/sysfs read is what sees a changed availability.
+- The status is the census snapshot; the layout is the decision. The parent plans and pins the
+  logger before the target fork; the target inherits that layout, the `CLONE_VM` helpers share it,
+  and the parent's copy is a pre-fork snapshot — the actuals come back through the run log.
+- **One census, no reload.** `gather_facts()` runs once at startup; every stage planner
+  (`plan_leak_cpus`, `plan_plant_cpus`) reuses that same status. There is no re-gather and no
+  re-plan from newer facts. The only fresh evidence is each pin's exact readback
+  (`cpu_pin_exact`) and each role's reported actual CPU; a changed layout is handled at pin time
+  by `pinning_fallback` over the startup snapshot, and a pin that cannot be replaced is the
+  request's failure (exit 4).
+- **The stage API.** `pinning_init` builds a layout over the validated table;
+  `pinning_activate(name)` adds a request; `pinning_deactivate(index)` removes it (call it only
+  after the thread retired); `pinning_plan_active(status)` plans every active request without an
+  actual, in table order, against the active planned/actual masks; `pinning_pin`/
+  `pinning_fallback` work on the active set. The timer's stages: **startup** (victim + logger),
+  **leak** (leak + wake), **plant** (gate/crash/lockers/after-spray/sentinel/leader, reactivated
+  per attempt). A pinned actual stays across stages.
+- **Lifetimes, not reservations.** Each request's interval is `[stage_first, stage_last]`; two
+  requests compete only while their intervals overlap, and a CPU used by an ended request is
+  reusable. The timer's intervals: victim/logger 0–2, leak/wake 1, the plant set 2. The leak and
+  the wake are **deactivated at the plant**, so the gate/crash/lockers reuse their CPUs; no future
+  request is reserved across a disjoint interval. A request that spans stages keeps its planned CPU
+  (`pinning_plan_new` skips it). The table order is the preference *within* an interval; across
+  intervals the lifetime decides.
+- **One batch can produce the timeline.** `pinning_plan_timeline(status, table, n, n_stages,
+  layouts)` walks the stages, frees the ended requests, keeps the continuing plans, plans the newly
+  active requests, and returns one layout per stage. The staged API is the timer's manual version
+  of the same computation.
+- **The wake is optional.** It is a spin-page hint; if it cannot be placed, the leak stage drops it
+  (`pinning_deactivate`) and `wake_cpu()` falls back to the logger, rather than failing the stage.
+- **The gate-off diagnostic** (`TIMER_GATE=0`) keeps the original crash-first shape: the gate and
+  crash requests are not activated, and the crasher pins the victim's CPU directly (the parent's
+  `!g_gate_env` check).
+- A refused planned CPU moves only that request, through `pinning_fallback`; the other plans stay
+  reserved.
+- The exec's victim pin must hold the planned CPU; a failure is layout lost (exit 4). The
+  choreography is never silently re-arranged.
 
 ## 5. Invariants and failures
 
 - **I1** `class(victim) <= S1` and the victim's band is the fastest band with any S0/S1 CPU.
-- **I2** `logger != victim`; every later role avoids the logger's actual CPU.
-- **I3** The lockers never include the victim; the slots are a round-robin over the chosen CPUs.
-- **I4** For `core_state`, the gate and crasher are each on a free S0/S1 CPU or on a S0/S1 logger.
+- **I2** A request's `conflict` row (checked both ways) keeps it off every conflicting request's
+  CPU, in the plan and at the pin; the only exception is the requester's `may_share` partner.
+- **I3** The lockers never include the victim; the slots are a round-robin over the planned list.
+- **I4** For `core_state`, when the verified set has three distinct S0/S1 CPUs the victim, gate and
+  crasher are **pairwise distinct**; otherwise the crasher may share the S0/S1 logger (the logged
+  terminal fallback). The gate never shares: it requires a free S0 CPU. No timing request is
+  placed on an S2/S3 CPU.
 - **I5** Every trace reader reads the CPU the producer reports (discovery/base: `sched_getcpu`;
   leak: the hello; plant: `ids`).
 - **I6** A failure is terminal: exit 4 (`TimerVerdict.LayoutLost`), nothing planted.
+- **I7** No request is placed by a class-blind walk; the plan's CPU is pinned as-is and validated,
+  and a refused CPU is replaced only through `pinning_fallback` (the request's rank, class limit,
+  conflicts and actuals).
+- **I8** The request table is validated at plan time: names resolve, no self-conflict, the class,
+  shape and count are in range, and the attach/empty targets exist. A bad table is `E_REQUEST`,
+  never a device surprise.
 
-Failure codes: `E_NO_CPU`, `E_VICTIM`, `E_LOGGER`, `E_TRIGGER` (no S0/S1 for the gate/crasher and
-the logger is S2/S3). There is no `E_LOCKER`: with a logger present the lockers can always share a
-non-victim CPU.
+- **I9** The gate's planned CPU is S0 (`cls_max = S0`, `rank = stable`): the first hold's job in
+  the ordered release is to keep the old main thread visible in `D` until the parent observes it
+  and the second gate requests its hold -- a millisecond window. The long C1 cover is the second
+  hold (locker slot 0), not the gate's. S0 remains the **no-pause floor** (a paused first hold can
+  stall the release); the slow rank is gone, so any S0 is acceptable and a gold/prime fallback is
+  still excluded by the class. No free S0 is a terminal `E_TRIGGER` (fail closed).
+- **I10 (ordered-release detail, 2026-12-10).** The *second* hold of the `core_state` ordered
+  release is requested by locker slot 0 on its locker CPU (a little in the expected layouts), and
+  slots 1–2 idle in that path: their mprotect contention delayed the leader's read at the first
+  hold's release, which is what left a write holder at the crash's fault in the earlier runs. This
+  changes no request or check: the gate request above is the first hold (the long one, S0), the
+  second hold reuses a locker CPU, and the lockers' `E_NO_CPU`/share rules are unchanged (they
+  still must be planned; one of them runs the second `mprotect`).
+
+Failure codes: `E_NO_CPU`, `E_VICTIM`, `E_LOGGER`, `E_TRIGGER` (no S0 for the gate, no S0/S1 for
+the crasher, the logger S2/S3), `E_REQUEST` (bad table), `E_CARRIER`. There is no `E_LOCKER`: with a logger
+present the lockers can always share a non-victim CPU.
 
 ## 6. Expected layouts
 
+The tables below are `pinning_plan` over a table with **every request active** — the host
+vectors. The timer plans by stage (§4.2); a stage can therefore move a low-priority request (the
+wake is planned at the leak stage, before the plant's lockers), and the later stage follows it.
+
 The logger prefers S0 and, among S0, the fastest; the lockers prefer S0 and then the low IDs (the
-little cluster); the gate/crasher prefer the fastest free stable CPU.
+little cluster, whose slower mprotect makes the second hold longer); the **gate prefers S0** (the
+no-pause floor for the first hold; any S0, no slow extreme) and the **crasher prefers the lowest-id
+eligible CPU** (the second hold covers its coredump prewait, so the fastest is no longer needed).
 
 **V1 — diting, 8 CPUs, stock pauser** (cpu0–3 S0 little; cpu4,6 S1 gold; cpu5 S3 paused; cpu7 S3
-`min=0` paused; the 5/7 probes fail):
+`min=0` paused; the 5/7 probes fail). This is **one rotation phase**: the vendor pauses one of the
+gold trio and re-picks; the 2026-12-11 device sample had cpu4,5 S1 with 6,7 paused (see §8).
 
 | role | CPU |
 |---|---|
 | victim (fastest S0/S1 band = gold) | 4 |
 | logger (S0 little, id order) | 0 |
-| lockers (S0 low IDs) | 1, 2, 3 |
-| gate (fastest free S1) | 6 |
-| crasher (no second free S1 → the logger) | 0 |
+| gate (stable free S0 = little) | 1 |
+| crasher (lowest-id free S0) | 2 |
+| lockers (class-first; 2 CPUs, slots wrap) | 3, 6, 3 |
 | wake | 0 |
 | leak mask (rank_stable excluding the logger) | 1, 2, 3 |
 | early spray (none outside the roles → non-victim) | 0, 1, 2, 3, 6 |
+| sentinel (lockers[0]) | 3 |
 
 **V2 — diting, 8 CPUs, CPU-active hold 4,7** (the hold makes min=max, so cpu4–6 and cpu7 are S0;
-all verified): victim 7 (the fastest band = prime); logger 4 (S0, fastest); lockers 0,1,2 (S0, low
-IDs); gate 5 (fastest free S0); crasher 6; wake 3; leak 7,5,6; early {3}.
+all verified): victim 7 (the fastest band = prime); logger 4 (S0, fastest); gate **5** (the fastest
+free S0 -- a gold, since the hold makes every CPU S0); crasher 0 (the lowest-id free S0 = little);
+lockers 1,2,3 (S0, low IDs; slot 0 = 1 carries the second hold); wake 6; leak 7,5,6; early {6}.
 
 **V3 — 4 CPUs `{0,1,4,6}`, held** (little 0,1 S0; gold 4,6 S0 by the hold):
 
@@ -199,61 +279,90 @@ IDs); gate 5 (fastest free S0); crasher 6; wake 3; leak 7,5,6; early {3}.
 |---|---|
 | victim | 4 |
 | logger (S0, fastest) | 6 |
-| lockers (S0 low IDs; 3 slots over 2 CPUs) | 0, 1, 0 |
-| gate (no free → the logger) | 6 |
-| crasher (the logger, S0) | 6 |
+| gate (fastest free S0) | 0 |
+| crasher (next free S0) | 1 |
+| lockers (none left → the logger; 3 slots) | 6, 6, 6 |
 | wake | 6 |
 | leak mask (excluding 6; the victim allowed) | 4, 0, 1 |
 | early spray (none → non-victim) | 0, 1, 6 |
+| sentinel | 6 |
 
 **V3b — 4 CPUs `{0,1,4,6}`, no hold** (little 0,1 S0; gold 4,6 S1): victim 4; logger 0 (S0 before
-S1); lockers 1, 6, 1; gate 0; crasher 0; wake 0; leak 1, 4, 6; early 0, 1, 6.
+S1); gate **1** (the only free S0); crasher 6 (the only free eligible); lockers 0 (none left → the logger);
+wake 0; leak 1, 4, 6; early 0, 1, 6.
 
-**V4 — 2 CPUs `{0,1}`** (cpu0 little, cpu1 big): victim 1; logger 0; lockers 0,0,0; gate 0;
-crasher 0; wake 0; leak 1. The measured floor is 4 CPUs; V4 is a hypothesis to test, not a support
+**V4 — 2 CPUs `{0,1}`** (cpu0 little, cpu1 big): victim 1; logger 0; **the gate finds no S0 CPU
+distinct from the victim/logger, so the plan fails closed (`E_TRIGGER`)**. The hard S0 requirement
+makes a two-CPU `core_state` layout unsupported; V4 is the fail-closed row, not a support claim.
 claim.
 
 **V5 — every CPU S3**: FAIL `E_VICTIM`.
 
 **V6 — controller absent** (the census is the only class input): a non-refusing CPU is S0, a
 refusing one S3. On the 8-CPU stock case the little cluster is no longer distinguished, so the
-logger becomes 6 (fastest S0 after the victim) instead of 0; the key assertion is that the census
-refusals put 5 and 7 in S3 without the sysfs.
+logger becomes 6 (fastest S0 after the victim) instead of 0; victim 4, gate 0, crasher 1, lockers
+2,3. The key assertion is that the census refusals put 5 and 7 in S3 without the sysfs.
+
+**V7 — HONOR 400 (the build 1033 census), 8 CPUs** (little 0–3 S0; big 4–6 S2, active > need; 7 S3
+because `min_cpus = 0`; every CPU verified): victim 0; logger 1; gate 2; crasher 3; lockers 4,5,6
+(S2 — 7 is S3 and never eligible); wake 1; leak 0,2,3; early {7}; after 0–7; sentinel 4. This is
+the layout the 2026-12-10 co-residency fix targets: with the old order the lockers took 2,3 and the
+timers fell back to the logger (the logged `gate=1 crash=1` plan), and the runtime then bypassed
+the plan with `pick_free_cpu` onto S2/S3 cores. The distinct timing group is the precondition for
+the phone's ordered-release schedule.
 
 ## 7. Implementation split (testability)
 
-- `src/core/support/cpu_alloc.{c,h}` — the pure allocator. Inputs: the fact array, the trigger,
-  LOCKERS. Output: the plan + a failure code + a reason string. No syscalls, no I/O. Also
-  `cpu_alloc_carrier()` (the carrier's map; `carrier-cpu-placement-spec.md` §3).
+- `src/core/support/cpu_alloc.{c,h}` — the model: `struct cpu_status` (the facts),
+  `struct pinning_request` (the rules), `struct pinning_layout` (the planned/actual masks + the
+  active set); `pinning_init`, `pinning_activate`, `pinning_deactivate`, `pinning_plan_active`,
+  `pinning_plan_new`, `pinning_plan_timeline`, `pinning_plan` (the full-table convenience),
+  `pinning_pin`, `pinning_fallback`, `pinning_shared_with`, the `pinning_find`/planned/actual/mask
+  accessors, `cpu_timer_layout_init`, and `cpu_alloc_carrier()` (the carrier's own three-request
+  table; `carrier-cpu-placement-spec.md` §3). Pure functions; no syscalls, no I/O.
 - `src/core/support/cpu_facts.{c,h}` — the shared syscall/sysfs gatherer: the affinity, the exact
   probe census, the cpufreq and the `core_ctl` reads. Used by the timer and by the compat helper
   (`CPU_FACTS_ALLOWED_MASK` / `CPU_FACTS_ALLOWED_PROBE`).
-- `src/timer/timer.c` — the apply layer: `cpu_alloc()`, the pins (`pin_exact`/`pin_set`),
-  `cpu_alloc_fallback()` on a refusal, and the actual-CPU reports (`sched_getcpu`, hello, ids).
-- Host test `core/tests/cpu_alloc_test` — feeds V1–V6 and the compat vectors and asserts the plans
-  and the failure codes (96 checks). Added to `NATIVE_HOST_TESTS`.
-- Device tests: the injection (`cpu:probe`, `cpu:role[:who]`) and the 4-core series; the compat
-  acceptance is the QEMU G1 `INIT_PIN_CPU=0` arm (§9).
+- `src/timer/timer.c` — the apply layer: gathers the facts into the status, initializes the layout
+  (`cpu_timer_layout_init`), activates the stages (`plan_leak_cpus`, `plan_plant_cpus`,
+  `pinning_plan_active`), then `pin_request()`/`pin_at()` (the pin, the fallback, the share) and
+  the actual-CPU reports (`sched_getcpu`, hello, ids). The layout is inherited by the target and
+  shared by the `CLONE_VM` helpers.
+- Host test `core/tests/cpu_alloc_test` — feeds V1–V7 and the compat vectors and asserts the
+  planned masks and the failure codes (177 checks). Added to `NATIVE_HOST_TESTS`.
+- Planned device tests: the injection (`cpu:probe`, `cpu:role[:who]`) and the 4-core series; the
+  compat acceptance is the QEMU G1 `INIT_PIN_CPU=0` arm (§9).
 
 ## 8. Policy notes (measured, not normative)
 
 - **The victim's frequency band is a preference, not a hard limit.** The fallback may leave the
   band within S0/S1 (e.g. both gold cores gone → a little S0); the apply layer logs the band drop
   and continues. The hard limits are the stability class (S0/S1) and the exact choreography. The
-  band's cost is the trigger margin (the gate hold vs the exec's path to `exec_mmap`, 28–40 ms vs
-  ~8–19 ms on the measured rigs); a little-victim run is a measurement (the 4-core series), and the
-  response to a poor result is the preflight/gate tuning, not a hard allocator rule.
+  band's cost was the old single-hold trigger margin (the gate hold vs the exec's path to
+  `exec_mmap`, 28–40 ms vs ~8–19 ms on the measured rigs); in the ordered release the C1 cover is
+  the second hold, so that number is historical. A little-victim run is a measurement (the 4-core
+  series), and the response to a poor result is the preflight/gate tuning, not a hard allocator
+  rule.
 
-- **V2 matches the 8-core series' measured layout** (victim 7, logger 4, lockers 0,1,2, gate 5,
-  crasher 6; 10/10 with the hold). The class-first order is not a change there, because the hold
-  makes the gold and prime cores S0 and the logger's frequency tie-break picks 4.
-- **V3 (held) matches the 2026-12-06 4-core run's layout** (victim 4, logger 6, lockers 0,1,0,
-  gate/crasher/wake on 6; 3/3 stages, n=1). So the spec reproduces the only measured 4-core
-  arrangement.
-- **V1 (stock, unheld)** is where the spec changes behavior: the old code picked the second-fastest
-  gold (5, paused) as the logger; the spec puts it on the S0 little (0), which the T3x failure
-  argues for. V1 is the test that would confirm the stability change.
-- **V3b (4 CPUs, unheld)** is the stability-first 4-core variant (logger 0, not 6); untested.
+- **V2 is the held 8-core layout; the 2026-12-08 series measured a different plan.** That series
+  measured victim 7, logger 4, lockers 0,1,2, gate 5, crasher 6 (10/10 with the hold), before the
+  2026-12-10 timing-group order. The current plan is victim 7, logger 4, gate 5, crasher 0,
+  lockers 1,2,3; the held series must be re-run before this plan is claimed as measured. The hold
+  makes the gold and prime cores S0, so the gate's stable rank chooses 5 and the crash's low rank
+  chooses the little 0.
+- **V3 (held) is superseded by the 2026-12-10 timing-group order.** The 2026-12-06 4-core run
+  measured gate/crasher on the logger (6) with the lockers on 0,1 (3/3 stages, n=1). The timing
+  group is now allocated first, so V3 is victim 4, gate 0, crasher 1, the logger and the lockers
+  on 6. The 4-core series must be re-run before this layout is claimed as measured.
+- **V1 (stock, unheld)** with the 2026-12-11 ranks: the crasher takes the lowest-id free S0 (2)
+  and the lockers take 3 and 6 in the {4,6} phase (the logger and the timing group are claimed
+  first). The 2026-12-11 one-shot device sample (cpu4,5 S1, 6,7 paused, effective mask 0–5) gave
+  gate 1, crash 2, lockers {3,5}, the leak mask {1,2,3} and the leak-stage wake 1; the full-table
+  vector's wake 0 is the terminal logger share. The stock layout has no measured series; V2 (the
+  hold) is the measured one.
+- **V3b (4 CPUs, unheld)**: victim 4, logger 0, gate 1, crasher 6, lockers on the logger; untested.
+- **V7 (HONOR 400)** is the layout the co-residency fix targets. It is derived from the build
+  1033 census, not yet measured on the phone; the next reporter run is its gate.
 - The 4-core series (n≥10) is still the measurement that decides the degradation row; V3/V3b are
   hypotheses until then.
 

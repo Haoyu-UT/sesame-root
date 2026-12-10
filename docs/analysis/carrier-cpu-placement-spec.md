@@ -1,6 +1,6 @@
 # GhostLock route — CPU placement specification (all carriers, 2026-12-08)
 
-**Status: both carriers' placements are implemented (2026-12-08, 96 host checks), and a
+**Status: both carriers' placements are implemented (2026-12-08, 177 host checks), and a
 terminal layout loss reaches the app as its own verdict (exit 5).** The compat
 apply layer is in `src/core/compat/carrier_engine.cpp` (QEMU A/B: pre-fix 0/5 W1 writes,
 post-fix 3/3, the walk reads the anchor; the two-CPU degradation arm is 3/3). The native apply
@@ -83,6 +83,10 @@ task the carrier does not plan:
 
 ## 3. Shared primitives (normative pointers)
 
+- **Co-residency**: the shared relation lives in `timer-cpu-allocation-spec.md` §3 (which roles
+  may share a CPU, the terminal share rule, and the no-class-blind-re-pick rule). The carrier's
+  instance is §2's hard rule — the driver never shares the waiter, and may share the consumer only
+  when no third stable CPU exists.
 - **Facts**: `core/support/cpu_facts.{c,h}` — one `sched_getaffinity`, cpufreq, the vendor
   `core_ctl` sysfs, and the **16-round × 10 ms exact-pin census** (~160 ms). `verified` =
   `allowed && probe_ok && probes > 0`; the gather restores the caller's mask.
@@ -295,7 +299,7 @@ action. The timer keeps its reboot wording, because a layout-lost timer run leav
 
 ## 6. Test vectors and expected layouts
 
-The vectors are in `core/tests/cpu_alloc_test.cpp` (part of the 96 checks). The fact notation is
+The vectors are in `core/tests/cpu_alloc_test.cpp` (part of the 177 checks). The fact notation is
 `fact(cpu, freq, enable, min, max, active, need, paused, probes, refusals)`.
 
 | vector | facts | plan (waiter, consumer, driver) |

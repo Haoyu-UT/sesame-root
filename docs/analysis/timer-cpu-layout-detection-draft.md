@@ -1,8 +1,9 @@
 # Timer route — CPU layout detection (implementation draft, 2026-12-06)
 
-**Status: draft for review, no code.** Extends
-[`timer-cpu-layout-coherence-plan.md`](timer-cpu-layout-coherence-plan.md) §4. This is the
-"given the information, how do we place the threads" document.
+**Status: superseded 2026-12-07 by [`timer-cpu-allocation-spec.md`](timer-cpu-allocation-spec.md).**
+The inputs described here are implemented in `support/cpu_facts.c` and the class rules are in the
+spec §2; this draft is kept as the design record. The original status was "draft for review, no
+code".
 
 ## 1. The information we have
 
