@@ -447,18 +447,32 @@ fops+0x80, promotion protocol, vote gate) was run on both rigs with anchors 6/5 
 uinput/fuse pair. **Diting 5.10.236: full pass** — slide OK (no lab lever), anchors reserved 204
 (6×34) freed 5, drain 4,096 sends free3 1,139→362, page-watch hits=2, head 223, open c, promote,
 open d, get-enable, oracle `0x9e3779b97f4a7c15`. The layout move and promotion do not regress 5.10.
-**POCO 6.1.138: slide fixed, delivery still misses — cause open again (source check 2026-12-11).** The vote gate derived the kallsyms-true base
-(`0xffffffd33d000000`), but the prepare-only run with a deeper drain (cap 8,192, free3 1,205→**0**)
-still showed page-watch hits=0. The earlier note blamed 6.1's per-CPU partial accounting (the
-"older object-based `cpu_partial`"), but **the source contradicts that**:
-`ack-6.1.138/mm/slub.c` already uses 6.6's slab-count model (`slub_set_cpu_partial` →
-`s->cpu_partial_slabs`, and `put_cpu_partial` flushes on `drain && oldslab->slabs >=
-s->cpu_partial_slabs`; 32 objects/slab → 2 slabs, the same as 6.6). The 6.6 anchor recipe should
-therefore transfer to 6.1, and the POCO miss is **unmeasured**: the next step is the same kprobe
-kit used on 6.6 (mm_cachep-filtered `__slab_free` with the slab counters and `n->nr_partial`,
-`free_slab`, order-3 `mm_page_alloc/free`). The earlier full run on a POCO delivery miss confirms
-the risk: the insert route ran on the foreign page and panicked the box (foreign-page ride), so
-POCO runs stay on the prepare-only gate until its delivery is fixed.
+**POCO 6.1.138: the gate transfers; the miss is an order-0 SLUB fallback (measured 2026-12-11).**
+The vote gate derived the kallsyms-true base (`0xffffffd33d000000`) but delivery still missed. The
+earlier note blamed 6.1's per-CPU partial accounting (the "older object-based `cpu_partial`"), but
+**the source contradicts that**: `ack-6.1.138/mm/slub.c` already uses 6.6's slab-count model
+(`slub_set_cpu_partial` → `s->cpu_partial_slabs`; `put_cpu_partial` flushes on
+`oldslab->slabs >= s->cpu_partial_slabs`; 32 objects/slab → 2 slabs). The same 12/11 anchor run
+with the 6.1 offsets (BTF: counters +0x28, `kmem_cache.node[0]` +0xF8, `nr_partial` +8;
+`discard_slab`) confirms the gate: `nr_partial` **19** at the leak close (vs 4 un-anchored), the
+discard fires (nrp 19→18). **But the leaked mm's slab was an order-0 fallback slab**: its counters
+read `0x40001` (inuse=1, **objects=4**), its four objects sit 0x400 apart at `…d5000…d5c00`, and
+the run's trace has **25 distinct 4-object slabs** (83 frees) against 23 order-3 slabs (45 frees).
+`allocate_slab()` (`ack-6.1.138/mm/slub.c:1954-1974`) first tries `s->oo` with
+`__GFP_NORETRY|__GFP_NOMEMALLOC` and no reclaim "so we fall-back to the minimum order
+allocation", then uses `s->min` = `get_order(1024)` = **order 0** (4 objects). An order-0 slab's
+discard frees a 4 KiB page, which the order-3 skb frag cannot take: no order-3 `mm_page_free`
+follows the discard, the page is later taken by an unrelated accounted allocation, and the page
+watch stays 0 (`prepare` still returns ok — the acceptance is address-only). So the delivery's
+"order 3" assumption is **per-slab**, not per-cache, and it is violated under pressure or
+fragmentation. The product needs an order-robust plan: prevent the fallback for the leak's slab
+(seed the cache with order-3 slabs before the pressure), detect it (no app-readable per-slab order;
+sysfs `order` is the configured value), or deliver through a vehicle that takes the actual page —
+the order-0 pipe page with the carrier offsets at +0x800… inside the first 4 KiB is the candidate,
+and a dual skb+pipe vehicle is the model-agnostic shape (the payload base differs: `mm &
+~0x7FFF` vs `mm & ~0xFFF`). The earlier full run on a POCO delivery miss confirms the risk: the
+insert route ran on the foreign page and panicked the box (foreign-page ride), so POCO runs stay on
+the prepare-only gate until its delivery is fixed.
 
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
@@ -696,6 +710,13 @@ system-wide hot probe on the exploit run (known to reset the box).
   16 at the leak close, discard, delivery on attempt 1 (§5.2.3). The POCO's "object-based 6.1"
   explanation is refuted by the 6.1 source; it needs the same kprobe measurement, and 5.10 needs a
   regression run with the 12/11 shape.
+- **The leaked slab's order is not guaranteed (open, measured 2026-12-11 on the POCO).** SLUB's
+  `allocate_slab()` falls back to `s->min` (order 0, 4 objects) when the no-reclaim order-3
+  attempt fails, and the POCO run's leaked mm sat in such an order-0 slab: the discard freed a
+  4 KiB page the order-3 skb reclaim cannot take. The profile's `slab_order` is the cache's
+  configured value, not the slab's actual order, and the app cannot read the struct page. Decide:
+  seed/force order-3 slabs before the pressure, detect the fallback, or add a vehicle that takes
+  the actual page (order-0 pipe page + a 4 KiB payload, dual with the skb). See §5.2.3.
 - **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
   16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
   `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
