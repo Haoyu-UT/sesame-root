@@ -515,6 +515,26 @@ at the head), a bounded retry after the ambient competition settles, or a reclai
 The earlier "order-3 alloc failures under pressure" reading is corrected: the zone is healthy; the
 failures are the empty unmovable list and its fallback/steal behaviour.
 
+**Retry lever and the wrong-leak variance (2026-12-11, POCO).** Lab lever
+`GHOSTLOCK_LAB_RECLAIM_ROUNDS` repeats the payload send in fresh, 1 ms-spaced socketpairs and
+keeps every pair open (so a later round's frag can still hold the block if it wins). Gates:
+`make -C src ghostlock` clean (0 warnings), `lint-tidy` 0, `native-host-tests` all pass;
+`cmp_disasm` shows `owner_thread` strict-identical, the other targets layout-shifted, plus the
+known missing-symbol control. Two fresh-boot runs:
+1. **Wrong leak target.** The scan logged `leaked=0xffffff881b82b400`, but the memfd close actually
+   freed `0xffffff80d1701400` (md + sf head), in an order-0 fallback slab. Nothing targeted the
+   logged slab, so the run says nothing about the retry. This is a delivery-critical variance: of
+   six POCO runs this session, **two** had a logged leak that does not match the mm the close
+   freed. Every delivery measurement must first verify the identity (`md`/`sf` head == the logged
+   leak); the earlier POCO "delivery miss" conclusions need this check re-applied.
+2. **Valid run (identity matched, order-3 slab, `nrp` 14, discard, block freed as order-3 pfn
+   `0xe20d8`).** All 8 rounds × 16 sends ran; the block's only events are still its slab
+   allocation and its free — **none of the 128 frag sends took it** and the page watch stayed 0.
+   A bounded retry therefore does not fix the selection: the freed block is not on the list the
+   vehicle's allocations draw from (pageblock migratetype/list). Next: identify the block's
+   pageblock migratetype/list at the free (fetch `zone->pageblock_flags` for the pfn, or try a
+   movable order-3 allocation), and add the leak-identity check to the lab gate.
+
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
 release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
@@ -763,6 +783,12 @@ system-wide hot probe on the exploit run (known to reset the box).
   (318 before the run, 0 after the drain; the zone is healthy), so the send path's no-reclaim
   order-3 frag allocations fall back/steal and the reclaim receives other blocks — the freed block
   stays free. See the diagnostic snapshot in §5.2.3.
+- **The leak identity is not verified (open, measured 2026-12-11).** The kernelsnitch scan can
+  log an mm that the leak memfd close does not free: in 2 of 6 POCO runs this session the logged
+  `leaked` address appears in neither the `md` nor the `sf` stream, while the close freed a
+  different mm. A wrong leak is invisible to the product (the scan's votes do not catch it) and
+  guarantees a delivery miss. Every delivery measurement must check `md`/`sf` head == the logged
+  leak; the product needs a leak-verification step before targeting.
 - **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
   16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
   `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
