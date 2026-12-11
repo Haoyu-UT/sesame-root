@@ -497,6 +497,24 @@ the failure instant, enable the `md` probe, and evaluate an order-3 vehicle whos
 allowed to reclaim (or a bounded retry) instead of the send path's `__GFP_NORETRY|__GFP_NOMEMALLOC`
 frag.
 
+**POCO diagnostic snapshot (2026-12-11, fresh boot C; `md` enabled and `zoneinfo`/`pagetypeinfo`
+captured before/after).** The run was clean at the gate: the leaked mm was dropped (`md`) and freed
+through `__slab_free` on time (slow path), `nr_partial` 16, discard fired, block freed as an
+order-3 block (pfn `0x1afad0`) — and the block was then **never** reallocated. The snapshots give
+the mechanism: the Normal zone was healthy (`free` 124,136 pages vs `low` 12,081, `min` 2,712), so
+this was **not** watermark pressure; and the **Unmovable order-3 free count was only 318 before
+the run and 0 after** (the buddyinfo total of 1,826 is movable-dominated). The drain exhausts the
+tiny unmovable supply, then its no-reclaim sends either steal/fall back; at the leak close the
+unmovable order-3 list is empty, so the freed block is the only unmovable order-3 page — yet the
+reclaim's post-close allocations took *other* order-3 blocks (2 no-reclaim frag successes plus
+several accounted allocations; our pfn never appears). So the POCO miss is **allocator competition
+and list position/migratetype**, not the SLUB gate, the anchors, or the watermarks. The next lever
+is to make the freed block the allocation the vehicle actually receives: the reclaim's gfp is
+fixed by the send path, so candidates are a pre-freed block ordering (drain less so the block lands
+at the head), a bounded retry after the ambient competition settles, or a reclaim-allowed vehicle.
+The earlier "order-3 alloc failures under pressure" reading is corrected: the zone is healthy; the
+failures are the empty unmovable list and its fallback/steal behaviour.
+
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
 release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
@@ -741,9 +759,10 @@ system-wide hot probe on the exploit run (known to reset the box).
   seed/force order-3 slabs before the pressure, detect the fallback, or add a vehicle that takes
   the actual page (order-0 pipe page + a 4 KiB payload, dual with the skb). See §5.2.3.
   Fresh-boot re-runs (2026-12-11) show the fallback is boot-state dependent (zero 4-object slabs
-  on a fresh boot) and expose a second miss on the same rig: the send path's order-3 frag
-  allocation (`__GFP_NORETRY|__GFP_NOMEMALLOC`) fails under the drain's own pressure and degrades
-  to lower orders, so neither the drain nor the reclaim takes the block.
+  on a fresh boot) and expose a second miss on the same rig: the unmovable order-3 supply is tiny
+  (318 before the run, 0 after the drain; the zone is healthy), so the send path's no-reclaim
+  order-3 frag allocations fall back/steal and the reclaim receives other blocks — the freed block
+  stays free. See the diagnostic snapshot in §5.2.3.
 - **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
   16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
   `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
