@@ -551,6 +551,20 @@ out-of-line symbol; this path's copy appears inlined), so the list identity rema
 no longer blocks delivery. Next: the full engine (insert + oracle) on the POCO, gated on a matched
 leak.
 
+**POCO full-engine attempt (2026-12-11): the miss ride is the `/proc/misc` read itself.** With the
+prepare-only stop removed (`STOP_AT=oracle`), a fresh-boot run reached the compat route cleanly
+(`compat multicast … clean=1/1 slot=0`) but was a delivery miss (`page watch hits=0`, and the
+logged leak had **0** `md` hits — another wrong-leak run). The insert still linked the *planned*
+C into `misc_list` (the parked-write store does not depend on the page being ours), and the
+engine's own head-gate read of `/proc/misc` then walked to C and panicked: `kernel_panic`, data
+abort in `string+0xc8` ← `vsnprintf` ← `seq_printf` ← `misc_seq_show` ← `seq_read_iter` ←
+`vfs_read` ← `read`. On a delivered page the carrier region is zeroed, so `name` is NULL (safe);
+on a foreign page it is garbage. **Implication:** a miss + the stage's `/proc/misc` gate is
+itself the foreign-page ride, so a POCO full run is only safe on a matched/delivered run. The
+leak-identity variance is now the dominant failure (wrong leak ≈ half the POCO runs this session,
+and the scan's votes do not catch it); until the scan is verified or the stage gets a delivery
+oracle that does not dereference the fake node, full runs on this rig remain a panic per miss.
+
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
 release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
@@ -810,6 +824,11 @@ system-wide hot probe on the exploit run (known to reset the box).
   the carrier (format string, fops entries, C.minor 223, C.fops = page+0x820 — read back through
   absolute kprobe fetches). The per-run gates remain the leak identity and the slab order; the
   retry rounds do not help. Next gate: the full engine (insert + oracle) on the POCO.
+- **POCO full engine (open, 2026-12-11).** The first full attempt was a wrong-leak miss; the
+  compat route was clean, but the stage's `/proc/misc` head-gate read walked the planned C on the
+  foreign page and panicked (data abort in `string()` via `misc_seq_show`). A full run is
+  therefore only safe on a matched/delivered run; the leak scan needs a verification step (or a
+  delivery oracle that does not dereference the fake node). See §5.2.3.
 - **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
   16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
   `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
