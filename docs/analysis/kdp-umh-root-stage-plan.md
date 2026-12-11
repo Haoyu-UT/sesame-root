@@ -474,6 +474,29 @@ and a dual skb+pipe vehicle is the model-agnostic shape (the payload base differ
 insert route ran on the foreign page and panicked the box (foreign-page ride), so POCO runs stay on
 the prepare-only gate until its delivery is fixed.
 
+**Fresh-boot POCO re-runs (2026-12-11): the order-0 fallback is boot-state dependent; the remaining
+miss is the no-reclaim order-3 allocation.** After a reboot and a timer-chain root, the same 12/11
+prepare-only run was repeated. **Boot A (drain cap 8,192):** the leaked slab was **order-3** this
+time (counters `0x200001`, objects 32) and the run contains **zero** 4-object slabs (against 25
+on the 20-hour boot), so the order fallback is a state effect. The gate fired (`nr_partial` 16 at
+the leak close), the discard ran, and the block was freed as an order-3 block (pfn `0x1c3f80`).
+The reclaim then **failed at the allocator**: its order-3 frag allocations
+(`__GFP_NORETRY|__GFP_NOMEMALLOC`, the send path's deliberate no-reclaim/no-reserve gfp) returned
+`page=NULL` on 11 of 12 attempts, the sends fell back to smaller orders, the block was never
+reallocated (only its drain-time alloc at 76.130475 and the close's free at 77.513085 exist), and
+the page watch stayed 0. **Boot B (drain cap 4,096):** the same order-3 allocation failures appear
+*during the drain itself* — in 0.1 s buckets e.g. 431 failed against 17 succeeded at 68.7 s — so
+the drain's sends largely fall back to smaller frags (`sent=4096`, free3 1,982→17) and pin order-3
+blocks poorly. The leak close did not reach `__slab_free` this run (the leaked VA appears in no
+event); the `__mmdrop` probe was accidentally left disabled in the POCO script, so "fast-path free"
+and "not freed" are not yet distinguished. Page watch 0 again. **Reading:** the 6.1 gate and the
+anchor shape are correct; delivery now fails in the page allocator, where the order-3 no-reclaim
+allocation that both the drain and the reclaim depend on degrades to lower orders on this device.
+Next: sample `/proc/zoneinfo` (watermarks) and `/proc/pagetypeinfo` (per-migratetype order-3) at
+the failure instant, enable the `md` probe, and evaluate an order-3 vehicle whose allocation is
+allowed to reclaim (or a bounded retry) instead of the send path's `__GFP_NORETRY|__GFP_NOMEMALLOC`
+frag.
+
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
 release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
@@ -717,6 +740,10 @@ system-wide hot probe on the exploit run (known to reset the box).
   configured value, not the slab's actual order, and the app cannot read the struct page. Decide:
   seed/force order-3 slabs before the pressure, detect the fallback, or add a vehicle that takes
   the actual page (order-0 pipe page + a 4 KiB payload, dual with the skb). See §5.2.3.
+  Fresh-boot re-runs (2026-12-11) show the fallback is boot-state dependent (zero 4-object slabs
+  on a fresh boot) and expose a second miss on the same rig: the send path's order-3 frag
+  allocation (`__GFP_NORETRY|__GFP_NOMEMALLOC`) fails under the drain's own pressure and degrades
+  to lower orders, so neither the drain nor the reclaim takes the block.
 - **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
   16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
   `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
