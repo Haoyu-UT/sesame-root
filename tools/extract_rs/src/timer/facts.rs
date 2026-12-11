@@ -22,6 +22,11 @@ pub enum Source {
     Image,
     /// Embedded BTF of the given image.
     Btf,
+    /// BTF `sizeof(T)` used only because the image has no create-site
+    /// immediate for an allocator request size. It assumes the cache was
+    /// created with `sizeof(T)`; a vendor build is free to pass another size
+    /// (iQOO 12 `cred_jar`), so this is a labelled heuristic, not an image fact.
+    BtfFallback,
     /// `/proc/slabinfo` of the running kernel.
     Slabinfo,
     /// Another runtime read (`/proc/config.gz`, the leak/probe).
@@ -39,6 +44,7 @@ impl Source {
         match self {
             Source::Image => "image",
             Source::Btf => "btf",
+            Source::BtfFallback => "btf-fallback",
             Source::Slabinfo => "slabinfo",
             Source::Runtime => "runtime",
             Source::Template => "template",
@@ -52,6 +58,10 @@ impl Source {
     pub fn confidence(self) -> Confidence {
         match self {
             Source::Image | Source::Btf => Confidence::Image,
+            /* A BTF fallback for an allocator request size rests on the
+             * assumption `create_size == sizeof(T)`, which a vendor build can
+             * violate; it is no stronger than a template. */
+            Source::BtfFallback => Confidence::Template,
             Source::Slabinfo | Source::Runtime => Confidence::Runtime,
             Source::Template | Source::Explicit => Confidence::Template,
             Source::Compile => Confidence::Default,

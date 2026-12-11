@@ -670,13 +670,17 @@ pub struct Layout {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Sizes {
-    /// `posix_timers_cache`: `k_itimer` size, no `SLAB_HWCACHE_ALIGN`.
+    /// `posix_timers_cache`: the create-site request size, no
+    /// `SLAB_HWCACHE_ALIGN`. Usually `sizeof(struct k_itimer)`, but the image's
+    /// argument is authoritative (`alloc-request` domain).
     pub timer_alloc: u64,
-    /// `cred_jar`: requested size (`sizeof(struct cred)`).
+    /// `cred_jar`: the create-site request size. Usually `sizeof(struct cred)`,
+    /// but a vendor build may pass another size (iQOO 12: 184 vs 176).
     pub cred_req: u64,
-    /// `cred_jar`: SLUB size, rounded to the data cache line.
+    /// `cred_jar`: SLUB size, the request rounded by the create flags.
     pub cred_alloc: u64,
-    /// `task_struct_cachep`: requested size (`sizeof(struct task_struct)`).
+    /// `task_struct_cachep`: the create-site request size (or
+    /// `arch_task_struct_size`'s runtime value, measured from slabinfo).
     pub task_bytes: u64,
 }
 
@@ -1394,72 +1398,93 @@ pub fn analyze(
         };
         apply_overrides(&mut layout, &mut sizes, &mut cred, &options.overrides, &mut sources)?;
 
-        /* Image first: the cache request sizes are compile-time constants in
-         * the image (`kmem_cache_create*(name, sizeof(struct …), …)`).
-         * With BTF they are a same-domain witness (agree = verified,
-         * disagree = suspect and the block is not emitted); without BTF they
-         * supersede the labelled release template with a vendor-delta line.
-         * The cred stride is not a BTF fact — the create flags decide it. */
+        /* Image first: the cache request sizes are the allocator's own
+         * compile-time constants (`kmem_cache_create*(name, size, …)`), and
+         * they are what the trace reports as `bytes_req`. BTF `sizeof(T)` is a
+         * layout fact, not the same domain: a vendor build can create the
+         * cache with a different size (iQOO 12 `cred_jar`: image 184, BTF 176,
+         * and `prepare_creds` copies 176). So a disagreement here is a
+         * warning and the image value is used — never `suspect`, and never a
+         * reason to drop the timer block. When the image cannot answer, the
+         * BTF value is a labelled fallback (`btf-fallback`). The cred stride
+         * is image + create flags, not a BTF fact. */
         /* The init-function shapes are handled for the 5.x and 6.x stores
          * (CFI thunk vs body, `add x0` vs `add xN; mov x0, xN`). */
         let image = crate::cache_sizes::derive(kernel, &syms.rel_map(), syms.sorted());
         if image.task_struct_dynamic {
             analysis.warnings.push(
                 "timer: task_alloc_size: the image loads arch_task_struct_size from a \
-                 runtime variable; BTF (or the labelled template) is the source"
+                 runtime variable; BTF (or the labelled template) is the fallback"
                     .to_string(),
             );
         }
-        if let Some(mut sizes_now) = sizes.take() {
-            let mut suspect = false;
-            for (field, image_value, slot) in [
-                ("timer_object_size", image.posix_timers, &mut sizes_now.timer_alloc),
-                ("task_alloc_size", image.task_struct, &mut sizes_now.task_bytes),
-                ("cred_request_size", image.cred, &mut sizes_now.cred_req),
-            ] {
-                let Some(value) = image_value else { continue };
-                if *slot == value {
-                    if sources.get(field) == Some(&Source::Btf) {
-                        analysis.corroborated.insert(field.to_string(), Source::Image);
-                    } else {
-                        sources.insert(field.to_string(), Source::Image);
-                    }
-                    continue;
+        let mut sizes_now = sizes.take().unwrap_or_else(Sizes::zero);
+        for (field, label, image_value, slot) in [
+            ("timer_object_size", "k_itimer", image.posix_timers, &mut sizes_now.timer_alloc),
+            ("task_alloc_size", "task_struct", image.task_struct, &mut sizes_now.task_bytes),
+            ("cred_request_size", "cred", image.cred, &mut sizes_now.cred_req),
+        ] {
+            let Some(value) = image_value else {
+                if sources.get(field) == Some(&Source::Btf) {
+                    analysis.warnings.push(format!(
+                        "timer: {field}: the image has no create-site immediate; BTF \
+                         sizeof(struct {label}) = {} is the labelled fallback (heuristic: \
+                         it assumes the cache was created with sizeof)",
+                        *slot
+                    ));
+                    sources.insert(field.to_string(), Source::BtfFallback);
                 }
-                if btf.is_some() && sources.get(field) == Some(&Source::Btf) {
-                    analysis.warnings.push(format!(
-                        "timer: {field}: BTF says {}; the image's allocator constant is \
-                         {value}; suspect, not emitted",
-                        *slot
-                    ));
-                    analysis.suspect.insert(
-                        field.to_string(),
-                        format!("btf {} vs image {value}", *slot),
-                    );
-                    suspect = true;
+                continue;
+            };
+            let fallback = sources.get(field).copied();
+            if *slot == value {
+                if fallback == Some(Source::Btf) {
+                    analysis.corroborated.insert(field.to_string(), Source::Image);
                 } else {
-                    analysis.warnings.push(format!(
-                        "timer: {field}: the 5.10 template {} is superseded by the \
-                         image's allocator constant {value}",
-                        *slot
-                    ));
-                    *slot = value;
                     sources.insert(field.to_string(), Source::Image);
                 }
+                continue;
             }
-            if let Some(value) = image.cred_alloc {
-                if sizes_now.cred_alloc != value {
-                    analysis.warnings.push(format!(
-                        "timer: cred_alloc_size: {} superseded by the image's create \
-                         flags ({value})",
-                        sizes_now.cred_alloc
-                    ));
-                }
-                sizes_now.cred_alloc = value;
-                sources.insert("cred_alloc_size".to_string(), Source::Image);
+            match fallback {
+                Some(Source::Btf) => analysis.warnings.push(format!(
+                    "timer: {field}: BTF sizeof(struct {label}) = {} is a layout fact; the \
+                     image creates the cache with {value}, which is the allocator request the \
+                     trace reports; the image value is used",
+                    *slot
+                )),
+                Some(Source::Template) => analysis.warnings.push(format!(
+                    "timer: {field}: the 5.10 template {} is superseded by the image's \
+                     allocator constant {value}",
+                    *slot
+                )),
+                Some(Source::Explicit) => analysis.warnings.push(format!(
+                    "timer: {field}: the operator override {} is superseded by the image's \
+                     allocator constant {value}",
+                    *slot
+                )),
+                _ => {}
             }
-            sizes = if suspect { None } else { Some(sizes_now) };
+            *slot = value;
+            sources.insert(field.to_string(), Source::Image);
         }
+        if let Some(value) = image.cred_alloc {
+            if sizes_now.cred_alloc != 0 && sizes_now.cred_alloc != value {
+                analysis.warnings.push(format!(
+                    "timer: cred_alloc_size: {} superseded by the image's create \
+                     flags ({value})",
+                    sizes_now.cred_alloc
+                ));
+            }
+            sizes_now.cred_alloc = value;
+            sources.insert("cred_alloc_size".to_string(), Source::Image);
+        }
+        /* An image-only sizes object is useful; an all-zero one is not (the
+         * block stays underived, as before). */
+        sizes = (sizes_now.timer_alloc != 0
+            || sizes_now.task_bytes != 0
+            || sizes_now.cred_req != 0
+            || sizes_now.cred_alloc != 0)
+        .then_some(sizes_now);
 
         // timer_node_off: the k_itimer `it` member starts with cpu_timer.node.
         // BTF is the primary; `common_timer_create`'s `add x0, x0, #imm` before

@@ -17,7 +17,16 @@
 //!
 //! The derivation is deliberately strict: a call is accepted only when the
 //! name argument materialises to the expected rodata string, so a misattributed
-//! `bl kmem_cache_create_usercopy` cannot teach a wrong size.
+//! `bl kmem_cache_create_usercopy` cannot teach a wrong size. One init function
+//! may create several caches, so every call is considered and the one naming
+//! the cache is chosen; its size must be written after the previous call, so a
+//! register cannot be inherited from an earlier creation.
+//!
+//! These values are the **allocator's** request size, not `sizeof(T)`: a vendor
+//! build is free to create the cache with another size (iQOO 12 `cred_jar` is
+//! created with 184 while `sizeof(struct cred)` is 176). That is why the timer
+//! profile tags them `alloc-request`, and why BTF is only a labelled fallback
+//! when the create site cannot be read.
 
 use std::collections::BTreeSet;
 
@@ -67,11 +76,12 @@ fn reg(token: &str) -> &str {
     token.trim().trim_end_matches(',')
 }
 
-/// The last value written to `wN` before `call`, across `mov`/`movz`/`movk`.
-fn last_w_imm(lines: &[String], call: usize, n: u8) -> Option<u64> {
+/// The last value written to `wN` in `lines[from..call]`, across
+/// `mov`/`movz`/`movk`.
+fn last_w_imm(lines: &[String], from: usize, call: usize, n: u8) -> Option<u64> {
     let want = format!("w{n}");
     let mut value: Option<u64> = None;
-    for line in &lines[..call] {
+    for line in &lines[from..call] {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.len() < 3 || reg(tokens[1]) != want {
             continue;
@@ -176,13 +186,58 @@ fn loaded_w1_address(lines: &[String], call: usize) -> Option<u64> {
     None
 }
 
+fn calls_to(lines: &[String], targets: &[u64]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            tokens.len() == 2
+                && tokens[0] == "bl"
+                && imm(tokens[1]).is_some_and(|target| targets.contains(&target))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 fn call_to(lines: &[String], targets: &[u64]) -> Option<usize> {
-    lines.iter().position(|line| {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        tokens.len() == 2
-            && tokens[0] == "bl"
-            && imm(tokens[1]).is_some_and(|target| targets.contains(&target))
+    calls_to(lines, targets).into_iter().next()
+}
+
+/// The instruction after the previous call. A cache size must be written
+/// after it: otherwise a register left over from an earlier cache creation in
+/// the same init function (e.g. `fork_init` creates several caches) would be
+/// read as this call's argument.
+fn window_start(lines: &[String], call: usize) -> usize {
+    lines[..call]
+        .iter()
+        .rposition(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            matches!(tokens.first().copied(), Some("bl" | "blr"))
+        })
+        .map(|index| index + 1)
+        .unwrap_or(0)
+}
+
+/// The create call in `lines` whose first argument materialises one of
+/// `names`. Several caches can be created in one init function; the call is
+/// chosen by its name, not by position.
+fn create_call(kernel: &[u8], names: &[&str], lines: &[String], targets: &[u64]) -> Option<usize> {
+    calls_to(lines, targets).into_iter().find(|call| {
+        materialized_x0(lines, *call).is_some_and(|name_off| {
+            names
+                .iter()
+                .any(|name| rodata_starts_with(kernel, name_off, name))
+        })
     })
+}
+
+fn read_create_at(lines: &[String], call: usize) -> Option<(u64, u64, u64)> {
+    let start = window_start(lines, call);
+    let size = last_w_imm(lines, start, call, 1)?;
+    let align = last_w_imm(lines, start, call, 2).unwrap_or(0);
+    let flags = last_w_imm(lines, start, call, 3).unwrap_or(0);
+    Some((size, align, flags))
 }
 
 fn read_create(
@@ -191,18 +246,8 @@ fn read_create(
     lines: &[String],
     targets: &[u64],
 ) -> Option<(u64, u64, u64)> {
-    let call = call_to(lines, targets)?;
-    let name_off = materialized_x0(lines, call)?;
-    if !names
-        .iter()
-        .any(|name| rodata_starts_with(kernel, name_off, name))
-    {
-        return None;
-    }
-    let size = last_w_imm(lines, call, 1)?;
-    let align = last_w_imm(lines, call, 2).unwrap_or(0);
-    let flags = last_w_imm(lines, call, 3).unwrap_or(0);
-    Some((size, align, flags))
+    let call = create_call(kernel, names, lines, targets)?;
+    read_create_at(lines, call)
 }
 
 fn lines_at(kernel: &[u8], sorted: &[u64], start: u64) -> Option<Vec<String>> {
@@ -275,14 +320,17 @@ pub fn derive(kernel: &[u8], syms: &RelSymbols, sorted: &[u64]) -> CacheSizes {
     let mut out = CacheSizes::default();
     if let Ok(lines) = disassemble_symbol(kernel, syms, sorted, "fork_init", FUNCTION_CAP as usize)
     {
-        match read_create(kernel, &["task_struct"], &lines, &targets) {
+        let call = create_call(kernel, &["task_struct"], &lines, &targets);
+        match call.and_then(|call| read_create_at(&lines, call)) {
             Some((size, _, _)) => out.task_struct = Some(size),
             None => {
                 /* 6.4+ with CONFIG_ARCH_TASK_STRUCT_SIZE loads the size from a
-                 * variable (`arch_task_struct_size`); the initialiser's
-                 * immediate lives outside this function, so the image cannot
-                 * answer here and BTF is the per-image source. */
-                out.task_struct_dynamic = call_to(&lines, &targets)
+                 * variable (`arch_task_struct_size`). The variable is
+                 * zero-initialised in the Image (BSS) and assigned during
+                 * boot, so there is no immediate to read anywhere in the
+                 * file and BTF is the labelled fallback. Measured on every
+                 * corpus image that takes this path, 2026-12-11. */
+                out.task_struct_dynamic = call
                     .and_then(|call| loaded_w1_address(&lines, call))
                     .is_some_and(|address| {
                         unique_offset_optional(syms, "arch_task_struct_size") == Some(address)
@@ -401,6 +449,40 @@ bl 0x5c2790";
             read_create(&kernel, &["cred_jar", "cred"], &lines(text), &[0x5c2790]).unwrap();
         assert_eq!(size, 0xa8);
         assert_eq!(flags, 0x0404_2000);
+    }
+
+    #[test]
+    fn the_named_call_wins_when_one_init_function_creates_several_caches() {
+        let text = "\
+adrp x0, 0x2040000
+add x0, x0, #0x10
+mov w1, #0x111
+bl 0x5c2790
+adrp x0, 0x2040000
+add x0, x0, #0x2c
+mov w1, #0xb8
+bl 0x5c2790";
+        let mut kernel = vec![0u8; 0x2040000 + 0x40];
+        kernel[0x2040010..0x2040016].copy_from_slice(b"other\0");
+        kernel[0x204002c..0x2040035].copy_from_slice(b"cred_jar\0");
+        let got = read_create(&kernel, &["cred_jar"], &lines(text), &[0x5c2790]).unwrap();
+        assert_eq!(got.0, 0xb8);
+    }
+
+    #[test]
+    fn a_size_is_not_inherited_from_a_previous_create_call() {
+        let text = "\
+adrp x0, 0x2040000
+add x0, x0, #0x10
+mov w1, #0x111
+bl 0x5c2790
+adrp x0, 0x2040000
+add x0, x0, #0x2c
+bl 0x5c2790";
+        let mut kernel = vec![0u8; 0x2040000 + 0x40];
+        kernel[0x2040010..0x2040016].copy_from_slice(b"other\0");
+        kernel[0x204002c..0x2040035].copy_from_slice(b"cred_jar\0");
+        assert!(read_create(&kernel, &["cred_jar"], &lines(text), &[0x5c2790]).is_none());
     }
 
     #[test]

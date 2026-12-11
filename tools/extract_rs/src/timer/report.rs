@@ -18,6 +18,10 @@ fn fact_source(source: Option<&Source>) -> FactSource {
     match source {
         Some(Source::Image) => FactSource::Disassembly,
         Some(Source::Btf) => FactSource::Btf,
+        /* Same evidence as BTF, but used as an assumption, not as a
+         * directly applicable per-image fact; the confidence override below
+         * keeps that distinction visible in `--explain`. */
+        Some(Source::BtfFallback) => FactSource::Btf,
         Some(Source::Slabinfo | Source::Runtime) => FactSource::RuntimeMeasurement,
         Some(Source::Template) => FactSource::ReleaseTemplate,
         Some(Source::Explicit) => FactSource::Operator,
@@ -40,6 +44,8 @@ fn fact_confidence(source: FactSource) -> Confidence {
 fn fact_confidence_for(analysis: &Analysis, key: &str, source: FactSource) -> Confidence {
     if analysis.corroborated.contains_key(key) {
         Confidence::Verified
+    } else if analysis.sources.get(key) == Some(&Source::BtfFallback) {
+        Confidence::Heuristic
     } else {
         fact_confidence(source)
     }
@@ -62,14 +68,26 @@ fn push_source_fact(
 /// domain/source/confidence vocabulary as the native derivation.
 pub fn push_fact_rows(table: &mut FactTable, analysis: &Analysis) {
     if let Some(sizes) = &analysis.sizes {
-        push_source_fact(table, analysis, "timer_object_size", "timer.object_size",
-                         sizes.timer_alloc, Domain::SizeOf);
-        push_source_fact(table, analysis, "task_alloc_size", "timer.task_alloc_size",
-                         sizes.task_bytes, Domain::SizeOf);
-        push_source_fact(table, analysis, "cred_request_size", "timer.cred.request_size",
-                         sizes.cred_req, Domain::SizeOf);
-        push_source_fact(table, analysis, "cred_alloc_size", "timer.cred.alloc_size",
-                         sizes.cred_alloc, Domain::SlabStride);
+        /* The first three are the image's cache-create request (the trace's
+         * `bytes_req`), not `sizeof(T)`: a vendor build can differ. The last
+         * is that request rounded by the create flags (`s->size`). A zero is
+         * "not derived", never a value. */
+        if sizes.timer_alloc != 0 {
+            push_source_fact(table, analysis, "timer_object_size", "timer.object_size",
+                             sizes.timer_alloc, Domain::AllocRequest);
+        }
+        if sizes.task_bytes != 0 {
+            push_source_fact(table, analysis, "task_alloc_size", "timer.task_alloc_size",
+                             sizes.task_bytes, Domain::AllocRequest);
+        }
+        if sizes.cred_req != 0 {
+            push_source_fact(table, analysis, "cred_request_size", "timer.cred.request_size",
+                             sizes.cred_req, Domain::AllocRequest);
+        }
+        if sizes.cred_alloc != 0 {
+            push_source_fact(table, analysis, "cred_alloc_size", "timer.cred.alloc_size",
+                             sizes.cred_alloc, Domain::SlabStride);
+        }
     }
     if let Some(node) = analysis.timer_node_off {
         push_source_fact(table, analysis, "timer_node_offset", "timer.node_offset",
@@ -99,7 +117,9 @@ pub fn push_fact_rows(table: &mut FactTable, analysis: &Analysis) {
             other => other,
         };
         let domain = match key.as_str() {
-            "timer_object_size" | "task_alloc_size" | "cred_request_size" => Domain::SizeOf,
+            "timer_object_size" | "task_alloc_size" | "cred_request_size" => {
+                Domain::AllocRequest
+            }
             "cred_alloc_size" => Domain::SlabStride,
             _ => Domain::FieldOffset,
         };
