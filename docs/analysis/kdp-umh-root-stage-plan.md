@@ -447,14 +447,18 @@ fops+0x80, promotion protocol, vote gate) was run on both rigs with anchors 6/5 
 uinput/fuse pair. **Diting 5.10.236: full pass** — slide OK (no lab lever), anchors reserved 204
 (6×34) freed 5, drain 4,096 sends free3 1,139→362, page-watch hits=2, head 223, open c, promote,
 open d, get-enable, oracle `0x9e3779b97f4a7c15`. The layout move and promotion do not regress 5.10.
-**POCO 6.1.138: slide fixed, delivery still misses.** The vote gate derived the kallsyms-true base
+**POCO 6.1.138: slide fixed, delivery still misses — cause open again (source check 2026-12-11).** The vote gate derived the kallsyms-true base
 (`0xffffffd33d000000`), but the prepare-only run with a deeper drain (cap 8,192, free3 1,205→**0**)
-still showed page-watch hits=0: the leak slab is not discarded on 6.1, so the anchor recipe does
-not transfer as-is. 6.1's per-CPU partial accounting is the older **object-based** `cpu_partial`
-(pobjects) rather than 6.6's slab-count model, so the anchors' freezes/flushes do not raise
-`nr_partial` the same way. The earlier full run on a POCO delivery miss confirms the risk: the
-insert route ran on the foreign page and panicked the box (foreign-page ride), so POCO runs stay on
-the prepare-only gate until its delivery is fixed.
+still showed page-watch hits=0. The earlier note blamed 6.1's per-CPU partial accounting (the
+"older object-based `cpu_partial`"), but **the source contradicts that**:
+`ack-6.1.138/mm/slub.c` already uses 6.6's slab-count model (`slub_set_cpu_partial` →
+`s->cpu_partial_slabs`, and `put_cpu_partial` flushes on `drain && oldslab->slabs >=
+s->cpu_partial_slabs`; 32 objects/slab → 2 slabs, the same as 6.6). The 6.6 anchor recipe should
+therefore transfer to 6.1, and the POCO miss is **unmeasured**: the next step is the same kprobe
+kit used on 6.6 (mm_cachep-filtered `__slab_free` with the slab counters and `n->nr_partial`,
+`free_slab`, order-3 `mm_page_alloc/free`). The earlier full run on a POCO delivery miss confirms
+the risk: the insert route ran on the foreign page and panicked the box (foreign-page ride), so
+POCO runs stay on the prepare-only gate until its delivery is fixed.
 
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
@@ -583,6 +587,29 @@ per-boot: 65 blocks after a 4,096-send cap on one boot, 9,994 after 8,192 on ano
 delivered). Next tuning: reclaim budget vs drain residual, or the default 3 carrier attempts
 (the measurements used 1).
 
+**Model-agnostic anchor overshoot on 6.6, measured (2026-12-11, OnePlus 13T, CN ROM
+`16.0.2.400(CN01)`).** The generalization question is whether one anchor shape can serve every
+family without a version gate. The source facts: the per-CPU partial limit counts **slabs** on
+6.1/6.6 (`cpu_partial_slabs = DIV_ROUND_UP(24*2, objects)` = 2 for mm_cachep) and **objects** on
+5.10 (`cpu_partial = 13`; `put_cpu_partial` adds `page->objects - page->inuse`, i.e. 1 per
+full-slab freeze). A recipe that freezes enough full slabs therefore flushes under both models:
+the overshoot shape is reserve 12 spray slabs and free 11 anchors, which with the 5 first-frees in
+the non-reserved slabs gives 16 freezes on one CPU. Measured with kprobes on the CN boot:
+`[spray] spray anchors: reserved=300 freed=11 base=125`, `[drain] sent=8192
+free3=1165->366`, `[lab] page watch hits=2` on **attempt 1**, and the trace staircase `nrp`
+5→6→8→10→12→14 across the anchor freezes on CPU 6, then the leak close
+`sf ... slab=0xfffffffe245dc400 cntr=0x190001 head=0xffffff8917712300` (inuse=1, objects=25),
+`sfn ... nrp=0x10` (**16**, vs 4 un-anchored and 7 with the 6/5 shape), the discard
+`fsl ... nrp=0xf` and `mm_page_free pfn=0x997710 order=3` 2 µs later — `0x997710` is exactly the
+slab→pfn conversion of `0xfffffffe245dc400` (`0x245dc400/64 + 0x80000`). So the 12/11 overshoot
+satisfies the gate with a wide margin on 6.6 and the block is delivered on the first attempt. The
+5.10 side is already delivery-safe with the drain alone and must be regression-tested with the
+12/11 shape; 6.1 needs the same kprobe measurement before this replaces the per-family numbers.
+**CN ROM facts:** `kptr_restrict=2` hides `/proc/kallsyms` values even from root (the Global boot
+showed them), so the lab's mm_cachep resolution must write 0 first and restore it after; otherwise
+the kit is unchanged, and the run used the same cold uinput/fuse pair and the same slide vote
+(`base`-relative offsets) as on the Global ROM.
+
 **New downstream failure when delivery lands — root-caused 2026-12-04.** With the page delivered,
 the insert *works* (`/proc/misc` head = the fake minor, e.g. 223), but opening the carrier node
 panics with `CFI failure at misc_open+0x11c (target: <misc_target>; expected type: 0x8f07ca55)`.
@@ -662,7 +689,13 @@ system-wide hot probe on the exploit run (known to reset the box).
   that on 6.6 the gate, not `cpu_partial`, is what the old recipe misses, and that the working
   anchor shape is "reserve a killed-pool tail, free one object per full reserved slab just before
   the drain". The product must size both the anchor count and the reclaim budget from the image
-  facts (and keep the lab lever out of the product path).
+  facts (and keep the lab lever out of the product path). **2026-12-11:** the shape can be made
+  model-agnostic rather than per-family: reserve 12 slabs and free 11 anchors (16 freezes with the
+  non-reserved first-frees) flushes under both the 5.10 object threshold (13, one pobject per
+  full-slab freeze) and the 6.1/6.6 slab threshold (2). Measured on the OnePlus CN boot: `nr_partial`
+  16 at the leak close, discard, delivery on attempt 1 (§5.2.3). The POCO's "object-based 6.1"
+  explanation is refuted by the 6.1 source; it needs the same kprobe measurement, and 5.10 needs a
+  regression run with the 12/11 shape.
 - **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
   16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
   `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
