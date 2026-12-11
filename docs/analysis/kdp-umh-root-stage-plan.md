@@ -535,6 +535,22 @@ known missing-symbol control. Two fresh-boot runs:
    pageblock migratetype/list at the free (fetch `zone->pageblock_flags` for the pfn, or try a
    movable order-3 allocation), and add the leak-identity check to the lab gate.
 
+**POCO delivery verified end to end (2026-12-11, fresh boot, matched leak + order-3).** A later run
+(no retry rounds) met both gates: `md`/`sf` head == the logged leak, order-3 slab (`cntr=0x200001`),
+`nrp` 17 at the close, discard, block freed as order-3 pfn `0xe6e48`. **29 µs later an order-3
+`GFP_NOWAIT|__GFP_HARDWALL|__GFP_ACCOUNT` allocation from the send took the block**, and the page
+watch fired (`hits=2`). The page content was then verified by absolute kprobe fetches into the
+still-held block (`@0xffffff80a6e48800…`): page+0x800 holds the format string `"%llx\n"`
+(`0xa786c6c25`), the fops entries are image addresses (`base 0xffffffeca5a00000` +
+`0x39600c`/`0x3d6dfc`/`0x3d6f50` = the selected `llseek`/`read`/`write`), `C.minor` = 223
+(uinput), `C.fops` = page+0x820. So the delivered page is the carrier, with its fops table and
+minors exactly as built. The retry rounds are **not** the fix (the valid cycle-2 run with 8×16
+sends missed; this run without rounds delivered); the per-run gates are the leak identity and the
+slab order. The discard's `__free_one_page` migratetype was not captured (the probe fires on the
+out-of-line symbol; this path's copy appears inlined), so the list identity remains unmeasured but
+no longer blocks delivery. Next: the full engine (insert + oracle) on the POCO, gated on a matched
+leak.
+
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
 release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
@@ -789,6 +805,11 @@ system-wide hot probe on the exploit run (known to reset the box).
   different mm. A wrong leak is invisible to the product (the scan's votes do not catch it) and
   guarantees a delivery miss. Every delivery measurement must check `md`/`sf` head == the logged
   leak; the product needs a leak-verification step before targeting.
+- **POCO delivery verified on valid runs (closed 2026-12-11).** With the identity check passing
+  and an order-3 slab, the block is freed, taken by the send 29 µs later, and the page content is
+  the carrier (format string, fops entries, C.minor 223, C.fops = page+0x820 — read back through
+  absolute kprobe fetches). The per-run gates remain the leak identity and the slab order; the
+  retry rounds do not help. Next gate: the full engine (insert + oracle) on the POCO.
 - **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
   16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
   `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
