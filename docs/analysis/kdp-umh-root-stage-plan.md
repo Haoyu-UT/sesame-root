@@ -79,9 +79,10 @@ trigger → restore/disarm.
 plausible-but-wrong leak. **Design ready (2026-12-12, pending approval):**
 `docs/analysis/kdp-delivery-oracle-plan.md` — a `proc_dointvec` sysctl entry's `data` pointer is
 redirected with a page-free value write at the candidate page, and the read returns one inline
-32-bit sentinel word; every failure mode is a safe false negative. (2) Order-0 fallback rate and
-handling. (2) Order-0 fallback rate and handling. (3) Delivery
-rate/variance per rig. (4) POCO full engine on a matched run. (5) 5.10 regression with the 12/11
+32-bit sentinel word; every failure mode is a safe false negative. The probe is mandatory inside
+a document that declares the umh stage; the rule is scoped to the umh block, because DirtyFrag is
+a coexisting delivery and a profile should carry both when the image supports both (schema notes
+in that plan, §5.4). (2) Order-0 fallback rate and handling. (3) Delivery rate/variance per rig. (4) POCO full engine on a matched run. (5) 5.10 regression with the 12/11
 anchors. (6) A16 `6.12.23` profile and device gates. (7) Product path: UMH trigger/helper marker,
 restore values, cold app-openable nodes, app-uid, ship gates. (Leak identity: the two-group find
 is validated on 5.10/6.1/6.6 at each rig's own collision count.)

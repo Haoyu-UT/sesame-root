@@ -128,14 +128,13 @@ does not.
 3. Restore the `heap.current` snapshot.
 4. If delivered: proceed exactly as today (the parked page-route insert, the head gate, the fds,
    the oracle).
-5. If not delivered after K: point the entry at the W1 scratch (one more page-free value write,
-   `value = scratch_alias + 0x100`, the *identical* write W1 performs), discard the prepared page,
-   and continue to the next attempt. When attempts are exhausted the stage fails closed — with no
-   insert and no dereference of C.
-6. After the carrier is up (any later point in the stage): restore the entry exactly with the
-   carrier's own 8-byte write — `carrier_write(fdC, fdD, alias(entry_data), text_base +
-   ngroups_max_off)` — and verify by reading the file again (it must print the value recorded
-   before the probe, 65536 on the sampled rigs). The carrier write has no collateral.
+5. After the probe loop, on every path (delivered or not), point the entry at the W1 scratch:
+   one page-free value write with `value = scratch_alias + 0x100` — the *identical* write W1
+   performs, whose collateral lands in the reserved W1 scratch window. The file then reads 0 for
+   the rest of the boot. This is the end state; no exact-pointer restore is attempted (operator
+   decision 2026-12-12).
+6. If not delivered after K: discard the prepared page and continue to the next attempt. When
+   attempts are exhausted the stage fails closed — with no insert and no dereference of C.
 
 The sentinel is generated per attempt (32 random bits, refused if it equals the value the file
 prints before the probe) and written into the delivered-page payload at `kDeliveryProbeOff` by
@@ -149,7 +148,7 @@ prints before the probe) and written into the delivered-page payload at `kDelive
 | page is foreign | one 4-byte load at `base+0x980` (mapped direct map) | verdict "not delivered" unless the 4 bytes equal the sentinel (2^-32) |
 | page is delivered | same 4-byte load | sentinel; verdict "delivered" |
 | concurrent sysctl reader | same 4-byte load | reads the same value; no write path exists (0444) |
-| page freed between probe and insert | none | the page is held by the reclaim socket; if it ever is freed later, the file still performs only a 4-byte load from the direct map |
+| page freed after the probe | none | the entry has already been redirected to the W1 scratch, so nothing reads the page again |
 
 The only nonzero false-positive term is a foreign page whose 4 bytes at that exact offset equal a
 random 32-bit constant generated for that attempt: ~2^-32, and lower in practice because a stale
@@ -212,10 +211,49 @@ stride inconsistency) omits `delivery` — it never guesses.
 
 `profile/model.h`: add `UmhDeliveryFacts { std::optional<uint64_t> entry_data, value; }` to
 `UmhFacts`, decode it in `profile/json_profile.cpp` (and the HOCON reader), and extend
-`has_umh()`/`has_carrier()` to require the block. **A profile without the delivery block refuses
-the KDP stage** — the probe is mandatory, not a silent downgrade to the unsafe insert. This
-intentionally invalidates the existing rig test documents until they are regenerated with the new
-extractor; the bundled assets carry no `umh` block today, so no shipped profile is affected.
+`has_umh()`/`has_carrier()` to require the block. **A document that declares the umh stage must
+carry the delivery block; a document without `umh` is unchanged.** The mandatory rule is scoped to
+the umh block, not to the profile: `umh` is an optional top-level key in both validators
+(`ProfileResolver.OptionalTopKeys` in `profile-core`, `kTopKeys` in `json_profile.cpp`), so a
+DirtyFrag-only, timer-only, module or preview document stays valid. This invalidates the existing
+rig test documents until they are regenerated with the new extractor; the bundled assets carry no
+`umh` block today, so no shipped profile is affected.
+
+### 5.4 The two deliveries, the app's ladder, and the superset rule
+
+The 2026-12-12 decision is that the probe is mandatory *for the umh stage*, while DirtyFrag
+remains a coexisting delivery; when an image supports both, a profile should carry both.
+
+What the schema allows today (checked 2026-12-12):
+
+- One document can carry the top-level `umh` block **and** the `kernel.kdp` / `kernel.dirtyfrag`
+  facts; `mode` (written by the app before the run) selects the shape the native runs
+  (`ghostlock` = full chain, `dirtyfrag` = W1-only followed by the DirtyFrag process).
+- The app's ladder (`ProfileResolver.pipelineOrder`, `profile-core`) currently hardcodes
+  `kdp == true -> ["dirtyfrag"]`, i.e. a KDP document can never select the umh stage, even when
+  its `umh` block is complete. The `umh` block itself travels to the native and is accepted.
+- The store's superset model already carries an ordered list of feasible pipelines
+  (`pipelines` / `pipeline_order`, `PIPELINES = ghostlock, dirtyfrag, timer`) and
+  `ship_golden_profiles.py` bundles an entry with a curated or derived order.
+
+Required companion changes (product path, staged with the probe):
+
+1. `pipelineOrder`: when `kdp == true`, return `["dirtyfrag", "ghostlock"]` if the document's
+   `umh` block is complete **including `delivery`** (a predicate mirroring the native's
+   `has_umh()`, host-tested against it), else `["dirtyfrag"]` as today. A KDP document with a
+   hollow umh block keeps the current refusal; the probe block is what unlocks the KDP run.
+2. Extractor pipeline verdict: on `kdp == true`, `ghostlock` becomes feasible with the reason
+   "KDP-safe UMH stage" only when the umh facts and the delivery entry derive and a route is
+   feasible; otherwise it stays infeasible as today. This is what makes the store emit both
+   pipelines for a KDP image and what the superset rule requires.
+3. Shipping: an entry where both are feasible is bundled with both; the ladder order is the
+   existing curation rule (the derived default prefers `dirtyfrag`), so the remembered DirtyFrag
+   toggle still chooses. An image where the delivery entry does not derive (A16 until E6, any
+   future image) is dirtyfrag-only, exactly as the A16 profile is today.
+4. No bundled A16 profile may advertise the umh stage before the device gate (the standing rule:
+   a profile may not be marked supported without real-device verification). The extractor may
+   emit the block for local/derived documents; the bundled A16 profile stays dirtyfrag-only until
+   the stage has a device run.
 
 ## 6. Stage integration
 
@@ -245,7 +283,7 @@ extractor; the bundled assets carry no `umh` block today, so no shipped profile 
 | probe write misses (route race) | file prints the previous value | re-probe up to K, then retry attempt |
 | sentinel collision on a foreign page | 2^-32 per probe; per-attempt random value and a fixed offset required | proceed (residual, documented) |
 | sysctl file unavailable (ENOENT/EACCES) | read fails | stage fails closed, no insert |
-| entry redirect left behind | restore via the carrier + read-back; on failure the entry points at the page (0444, read-only) or at the W1 scratch | harmless wrong readout; logged |
+| entry redirect misses | the redirect to the W1 scratch is one page-free write; a miss leaves the entry at the page (0444, read-only) until the next probe or redirect | harmless wrong readout; logged |
 
 ## 8. Lab gates (in order)
 
@@ -290,11 +328,13 @@ extractor; the bundled assets carry no `umh` block today, so no shipped profile 
 - **The build's `.cfi_jt` form** (5.10) is a validation detail only; the handler is never called
   through the entry by us.
 
-## 10. Decisions requested
+## 10. Decisions (accepted 2026-12-12)
 
-1. Make the delivery probe mandatory: a KDP profile without `umh.delivery` refuses the stage
-   (fail closed), and the rig test documents are regenerated. Recommended.
+1. The probe is mandatory: a document that declares the umh stage without `umh.delivery` refuses
+   the stage (fail closed), and the rig test documents are regenerated. The rule is scoped to the
+   umh block; DirtyFrag remains a coexisting delivery, and both are carried when the image
+   supports both (§5.4).
 2. Channel: `ngroups_max` (0444, 4 bytes), with `cap_last_cap` held as the second-word option.
 3. Probe retry budget K = 3 per carrier attempt, carrier attempts unchanged at 3.
-4. Degraded end state: the entry points at the W1 scratch (reports 0) if the carrier never comes
-   up; the exact pointer is restored through the carrier afterwards and read back.
+4. The entry ends at the W1 scratch on every path (reports 0 for the rest of the boot); no
+   exact-pointer restore is attempted.
