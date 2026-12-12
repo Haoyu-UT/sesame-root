@@ -51,11 +51,11 @@ the private root repo (`external/port/…`); the A16 image facts are from
 | Model-agnostic anchors (12/11) | done (both partial models; `nrp` 16/19) | §5.2.3 |
 | Carrier engine (insert → promotion → oracle) | done on 5.10/6.6; 6.1 passed once on a delivered page (2026-12-13) | §5.2.3 |
 | Leak identity (collisions + filter + gate + two groups) | done as far as statically possible; validated 5.10/6.1/6.6; not a formal proof | §5.2.3 |
-| Miss safety (fail-safe on a wrong leak) | implementation + channel correction 2026-12-12; E1 passed on the diting (20/20, `p̂=1.0`, 2 ms); E1b passed on the POCO compat route (first-write changed 20/20, 2 ms; 6/20 delivered); E2 verified (oracle = the on-page sentinel, carrier oracle reached); E3 forced-miss abort clean; E4: delivered runs + safe fail-closed pass on the POCO, but one compat page-free write panicked (NULL waiter lock, strip-clobber class) — route stability investigation open; E5/E6 pending | §5.4, `kdp-delivery-oracle-plan.md` |
+| Miss safety (fail-safe on a wrong leak) | implementation + channel correction 2026-12-12; E1 passed on the diting (20/20, `p̂=1.0`, 2 ms); E1b passed on the POCO compat route (first-write changed 20/20, 2 ms; 6/20 delivered); E2 verified (oracle = the on-page sentinel, carrier oracle reached); E3 forced-miss abort clean; E4: delivered runs + safe fail-closed pass on the POCO, but one compat page-free write panicked (NULL waiter lock, strip-clobber class) — accepted by the operator 2026-12-13, rate low; E5 passed (diting 5/5 delivered; OnePlus 5/5 landed, 2 delivered, native select route); E6 needs an A16 unit | §5.4, `kdp-delivery-oracle-plan.md` |
 | Slab order-0 fallback | open (boot-state dependent) | §5.2.3 |
 | Allocator receipt / delivery variance | open (6.6 3/4; POCO 6/20 at 10 delivered pages, first-write landing 20/20) | §5.2.3 |
 | POCO full engine on a matched run | passed once behind the gate (delivered attempt → insert/fds/promotion/oracle, 2026-12-13); repeat + miss-retry series running | §5.2.3 |
-| 5.10 regression with the 12/11 anchors | pending | §5.4 |
+| 5.10 regression with the 12/11 anchors | passed 2026-12-12/13: 25/25 first-probe deliveries across the E1 (20) and E5 (5) series on the 12/11 lab anchors | §5.4 |
 | A16 `6.12.23` | unmeasured (image-derived only) | §7 |
 | Product path (UMH trigger/restore/cold nodes/app-uid) | open | §5.4 |
 | Ship gates (profiles, assets, APK, tests, device gate) | pending | §8 |

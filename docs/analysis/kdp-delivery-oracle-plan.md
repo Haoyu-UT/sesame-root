@@ -417,8 +417,21 @@ Required companion changes (product path, staged with the probe):
   cuts the per-boot exposure on the foreign path but does not remove that first write's risk.
   Open: characterize the rate/class. The POCO carries pstore/ramoops —
   `/sys/fs/pstore/console-ramoops-0` (root) held this trace.
-- **E5 — regressions.** The diting 5.10 (select route, `.cfi_jt`) and OnePlus 6.6 (compat route)
-  with the probe enabled, one series each.
+- **E5 — regressions.** The diting 5.10 (select route, `.cfi_jt`) and OnePlus 6.6 (its profiles
+  carry `select_stack.compat = null`, so the probe path is the native select route; the compat
+  carrier is covered by the POCO series) with the probe enabled, one series each.
+
+  **Run record — diting (2026-12-13).** 5 fresh boots, select route with `.cfi_jt`,
+  `ghostlock13`: all 5 delivered on the first probe write (page watch `hits=2`,
+  `sentinel == seen`), then the redirect and the probe-stop park; no reset.
+
+  **Run record — OnePlus 13T 6.6.66 (2026-12-13).** 5 fresh boots, root via `timer-run.sh`,
+  `ghostlock13`. The lab profile and the store golden both set `select_stack.compat = null`, so
+  `carrier_requested()` is false and this probe path is the **native select route**; the compat
+  carrier is covered by the POCO series instead. The first probe write landed on all 5 boots:
+  2 delivered (watch `hits=2`, `sentinel == seen`) and 3 `landed/foreign` (one write, then the
+  redirect and the park). Prepares were slow (1–3 attempts; 221 s worst) and the reclaim missed
+  the page on the foreign boots; no reset.
 - **E6 — A16.** Extraction on the 6.12.23 image (done for the entry, §4); the live-entry question is
   settled by the absence of `sysctl_dup_table`; the device gate stays open (unmeasured, as the
   stage itself is).
