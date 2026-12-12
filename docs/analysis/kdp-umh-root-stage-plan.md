@@ -8,8 +8,10 @@ contract, new handoff).
 6.6; the POCO delivery is byte-verified, and the 6.1 engine on a valid delivery is the next gate.
 Family differences are carried as profile facts, not version gates. The product is gated by
 **miss safety** (a delivery miss panics in the stage's own `/proc/misc` gate), a **verifiable leak
-identity** (the scan can pick a false mm; `collisions=10` measured 6/6 on the POCO, and the scan now
-filters structurally impossible candidates and fails closed) and the
+identity** (the scan can pick a false mm; the scan now filters structurally impossible candidates,
+fails closed on an implausible leak, and requires two independent collision groups —
+`collisions=10` measured 6/6 on the POCO, and the two-group find is validated on 5.10/6.1/6.6) and
+the
 **SLUB order-0 fallback** (a leaked order-0 slab cannot be delivered by the order-3 vehicle).
 §0 carries the current shape and the ordered next experiments; §5.4 keeps the per-item detail. The
 page-free host write remains refuted (its collateral lands in read-only text); the carrier is the
@@ -33,8 +35,28 @@ the private root repo (`external/port/…`); the A16 image facts are from
 - The carrier engine works on 5.10 and 6.6 (insert → open C → promote D → open D → get-enable →
   oracle). POCO delivery is byte-verified: the reclaimed page holds the carrier (`%llx\n` at
   +0x800, the selected `.cfi_jt` fops entries, C.minor 223, C.fops = page+0x820).
+- The leak identity is as strong as a no-kernel-read design allows: an object-geometry filter, a
+  fail-closed gate, `collisions=10`, and two independent collision groups; validated at each rig's
+  own count (5.10 5/3 + 15/3, 6.1 9–15/9 + 6–15/3, 6.6 6/3 + 10/3).
 - Family differences are profile facts: order/objects/`min_partial`, the partial-list model, the
   carrier/fops offsets, the route, the waiter layout, the slide offsets, the cold nodes.
+
+**Progress tracker (2026-12-12).**
+
+| workstream | state | evidence |
+|---|---|---|
+| Delivery groom/drain/reclaim | done on 5.10/6.1/6.6; POCO byte-verified | §5.2.3 |
+| Model-agnostic anchors (12/11) | done (both partial models; `nrp` 16/19) | §5.2.3 |
+| Carrier engine (insert → promotion → oracle) | done on 5.10/6.6; 6.1 on a valid delivery pending | §5.2.3 |
+| Leak identity (collisions + filter + gate + two groups) | done as far as statically possible; validated 5.10/6.1/6.6; not a formal proof | §5.2.3 |
+| Miss safety (fail-safe on a wrong leak) | **open — product-blocking** | §5.4 |
+| Slab order-0 fallback | open (boot-state dependent) | §5.2.3 |
+| Allocator receipt / delivery variance | open (6.6 3/4; POCO 1/4 at 10) | §5.2.3 |
+| POCO full engine on a matched run | pending (one wrong-leak attempt → panic) | §5.2.3 |
+| 5.10 regression with the 12/11 anchors | pending | §5.4 |
+| A16 `6.12.23` | unmeasured (image-derived only) | §7 |
+| Product path (UMH trigger/restore/cold nodes/app-uid) | open | §5.4 |
+| Ship gates (profiles, assets, APK, tests, device gate) | pending | §8 |
 
 **Product shape.** One profile per image (symbols, struct facts, heap stride + scan collisions,
 route, carrier facts, slide offsets, phys load/offset, KDP flags) and one runtime pipeline:
@@ -874,8 +896,9 @@ system-wide hot probe on the exploit run (known to reset the box).
   slab order) so a structurally impossible false match cannot stop the sweep, (b) requires a
   **second independent collision group** (a different futex bucket) before a candidate matches,
   and (c) fails the prepare closed when the final leak is implausible or either group is short.
-  Carry `collisions=10` and validate the two-group find on diting/OnePlus; it is a strong
-  statistical check, still not a formal proof.
+  Validated: the two-group find matched at each rig's own count — 5.10 (5/3 + 15/3), 6.1
+  (9–15/9 + 6–15/3), 6.6 (6/3 + 10/3). Carry `collisions=10`; it is a strong statistical check,
+  still not a formal proof.
 - **Order-0 slab fallback.** SLUB's `allocate_slab()` drops to `s->min` (order 0, 4 objects) under
   pressure/fragmentation, and an order-0 slab cannot be delivered by the order-3 vehicle
   (measured; boot-state dependent). Decide: avoid/seed order-3 slabs, detect the fallback, or an
