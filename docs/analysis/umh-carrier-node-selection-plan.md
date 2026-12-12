@@ -64,7 +64,7 @@ The app's generation/validation flow gains a carrier-node step:
 ### 3.2 Storage and run-time validation (operator decision, 2026-12-13)
 
 - The selection is keyed by the **device name (codename)**, the same way the profile's other
-  per-device fields are — in the resolved document under `devices.<codename>.carrier_nodes`, and in
+  per-device fields are — in the resolved document under `devices.<codename>.umh_carrier_nodes`, and in
   app data keyed by the same codename. No ROM fingerprint, node-set hash or stale-selection
   machinery.
 - Only the **paths** are stored. Minors are never persisted; the engine reads them at run time.
@@ -80,12 +80,12 @@ The app writes the validated pair into the resolved document for the current dev
 ```hocon
 devices {
   <codename> {
-    carrier_nodes = ["/dev/metis", "/dev/migt"]   # optional; two paths, distinct runtime minors
+    umh_carrier_nodes = ["/dev/metis", "/dev/migt"]   # optional; two paths, distinct runtime minors
   }
 }
 ```
 
-Wire JSON: `devices.<codename>.carrier_nodes = [string, string]` (schema 3, additive). The native
+Wire JSON: `devices.<codename>.umh_carrier_nodes = [string, string]` (schema 3, additive). The native
 reads it for the current device and applies the §3.2 validation. `GHOSTLOCK_LAB_CARRIER_NODES`
 keeps priority for lab runs; there is no compiled default.
 
