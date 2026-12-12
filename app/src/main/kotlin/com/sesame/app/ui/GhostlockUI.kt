@@ -219,6 +219,7 @@ internal fun GhostlockApp(
                 GhostlockDialog(state = session, overlay = overlay, actions = overlayActions)
                 RunLogPickerDialog(report = report, actions = reportActions)
                 StridePickerDialog(overlay = overlay, actions = overlayActions)
+                CarrierNodesPickerDialog(overlay = overlay, actions = overlayActions)
                 GhostlockExecutionSheet(state = session, report = report, actions = reportActions)
             }
         }
@@ -1278,6 +1279,95 @@ private fun StridePickerDialog(
                     style = MiuixTheme.textStyles.body2,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+        },
+    )
+}
+
+@Composable
+private fun CarrierNodesPickerDialog(overlay: OverlayState, actions: OverlayActions) {
+    val picker = overlay.carrierNodesPicker ?: return
+    val selected = picker.nodes.count { it.selected }
+    OverlayDialog(
+        show = true,
+        title = stringResource(R.string.carrier_nodes_title),
+        summary = stringResource(R.string.carrier_nodes_subtitle, picker.device),
+        onDismissRequest = actions::onCarrierNodesDismiss,
+        content = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = stringResource(R.string.carrier_nodes_hidden_note),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Spacer(Modifier.height(8.dp))
+                if (picker.nodes.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.carrier_nodes_empty),
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        picker.nodes.forEach { node ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = node.openable) {
+                                        actions.onCarrierNodeToggle(node.path)
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = node.path,
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = if (node.openable) {
+                                            MiuixTheme.colorScheme.onSurface
+                                        } else {
+                                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        },
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            R.string.carrier_nodes_detail,
+                                            node.minor,
+                                            node.mode,
+                                        ),
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                }
+                                if (node.selected) {
+                                    Text(
+                                        text = stringResource(R.string.carrier_nodes_selected_mark),
+                                        color = MiuixTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.carrier_nodes_selected, selected),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    text = stringResource(R.string.carrier_nodes_save),
+                    enabled = selected == 2,
+                    onClick = actions::onCarrierNodesSave,
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
