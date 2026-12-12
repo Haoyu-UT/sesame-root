@@ -445,6 +445,54 @@ class ProfileResolverTest {
         assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(kdp))
     }
 
+    private fun umhBlock(withDelivery: Boolean): ValueMap = valueMapOf(
+        "text_base_delta" to 0L,
+        "exec_work" to 1L,
+        "work_func" to 24L,
+        "subprocess_info" to valueMapOf(
+            "work" to 0L, "complete" to 48L, "path" to 56L, "argv" to 64L,
+            "envp" to 72L, "wait" to 80L, "init" to 88L, "cleanup" to 96L,
+            "data" to 104L,
+        ),
+        "completion" to valueMapOf("done" to 0L, "wait" to 8L, "task_list" to 16L),
+        "carrier" to valueMapOf(
+            "misc_list" to 1L, "uinput_misc" to 2L, "simple_attr_write" to 3L,
+            "simple_attr_read" to 4L, "debugfs_u64_set" to 5L,
+            "debugfs_u64_get" to 6L, "default_llseek" to 7L,
+            "miscdevice_minor" to 0L, "miscdevice_fops" to 16L,
+            "miscdevice_list" to 24L, "simple_attr_set" to 8L,
+            "simple_attr_data" to 64L, "simple_attr_fmt" to 72L,
+            "simple_attr_mutex" to 80L, "fops_owner" to 0L,
+            "fops_llseek" to 8L, "fops_read" to 16L, "fops_write" to 24L,
+        ),
+        "delivery" to if (withDelivery) {
+            valueMapOf("entry_data" to 1L, "value" to 2L)
+        } else {
+            null
+        },
+    )
+
+    @Test
+    fun `a kdp document with the complete stage offers both deliveries`() {
+        val complete = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            put("umh", umhBlock(withDelivery = true))
+        }
+        assertTrue(ProfileResolver.umhStageComplete(complete))
+        assertEquals(
+            listOf("dirtyfrag", "ghostlock"),
+            ProfileResolver.pipelineOrder(complete),
+        )
+        /* The delivery probe is mandatory inside the umh block: a hollow
+         * stage keeps the KDP refusal. */
+        val hollow = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            put("umh", umhBlock(withDelivery = false))
+        }
+        assertFalse(ProfileResolver.umhStageComplete(hollow))
+        assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(hollow))
+    }
+
     @Test
     fun `the anchor scratch must leave the collateral window inside the anchor`() {
         fun withScratch(scratch: String) = document().apply {
