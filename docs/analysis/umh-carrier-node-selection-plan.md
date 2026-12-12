@@ -144,7 +144,27 @@ not; GhostLock only for a document that carries a pair, never from image-only ex
    `write-miss` and the redirect then hit the known compat page-free write panic (comm
    `ghostlock32`, `_raw_spin_trylock` ← `rt_mutex_adjust_prio_chain+0x130` — the class the
    operator accepted on 2026-12-13). The correct pool-delivery profile plus the pair is restored.
-   OnePlus pending.
+
+   **Delivered insert + oracle, one per rig (2026-12-13, `GHOSTLOCK_LAB_STOP_AT=oracle`,
+   `GHOSTLOCK_LAB_CARRIER_TRACE=1`).** No `GHOSTLOCK_LAB_CARRIER_NODES` in any of the three
+   environments — the pair came from `devices.<id>.umh_carrier_nodes` only:
+   - diting: `carrier node=/dev/metis minor=124 second=/dev/migt minor=123`, probe 1/3
+     `delivered` (sentinel 0xa2f5ec6d), head gate ok, get-enable ok, `oracle done
+     got=0x9e3779b97f4a7c15` (the marker).
+   - POCO: `carrier node=/dev/ashmem_ignore_unset_prot_exec minor=122 second=/dev/ashmem_ignore_unset_prot_read minor=123`
+     (both read back 2 bytes), probe 1/3 `delivered` (0x7824ce5a), oracle marker exact.
+   - OnePlus: `carrier node=/dev/gunyah minor=124 second=/dev/oplus_consumer_ir minor=114`,
+     probe 1/3 `delivered` (0x8aea81d8), oracle marker exact. The perf-vote slide was exact on
+     this boot (`0x29eb200000`, kallsyms agreed), so the lab slide lever had nothing to correct.
+
+   The diting also shows the minors are a **runtime** fact: `/dev/migt` was minor 122 in the
+   first boot's run and 123 in the next, and the stage read both from the open nodes. One
+   measurement trap cost a run and is worth remembering: the stage leaves the delivery entry
+   redirected at the W1 scratch word, which reads 0, so a second run in the *same boot* starts
+   with `before=0`; a landed write into a foreign page (also 0 at the probe offset) then reads
+   unchanged and is reported `write-miss`. The OnePlus pair probe was rerun after a reboot to
+   restore the entry before its verdict was trusted; delivered sentinels remain unambiguous in
+   any case.
 3. **Engine fail-closed gate**: a missing/unopenable/non-major-10/duplicate-minor pair refuses the
    stage before any route; no compiled fallback.
 4. **App-path run** on a lab rig: the profile overlay + the app's resolved pipeline, as the app uid
