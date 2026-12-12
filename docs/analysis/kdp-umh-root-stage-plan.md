@@ -7,7 +7,8 @@ contract, new handoff).
 (OnePlus 13T, including the CN ROM) and 6.1.138 (POCO), and the carrier engine works on 5.10 and
 6.6; the POCO delivery is byte-verified, and the 6.1 engine on a valid delivery is the next gate.
 Family differences are carried as profile facts, not version gates. The product is gated by
-**miss safety** (a delivery miss panics in the stage's own `/proc/misc` gate), a **verifiable leak
+**miss safety** (a delivery miss panics in the stage's own `/proc/misc` gate; the fail-safe design is
+`docs/analysis/kdp-delivery-oracle-plan.md`), a **verifiable leak
 identity** (the scan can pick a false mm; the scan now filters structurally impossible candidates,
 fails closed on an implausible leak, and requires two independent collision groups —
 `collisions=10` measured 6/6 on the POCO, and the two-group find is validated on 5.10/6.1/6.6) and
@@ -75,8 +76,11 @@ trigger → restore/disarm.
 | app-uid path | all measurements ran as root | an app-uid (post-W1) delivery run |
 
 **Next experiments, in order.** (1) Miss safety — product-blocking: a safe failure for a
-plausible-but-wrong leak (a delivery oracle that does not dereference the fake node, or a host
-that validates before dereferencing). (2) Order-0 fallback rate and handling. (3) Delivery
+plausible-but-wrong leak. **Design ready (2026-12-12, pending approval):**
+`docs/analysis/kdp-delivery-oracle-plan.md` — a `proc_dointvec` sysctl entry's `data` pointer is
+redirected with a page-free value write at the candidate page, and the read returns one inline
+32-bit sentinel word; every failure mode is a safe false negative. (2) Order-0 fallback rate and
+handling. (2) Order-0 fallback rate and handling. (3) Delivery
 rate/variance per rig. (4) POCO full engine on a matched run. (5) 5.10 regression with the 12/11
 anchors. (6) A16 `6.12.23` profile and device gates. (7) Product path: UMH trigger/helper marker,
 restore values, cold app-openable nodes, app-uid, ship gates. (Leak identity: the two-group find
@@ -889,7 +893,11 @@ system-wide hot probe on the exploit run (known to reset the box).
 - **Miss safety (product-blocking).** A delivery miss still links the planned C, and the stage's
   own `/proc/misc` head-gate read then walks the foreign page and panics (data abort in `string()`
   via `misc_seq_show`; measured on the POCO). Need a fail-safe gate before the insert — a delivery
-  oracle that does not dereference the fake node, or a leak/order/delivery check.
+  oracle that does not dereference the fake node. **Design ready (2026-12-12, pending approval):**
+  `docs/analysis/kdp-delivery-oracle-plan.md` — point a read-only `proc_dointvec` sysctl entry's
+  `data` at the candidate page (`ngroups_max`, 0444), read the file for a per-attempt 32-bit
+  sentinel, and never insert on a miss. The read is one inline int load; the write is W1's proven
+  page-free shape. Lab gates E0–E6 are in that document.
 - **Leak identity.** The kernelsnitch scan accepts the first candidate on `collisions − 1` hash
   equalities with no second check: ~half the POCO runs at 4 were wrong; 4/4 at 6 and 6/6 at 10.
   The scan now (a) filters candidates that cannot be mm objects (stride-aligned inside a supported

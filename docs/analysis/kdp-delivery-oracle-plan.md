@@ -1,0 +1,300 @@
+# KDP delivery probe — a fail-safe delivery oracle before the carrier insert
+
+Level: **L** (attack-critical path, profile/wire addition, stage protocol change). Approval is
+required before any code; this document is the design.
+
+**Status (2026-12-12):** design only. Closes the product-blocking *miss safety* item of
+`kdp-umh-root-stage-plan.md` §5.4 if the lab gates below pass. The mechanism reuses only write
+shapes already proven on devices; the one new mechanic is a page-free write whose 64-bit value is
+a leaked page address.
+
+## 1. Problem
+
+A delivery miss is currently fatal. After `prepare_good_kernel_page()` returns `base`, the stage
+frees and re-sends the block, then the parked insert writes `misc_list.next = &C.list` into `.data`.
+The store does **not** depend on the page being ours (measured on the POCO 2026-12-11: the insert
+linked the planned C on a page the send never filled). The engine's own head-gate read of
+`/proc/misc` then walks to C and dereferences `C.name` from a foreign page: data abort in
+`string+0xc8` ← `vsnprintf` ← `seq_printf` ← `misc_seq_show` ← `seq_read_iter` ← `vfs_read`.
+Three independent miss classes feed it: a wrong leak identity, the SLUB order-0 fallback, and an
+allocator-receipt miss. The leak-identity hardening (collisions, geometry filter, fail-closed gate,
+two groups) lowers the rate but cannot make the residual safe — a plausible-but-wrong leak passes
+every structural check.
+
+What is needed is a *delivery oracle*: a userspace-observable test of "does the page at `base`
+contain the payload we sent?", executed **before** anything links or dereferences C, and safe on any
+page content. Such a test cannot use the carrier (opening it dereferences `fops`), cannot use
+`/proc/misc` (dereferences `name`), and cannot read kernel memory (no unprivileged AAR exists on
+KDP images — the premise of the whole design).
+
+## 2. Alternatives examined and rejected
+
+- **`/proc/misc` head gate.** The read itself is the ride: `misc_seq_show` prints `p->name`, a
+  pointer taken from the page. Safe only on a page already known to be ours. Keep it as the
+  post-insert sanity check it is today; it is not an oracle.
+- **`/proc/devices` list oracle (fake `blk_major_name` / `char_device_struct`).** The show functions
+  print an inline `name[]`, so a fake node gives a safe 64-byte page read **provided** the node's
+  `next` field is zero and its `major` matches the queried offset. Both require exact 8-byte zero
+  stores into the page before the walk. The page-free zero write is the leaf shape
+  (`{pc = target - 8, right = 0, left = 0}`), whose *landing cannot be verified* from userspace. A
+  missed zero write on a foreign page leaves a garbage `next`, which the walk then follows into a
+  garbage address — the same panic, later. Rejected: it moves the unverified write into the
+  safety-critical path.
+- **Hardware watchpoint on the payload word.** `hw_breakpoint_parse()` returns `EPERM` for kernel
+  addresses without `CAP_SYS_ADMIN`; arm64 refuses per-task kernel breakpoints. Root-only lab
+  instrument (measured 2026-12-02).
+- **Deterministic delivery (fix the allocator receipt).** Worth doing separately (§9 of the main
+  plan), but it cannot make a residual miss safe, and the receipt variance is not yet understood
+  well enough to be the product's only defence.
+- **A syscall that compares a kernel pointer's inline field and fails closed.** No suitable single
+  pointer consumer was found (see §3.1 for the one that works, reached through a table entry).
+
+## 3. Mechanism
+
+One sentence: **temporarily point a read-only sysctl's `data` pointer at the candidate page, read
+the sysctl, and compare a 32-bit sentinel we wrote into the payload.** The sysctl handler then
+performs exactly one inline 4-byte load from the page and formats it to userspace; no kernel
+pointer is taken from the page.
+
+### 3.1 The read channel: a sysctl entry's `data` pointer
+
+`/proc/sys/kernel/ngroups_max` is a `ctl_table` entry in `kern_table[]` with
+`{ .data = &ngroups_max, .maxlen = 4, .mode = 0444, .proc_handler = proc_dointvec }`. The proc
+inode stores the *entry pointer* (`PROC_I(inode)->sysctl_entry`, set in `proc_sys_make_inode`);
+`proc_sys_call_handler()` calls `table->proc_handler(table, ...)` with that live entry, and
+`proc_dointvec` reads `*(int *)table->data` at call time
+(`fs/proc/proc_sysctl.c:550`, `:568` on 5.10; the same shape on 6.1/6.6/6.12). `kern_table[]` is a
+non-const `static struct ctl_table` array — writable `.data` — and `__register_sysctl_table()` uses
+the caller's table in place: the header and the `ctl_node` array are allocated, the entries are not
+copied (`fs/proc/proc_sysctl.c:1360` on 6.6; no `sysctl_dup_table` symbol exists on 6.6 or 6.12).
+
+So writing one 8-byte value at `&entry.data` changes where the next read of that file reads from:
+
+- **Reading** `/proc/sys/kernel/ngroups_max` then returns the 4 bytes at the pointer, as a signed
+  decimal string. The read path takes no pointer from the page and has no loop: one aligned load,
+  `sprintf`, `copy_to_user`. Safe on any mapped direct-map page, whatever its content.
+- **Mode 0444** means there is no write path at all: nobody can make the kernel write through the
+  redirected pointer. The only residual use of the field is the read.
+- `sysctl_perm()` checks `table->mode` (unchanged 0444), so the read is permitted to any uid; the
+  SELinux label is `u:object_r:proc:s0` and the stage runs after W1 (permissive). Measured on all
+  three rigs: `/proc/sys/kernel/ngroups_max` = `65536`, mode `-r--r--r--`.
+- The file is not on any hot path; concurrent readers see a transient value and nothing more.
+
+`ngroups_max` is chosen because it is an `int`-valued, read-only entry present on every sampled
+family at a table position the extractor can locate and validate (§4). `cap_last_cap` (also 0444,
+also `proc_dointvec`) is a drop-in second channel if a second independent word is wanted.
+
+### 3.2 The write: a page-free value write carrying a page address
+
+The entry's `data` field is written with the existing route write, in the **page-free pointer
+shape** — the exact shape W1 has used on devices since 2026-12-11, with one difference: the value
+is a runtime page address instead of the profile's W1 scratch alias.
+
+- `WriteRequest::make_value(target, value)` selects `preserve_child = true`,
+  `WriteMode::Value` (`src/core/memory/payload_builder.h:38-42`).
+- With `page_free_run()` true (profile route is page-free capable, `select_stack` lock anchor and
+  W1 scratch stated), `attack_write()` takes the page-free branch and calls
+  `prepare_page_free_context()` (`src/core/session/backend/cve_2026_43499_backend.cpp:2016-2038`),
+  which derives the layout with no page: `right = request.value`, `left = target`,
+  `parent = target - 8` (`src/core/memory/payload_builder.cpp:92-113`).
+- The stamp is `waiter_tree_stamp()` → `{pc = value, right = 0, left = target}`
+  (`src/core/memory/payload_builder.h:104-110`). The route's `[7]` erase of the stack waiter's tree
+  entry takes the one-child arm: `tmp->__rb_parent_color = pc` stores `value` at `target`, then
+  `__rb_change_child(node, tmp, __rb_parent(pc), root)` writes `target` at `(value & ~3) + 8` and
+  reads `(value & ~3) + 0x10`. `rebalance` is NULL for this arm, so no colour fix-up runs.
+- Every address that arm touches is supplied by us and mapped: `target` is the direct-map alias of
+  the sysctl entry's `data` field (`.data`, writable); `value = base + kDeliveryProbeOff` is inside
+  the candidate slab (direct map, writable — the same property W1 relies on for
+  `scratch_alias + 0x100`). The collateral write lands at `value + 8`, i.e. inside the candidate
+  page; the collateral read at `value + 0x10`, also inside the page. Nothing is taken from the
+  page.
+
+The carrier insert already needs a page-derived value; the stage forces the *page route* for it.
+The probe needs the same kind of value but **must not** use the page route: the probe runs before
+delivery is known, so it must not read the page's fake lock. The page-free shape is the one that
+does not.
+
+### 3.3 Sequence (inside one carrier attempt, after `prepare_good_kernel_page`)
+
+1. Snapshot the prepared page's `heap.current` fields (`base`, `last_mm_struct`, `fake_lock`,
+   `fake_w0`, `fake_task`, `fake_parent`, `fake_right`, `fake_left`, `fake_fops`, `state`);
+   the reclaim fds are not touched.
+2. For `k = 1..K` (K = 3 proposed):
+   a. `attack_write(make_value(alias(entry_data), base + kDeliveryProbeOff), "delivery probe")`
+      — page-free; the request carries the *sentinel offset* as `value`.
+   b. Read `/proc/sys/kernel/ngroups_max` (open/read/close). Parse the signed decimal and compare
+      its bits with this attempt's random 32-bit sentinel.
+   c. On a match: **delivered** → break.
+3. Restore the `heap.current` snapshot.
+4. If delivered: proceed exactly as today (the parked page-route insert, the head gate, the fds,
+   the oracle).
+5. If not delivered after K: point the entry at the W1 scratch (one more page-free value write,
+   `value = scratch_alias + 0x100`, the *identical* write W1 performs), discard the prepared page,
+   and continue to the next attempt. When attempts are exhausted the stage fails closed — with no
+   insert and no dereference of C.
+6. After the carrier is up (any later point in the stage): restore the entry exactly with the
+   carrier's own 8-byte write — `carrier_write(fdC, fdD, alias(entry_data), text_base +
+   ngroups_max_off)` — and verify by reading the file again (it must print the value recorded
+   before the probe, 65536 on the sampled rigs). The carrier write has no collateral.
+
+The sentinel is generated per attempt (32 random bits, refused if it equals the value the file
+prints before the probe) and written into the delivered-page payload at `kDeliveryProbeOff` by
+`prepare_skb_payload()` through a new `CarrierPagePlan` field, next to the carrier objects.
+
+### 3.4 Why this is fail-safe
+
+| event | kernel touch of the page | outcome |
+|---|---|---|
+| write misses (route race lost) | none | the file prints its real value; verdict "not delivered"; safe false negative |
+| page is foreign | one 4-byte load at `base+0x980` (mapped direct map) | verdict "not delivered" unless the 4 bytes equal the sentinel (2^-32) |
+| page is delivered | same 4-byte load | sentinel; verdict "delivered" |
+| concurrent sysctl reader | same 4-byte load | reads the same value; no write path exists (0444) |
+| page freed between probe and insert | none | the page is held by the reclaim socket; if it ever is freed later, the file still performs only a 4-byte load from the direct map |
+
+The only nonzero false-positive term is a foreign page whose 4 bytes at that exact offset equal a
+random 32-bit constant generated for that attempt: ~2^-32, and lower in practice because a stale
+payload from a previous attempt carries a different sentinel. The page offset and the per-attempt
+random value are both required to match.
+
+False *negatives* are the common case when the write misses; they cost one attempt, and K retries
+convert the write's landing rate `p` into `1 - (1-p)^K` per attempt. The two writes the probe uses
+are the W1-proven shape, whose landing behaviour is already characterised for W1 on all rigs; E1
+measures it directly for the page value.
+
+## 4. Family facts and measured entry addresses
+
+`struct ctl_table` layouts: `data` is at +8 on every family; `proc_handler` at +0x20 on 5.10/6.1/6.6
+and +0x18 on 6.12; `sizeof` 0x40 except 6.12 (0x38). 6.1/6.6/6.12 sizes and offsets were read from
+the image's own BTF; 5.10 has no BTF and uses the compiled 5.10 layout (validated by the entry
+match below).
+
+The extractor already recovers `kern_table`, `ngroups_max`, and `proc_dointvec` for these images.
+The entry is located by walking `kern_table[]` at the family stride and requiring all of:
+`data == &ngroups_max`, `procname == "ngroups_max"`, `maxlen == 4`, `mode == 0444`,
+`handler == proc_dointvec` (or `proc_dointvec.cfi_jt` on 5.10). Measured:
+
+| image | `kern_table` | stride | entry # | `&entry.data` | `ngroups_max` | handler |
+|---|---|---|---|---|---|---|
+| 5.10.236 diting | +0x27ad210 | 0x40 | 50 | +0x27ade98 | +0x27af5c8 | `proc_dointvec.cfi_jt` +0x1829068 |
+| 6.1.138 duchamp (g44bda9e8f6e9) | +0x1fff4a8 | 0x40 | 18 | +0x1fff930 | +0x104d788 | `proc_dointvec` +0xbb1f0 |
+| 6.6.66 OnePlus 13T | +0x20de5c8 | 0x40 | 17 | +0x20dea10 | +0x109fda8 | `proc_dointvec` +0xbae90 |
+| 6.12.23 A16 (abA165MUBS6CYL1) | +0x2510918 | 0x38 | 17 | +0x2510cd8 | +0x1242fd0 | `proc_dointvec` +0xe2024 |
+
+Device-side confirmation (2026-12-12, all three rigs): `/proc/sys/kernel/ngroups_max` =
+`65536`, `-r--r--r--`, `u:object_r:proc:s0`. `bootloader_type` and the other arch-gated 0444
+int entries do not exist on arm64; `ngroups_max` and `cap_last_cap` do.
+
+## 5. Profile and wire
+
+### 5.1 Keys
+
+Add an optional `delivery` block inside the existing `umh` block (document schema 3, additive):
+
+```hocon
+umh {
+  delivery {
+    entry_data = 0x...   # image offset of &kern_table[i].data (the write target)
+    value      = 0x...   # image offset of ngroups_max (the exact restore value)
+  }
+}
+```
+
+Wire JSON: `umh.delivery = { "entry_data": <int>, "value": <int> }`.
+
+### 5.2 Extractor derivation (fail closed)
+
+`tools/extract_rs/src/umh.rs` gains the derivation described in §4, using the image's BTF for the
+struct size/handler offset and falling back to the 5.10 layout when BTF is absent. Any failed
+validation (symbol missing, no entry matches all five predicates, a handler mismatch, a table
+stride inconsistency) omits `delivery` — it never guesses.
+
+### 5.3 Native loading and policy
+
+`profile/model.h`: add `UmhDeliveryFacts { std::optional<uint64_t> entry_data, value; }` to
+`UmhFacts`, decode it in `profile/json_profile.cpp` (and the HOCON reader), and extend
+`has_umh()`/`has_carrier()` to require the block. **A profile without the delivery block refuses
+the KDP stage** — the probe is mandatory, not a silent downgrade to the unsafe insert. This
+intentionally invalidates the existing rig test documents until they are regenerated with the new
+extractor; the bundled assets carry no `umh` block today, so no shipped profile is affected.
+
+## 6. Stage integration
+
+- Placement: in `run_carrier`'s attempt loop, immediately after
+  `prepare_good_kernel_page()` succeeds and before `arm_page_route()`/the parked insert
+  (`cve_2026_43499_backend.cpp:1021-1080`).
+- The probe's writes must be page-free: the stage must not have `arm_page_route()` armed, and
+  `prepare_page_free_context()` must be allowed to run even though a prepared page exists. Hence
+  the `heap.current` snapshot/restore (§3.3 step 1/3); the reclaim fds and the kernel-held page are
+  untouched by the probe.
+- A new helper reads and parses the sysctl file; the sentinel is written into the payload by
+  `prepare_skb_payload()` via two new `CarrierPagePlan` fields (`probe_off` = 0x980,
+  `probe_sentinel`). The carrier fill's zeroed region is extended to +0xA00 so the sentinel's
+  neighbourhood is zeroed (the collateral writes `target` at `base+0x988`; harmless either way).
+- Logging (all outside the route window): one line per probe write with the sentinel, the value
+  read, and the verdict; one line on the interim redirect and one on the exact restore.
+- Lab levers (env-gated, never product): `GHOSTLOCK_LAB_SKIP_DELIVERY_PROBE` (restore the previous
+  behaviour for A/B runs) and `GHOSTLOCK_LAB_FORCE_PROBE_MISS` (exercise the safe abort path).
+
+## 7. Failure modes
+
+| mode | detected? | result |
+|---|---|---|
+| wrong leak identity | probe reads ≠ sentinel (page content is another slab's) | retry attempt |
+| order-0 slab fallback | the payload lands at a 4 KiB base; the sentinel at +0x980 is still inside the page, but the order-3 vehicle cannot have delivered it — probe reads ≠ sentinel | retry attempt |
+| allocator receipt miss | probe reads ≠ sentinel | retry attempt |
+| probe write misses (route race) | file prints the previous value | re-probe up to K, then retry attempt |
+| sentinel collision on a foreign page | 2^-32 per probe; per-attempt random value and a fixed offset required | proceed (residual, documented) |
+| sysctl file unavailable (ENOENT/EACCES) | read fails | stage fails closed, no insert |
+| entry redirect left behind | restore via the carrier + read-back; on failure the entry points at the page (0444, read-only) or at the W1 scratch | harmless wrong readout; logged |
+
+## 8. Lab gates (in order)
+
+- **E0 — host, extractor.** Entry derivation reproduces the §4 table on all four images; a
+  deliberately corrupted table yields a missing `delivery` block. Wire round-trip tests for the new
+  keys; `native-host-tests` extended with the sentinel compare, the sysctl parse, and the page
+  offset mapping.
+- **E1 — diting, lab, root.** Landing rate of the page-free value write, measured with a
+  *verifiable* value: point the entry at the W1 scratch (`value = scratch_alias + 0x100`, the exact
+  W1 write) and read `ngroups_max` (0 = landed, 65536 = missed). N = 20 per boot; report p. Repeat
+  on the POCO's compat route (E1b). Acceptance: `p ≥ 0.8` (K = 3 then gives ≥ 99.2 % per attempt);
+  below that, K or the write shape must be revisited.
+- **E2 — diting/POCO, lab, root.** Oracle vs ground truth on real deliveries: probe a prepared page
+  and, on the same run, read the page at `base+kDeliveryProbeOff` with an absolute kprobe fetch.
+  Require: oracle "delivered" ⇔ the kprobe reads the sentinel; every "miss" leaves the device
+  alive. 4–6 attempts per boot.
+- **E3 — forced-miss safety.** Run the stage with the probe forced to "miss" (lab lever) and with a
+  deliberately foreign base; require a clean abort (no insert, no panic) and the expected log line.
+- **E4 — POCO full engine with the gate.** The product-blocking demonstration: wrong-leak and
+  receipt-miss attempts abort safely; a delivered attempt proceeds through the insert, fds, and the
+  carrier oracle marker. (Today this run panics on a miss.)
+- **E5 — regressions.** The diting 5.10 (select route, `.cfi_jt`) and OnePlus 6.6 (compat route)
+  with the probe enabled, one series each.
+- **E6 — A16.** Extraction on the 6.12.23 image (done for the entry, §4); the live-entry question is
+  settled by the absence of `sysctl_dup_table`; the device gate stays open (unmeasured, as the
+  stage itself is).
+
+## 9. Risks and limits
+
+- **Sentinel width.** 4 bytes, 2^-32 per probe. Accepted for now; `cap_last_cap` at a second page
+  offset is available if E2 suggests otherwise (2^-64, one extra write per probe).
+- **Write landing rate.** The W1 shape's rate is the probe's rate; E1 quantifies it. K retries are
+  the lever; each costs one anchor slot.
+- **Anchor budget.** 128 slots per boot on the sampled profiles. W1 (≤ its attempt count) + 3
+  attempts × (K writes + 1 insert) ≈ 30 slots for a normal run; the allocator already refuses past
+  the budget rather than reusing a slot.
+- **Kernel-state side effect.** The sysctl's reported value is wrong until the carrier restores it;
+  the degraded end state points it at a zeroed reserved `.bss` word. 0444 means no write path
+  exists, so the redirection cannot turn into a stray write.
+- **Per-run constant.** The probe needs the page-free profile (anchor + scratch + capable route),
+  which the KDP stage already requires for W1.
+- **The build's `.cfi_jt` form** (5.10) is a validation detail only; the handler is never called
+  through the entry by us.
+
+## 10. Decisions requested
+
+1. Make the delivery probe mandatory: a KDP profile without `umh.delivery` refuses the stage
+   (fail closed), and the rig test documents are regenerated. Recommended.
+2. Channel: `ngroups_max` (0444, 4 bytes), with `cap_last_cap` held as the second-word option.
+3. Probe retry budget K = 3 per carrier attempt, carrier attempts unchanged at 3.
+4. Degraded end state: the entry points at the W1 scratch (reports 0) if the carrier never comes
+   up; the exact pointer is restored through the carrier afterwards and read back.
