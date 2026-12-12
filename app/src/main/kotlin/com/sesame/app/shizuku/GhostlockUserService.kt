@@ -161,7 +161,12 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                         Thread.sleep(200)
                         tailer.interrupt()
                         tailer.join(1000)
-                        exitCode
+                        val layoutLost = runCatching {
+                            nativeLog.useLines { lines ->
+                                lines.any(RunVerdict::isCarrierLayoutError)
+                            }
+                        }.getOrDefault(false)
+                        RunVerdict.effective(exitCode, layoutLost)
                     }
             }.getOrElse { error ->
                 runCatching { callback.onLog("<s> error: ${error.message}") }
@@ -273,6 +278,60 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         }, "ghostlock-shizuku-timer").start()
     }
 
+    /**
+     * The timer tool's parent is this service (shell uid), so this is the same
+     * environment an `adb shell` probe would read: the CPU online/frequency/
+     * core_ctl shape, this process's cpuset and cgroup, and the pressure
+     * signals.  Logged before the tool starts so the run log (and its export)
+     * carries the scheduler state even when the tool dies or parks.  A path
+     * that does not exist or cannot be read says so; it is never omitted.
+     */
+    private fun logRunEnvironment(callback: IGhostlockCallback) {
+        fun read(path: String): String? = runCatching {
+            val f = File(path)
+            if (f.isFile) f.readText().trim() else null
+        }.getOrNull()
+
+        fun line(label: String, value: String?) =
+            callback.onLog("<e> $label=${value ?: "unreadable"}")
+
+        line("cpu.online", read("/sys/devices/system/cpu/online"))
+        line("cpu.possible", read("/sys/devices/system/cpu/possible"))
+        line("cpu.present", read("/sys/devices/system/cpu/present"))
+        for (cpu in 0 until 8) {
+            val base = "/sys/devices/system/cpu/cpu$cpu"
+            if (!File(base).isDirectory) continue
+            line(
+                "cpu$cpu",
+                "online=${read("$base/online") ?: "-"} " +
+                    "cur_freq=${read("$base/cpufreq/scaling_cur_freq") ?: "-"} " +
+                    "max_freq=${read("$base/cpufreq/cpuinfo_max_freq") ?: "-"}",
+            )
+            val ctl = File("$base/core_ctl")
+            if (ctl.isDirectory) {
+                val values = ctl.listFiles().orEmpty()
+                    .filter { it.isFile }
+                    .sortedBy { it.name }
+                    .joinToString(" ") { f ->
+                        "${f.name}=${runCatching { f.readText().trim() }.getOrDefault("?")}"
+                    }
+                line("cpu$cpu.core_ctl", values.ifEmpty { "empty" })
+            }
+        }
+        val status = read("/proc/self/status")
+        if (status != null) {
+            line(
+                "self.cpus_allowed",
+                Regex("(?m)^Cpus_allowed_list:\\s*(.*)$")
+                    .find(status)?.groupValues?.get(1),
+            )
+        }
+        line("self.cgroup", read("/proc/self/cgroup")?.replace("\n", ";"))
+        line("loadavg", read("/proc/loadavg"))
+        line("psi.cpu", read("/proc/pressure/cpu")?.replace("\n", ";"))
+        line("mtk.ppm", read("/proc/ppm/policy_status")?.replace("\n", ";"))
+    }
+
     private fun runTimerBlocking(
         profileJson: String,
         mode: String,
@@ -287,6 +346,10 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         require(Regex("(?m)^Seccomp:\\s*0$").containsMatchIn(status)) {
             "Shizuku UserService is still seccomp-filtered"
         }
+        /* The tool's parent is this service (shell uid), so this is the same
+         * environment an `adb shell` probe would read.  It goes into the run
+         * log at start, so a failed run still carries the CPU/cgroup state. */
+        logRunEnvironment(callback)
         require(profileJson.isNotBlank()) { "timer profile document is empty" }
         require(mode == "probe" || mode == "fake" || mode == "zero") {
             "unknown timer mode: $mode"
@@ -384,8 +447,19 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             return TimerVerdict.NoVerdict
         }
         /* A parked process is left running on purpose: it is what keeps the
-         * fake cred page (or the failed-plant zombies) alive until reboot. */
-        callback.onLog("<b> timer verdict=$outcome (a parked tool is left running)")
+         * fake cred page (or the failed-plant zombies) alive until reboot.
+         * A hit's note must read as the expected end state, not a fault. */
+        val note = when (outcome) {
+            TimerVerdict.Success ->
+                "success; the parked helper holds the fake cred page until reboot (expected)"
+            TimerVerdict.ParkedFailure ->
+                "failed; the parked helper holds the failed plants until reboot"
+            TimerVerdict.LayoutLost -> "a CPU was paused; nothing was planted"
+            TimerVerdict.NoVerdict -> "no verdict; reboot before retrying"
+            TimerVerdict.NotStarted -> "not started; the boot is unchanged"
+            else -> "the tool exited; reboot before retrying"
+        }
+        callback.onLog("<b> timer verdict=$outcome ($note)")
         return outcome
     }
 

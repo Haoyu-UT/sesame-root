@@ -61,6 +61,21 @@ namespace ghostlock::race {
         return cpu;
     }
 
+    /* The planned path: the allocator chose the CPU, so a refusal is the
+     * attempt's outcome -- the role is never moved to a guessed CPU. */
+    static int32_t pin_exact_planned(int32_t cpu, const char *role) {
+        char mask[128] = "unreadable";
+        cpu_set_t allowed;
+        if (cpu >= 0 && cpu_affinity::read_mask(&allowed))
+            cpu_affinity::format_mask(allowed, mask, sizeof(mask));
+        if (cpu < 0 || !cpu_affinity::pin_current_thread(cpu).exact) {
+            pr_warning("%s pin: planned cpu=%d refused allowed=%s\n", role, cpu, mask);
+            return -1;
+        }
+        pr_info("%s pin verified (planned): cpu=%d allowed=%s\n", role, cpu, mask);
+        return cpu;
+    }
+
     /* The waiter holds the chain futex by the time the later checks run; the
      * abort must release it or the blocked owner never joins. The target
      * unlock is a no-op unless this thread acquired it in the wait. */
@@ -94,7 +109,9 @@ namespace ghostlock::race {
             race->route_done.store(1);
             return nullptr;
         }
-        const int32_t waiter_cpu = pin_role_verified(race->main_cpu, -1, "waiter");
+        const int32_t waiter_cpu = race->driver_cpu >= 0
+                                           ? pin_exact_planned(race->main_cpu, "waiter")
+                                           : pin_role_verified(race->main_cpu, -1, "waiter");
         if (waiter_cpu < 0) {
             race->cpu_error.store(1);
             race->route_status = pin_failure_status();
@@ -178,13 +195,25 @@ namespace ghostlock::race {
     void *owner_thread(void *arg) {
         auto *race = static_cast<PiRace *>(arg);
         support::disable_rseq_for_thread();
+        /* The owner is the driver's lock-taking half: with a plan it must be on
+         * the driver CPU (it inherits it from the main) and it verifies the
+         * pin; without one it stays on the legacy unpinned path. */
+        if (race->driver_cpu >= 0 &&
+            pin_exact_planned(race->driver_cpu, "owner") < 0) {
+            race->cpu_error.store(1);
+            race->route_status = pin_failure_status();
+            race->route_done.store(1);
+            race->owner_stop.store(1);
+            return nullptr;
+        }
         {
             cpu_set_t allowed;
             char mask[128] = "unreadable";
             if (cpu_affinity::read_mask(&allowed))
                 cpu_affinity::format_mask(allowed, mask, sizeof(mask));
-            pr_info("owner thread tid=%ld cpu=%d allowed=%s (unpinned)\n",
-                    static_cast<long>(syscall(SYS_gettid)), sched_getcpu(), mask);
+            pr_info("owner thread tid=%ld cpu=%d allowed=%s (%s)\n",
+                    static_cast<long>(syscall(SYS_gettid)), sched_getcpu(), mask,
+                    race->driver_cpu >= 0 ? "driver" : "unpinned");
         }
         long lock_target = support::futex_op(
             &race->target_futex, FUTEX_LOCK_PI, 0, nullptr, nullptr, 0);
@@ -246,8 +275,10 @@ namespace ghostlock::race {
             race->owner_stop.store(1);
             return nullptr;
         }
-        const int32_t consumer_cpu =
-                pin_role_verified(race->consumer_cpu, waiter_cpu, "consumer");
+        const int32_t consumer_cpu = race->driver_cpu >= 0
+                                             ? pin_exact_planned(race->consumer_cpu, "consumer")
+                                             : pin_role_verified(race->consumer_cpu, waiter_cpu,
+                                                                 "consumer");
         if (consumer_cpu < 0) {
             race->cpu_error.store(1);
             race->consumer_stop.store(1);
@@ -385,7 +416,8 @@ namespace ghostlock::race {
         if (!session::g_exploit_session.race.reset(
             fast_repair ? 5000 : session::g_exploit_session.profile.select_enter_delay_us(),
             config::runtime_config_snapshot().main_cpu,
-            config::runtime_config_snapshot().consumer_cpu)) {
+            config::runtime_config_snapshot().consumer_cpu,
+            config::runtime_config_snapshot().driver_cpu)) {
             support::fail_stop_dirty_race("reset with live PI workers", EBUSY);
         }
         session::g_exploit_session.race.fast_repair.store(fast_repair);

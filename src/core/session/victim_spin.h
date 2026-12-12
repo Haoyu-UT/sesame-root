@@ -30,6 +30,7 @@ namespace ghostlock::session::victim {
         uint32_t go_seq;       /* parent -> child: release sequence */
         uint32_t main_cpu;     /* parent -> child: route pair to stay off */
         uint32_t consumer_cpu;
+        uint32_t driver_cpu;   /* parent -> child: the driver to stay off too */
         uint32_t cpu;          /* child -> parent: the CPU it pinned to, or ~0 */
         uint32_t flags;        /* child -> parent: 1 = pinned, 2 = no off-pair CPU */
         uint32_t slot;

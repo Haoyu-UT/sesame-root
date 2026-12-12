@@ -70,6 +70,12 @@
     <string name="timer_shizuku_not_running_message">Shizuku 已安装但未运行。请在 Shizuku 应用中启动后重试。</string>
     <string name="timer_shizuku_permission_title">请授予 Shizuku 权限</string>
     <string name="timer_shizuku_permission_message">请在 Shizuku 应用中允许本应用后重试。</string>
+    <string name="timer_layout_lost_title">定时器路线未启动</string>
+    <string name="timer_layout_lost_message">可用 CPU 不足。请重启后重试。</string>
+    <string name="timer_notif_layout_text">定时器路线未启动：可用 CPU 不足。请重启后重试。</string>
+    <string name="run_layout_lost_title">路线未启动</string>
+    <string name="run_layout_lost_message">可用 CPU 不足。请重试；仍失败再重启。</string>
+    <string name="run_notif_layout_text">路线未启动：可用 CPU 不足。请重试。</string>
     <string name="parse_lock_title">锁来源 — 请选择</string>
     <string name="parse_lock_page">页面 — 锁在回收页；成功率较低</string>
     <string name="parse_lock_anchor">锚点 — 使用零 .bss 区域；选错会破坏内核数据</string>

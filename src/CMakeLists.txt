@@ -74,6 +74,8 @@ set(SOURCES
         core/session/victim_process.cpp
         core/session/victim_context.cpp
         core/support/native_resource.cpp
+        core/support/cpu_alloc.c
+        core/support/cpu_facts.c
 )
 
 add_executable(src ${SOURCES})

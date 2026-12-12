@@ -496,7 +496,11 @@ namespace ghostlock::support {
             if (getppid() == 1) {
                 _exit(0);
             }
-            kernel::pin_to_core(static_cast<size_t>(config::runtime_config_snapshot().main_cpu));
+            {
+                const auto &cfg = config::runtime_config_snapshot();
+                kernel::pin_to_core(static_cast<size_t>(
+                        cfg.driver_cpu >= 0 ? cfg.driver_cpu : cfg.main_cpu));
+            }
             for (;;) {
                 pause();
             }
@@ -1473,7 +1477,11 @@ namespace ghostlock::support {
             SYSCHK(sendmsg(pcp_shaping_sv[0], &msg, 0));
         }
 
-        kernel::pin_to_core(static_cast<size_t>(config::runtime_config_snapshot().main_cpu));
+        {
+            const auto &cfg = config::runtime_config_snapshot();
+            kernel::pin_to_core(static_cast<size_t>(
+                    cfg.driver_cpu >= 0 ? cfg.driver_cpu : cfg.main_cpu));
+        }
         sched_yield();
         sched_yield();
         sched_yield();

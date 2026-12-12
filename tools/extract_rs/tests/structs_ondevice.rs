@@ -2,8 +2,10 @@
 //!
 //! The diting line has no BTF, so the measured-series `task_struct` block and
 //! the device-verified 236 cred block are the truth. This test proves the
-//! anchors recover exactly those values on every stored 5.10 image; a missing
-//! or different value is a stop, not an accepted candidate.
+//! anchors recover exactly those values on every stored 5.10 image whose
+//! IKCONFIG fingerprint is the measured series; a vendor build outside the
+//! series (the Honor X50) must still close its anchors, but its values are its
+//! own image facts.
 //!
 //! ```text
 //! GHOSTLOCK_IMAGE_DIR=../test-kernels cargo test --test structs_ondevice
@@ -14,6 +16,7 @@ use std::path::{Path, PathBuf};
 use ghostlock_extract::boot::BootImage;
 use ghostlock_extract::derive::{derive_nf_logger_registration, relative_symbols};
 use ghostlock_extract::family;
+use ghostlock_extract::ikconfig;
 use ghostlock_extract::kallsyms;
 use ghostlock_extract::kallsyms_finder;
 use ghostlock_extract::structs;
@@ -115,17 +118,25 @@ fn task_struct_and_cred_anchors_match_the_series() {
             .and_then(|name| name.strip_prefix("Image-"))
             .expect("Image-<release>")
             .to_string();
-        for (name, value) in &expected {
-            match derived.values.get(name).copied() {
-                Some(got) => assert_eq!(
-                    got, *value,
-                    "{release}: {name} derivation disagrees with the measured series"
-                ),
-                /* `atomic_flags` has no stable single anchor; its absence is
-                 * a miss, not a disagreement. Every other field, `seccomp`
-                 * included, must close and match the series. */
-                None if matches!(*name, "task_atomic_flags") => {}
-                None => panic!("{release}: {name} did not close"),
+        /* The measured-series template's scope is the IKCONFIG series. A
+         * vendor build outside it (the Honor X50: task_sched_task_group 800,
+         * not 784) is still expected to close its anchors, but its values are
+         * its own image facts, not template disagreements. */
+        let config = ikconfig::KernelConfig::from_image(&boot.kernel).ok();
+        let series_matched = ikconfig::series_5_10(config.as_ref(), &release).matched();
+        if series_matched {
+            for (name, value) in &expected {
+                match derived.values.get(name).copied() {
+                    Some(got) => assert_eq!(
+                        got, *value,
+                        "{release}: {name} derivation disagrees with the measured series"
+                    ),
+                    /* `atomic_flags` has no stable single anchor; its absence is
+                     * a miss, not a disagreement. Every other field, `seccomp`
+                     * included, must close and match the series. */
+                    None if matches!(*name, "task_atomic_flags") => {}
+                    None => panic!("{release}: {name} did not close"),
+                }
             }
         }
         assert!(
@@ -134,7 +145,7 @@ fn task_struct_and_cred_anchors_match_the_series() {
             derived.values.len()
         );
 
-        let cred = structs::derive_cred_layout_5_10(&boot.kernel, init_cred_off, base)
+        let cred = structs::derive_cred_layout_5_10(&boot.kernel, init_cred_off, base, family::CRED_COPY_SIZE as usize)
             .unwrap_or_else(|| panic!("{release}: cred layout did not close"));
         let family_cred = family::cred_from_image(&boot.kernel, init_cred_off, base)
             .unwrap_or_else(|| panic!("{release}: family cred reference did not close"));

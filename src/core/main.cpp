@@ -211,6 +211,11 @@ int main(int argc, char **argv) {
                 throw FatalError{};
             case runtime::RunCode::Failed:
                 return 1;
+            case runtime::RunCode::LayoutLost:
+                /* The carrier could not be placed: nothing was planted, and a
+                 * same-boot retry is legal (the app shows the retry notice). */
+                pr_error("carrier layout: route could not be placed; nothing planted\n");
+                return 5;
             case runtime::RunCode::Completed:
             case runtime::RunCode::DiagnosticStop:
                 return 0;

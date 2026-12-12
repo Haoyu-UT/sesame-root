@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use regex::Regex;
 
 use crate::derive::{disassemble_symbol, Cred5x, RelSymbols};
-use crate::family::{CRED_COPY_SIZE, KIMAGE_TEXT_BASE};
+use crate::family::KIMAGE_TEXT_BASE;
 
 /// `init_task` is a little over 0x1000 bytes; 0x2000 covers the fields read
 /// here and any padding the linker leaves before the next object.
@@ -467,8 +467,8 @@ pub fn derive_cred_layout_5_10(
     kernel: &[u8],
     init_cred_off: u64,
     image_text_base: u64,
+    size: usize,
 ) -> Option<Cred5x> {
-    let size = CRED_COPY_SIZE as usize;
     let bytes = kernel.get(init_cred_off as usize..init_cred_off as usize + size)?;
 
     /* The caps are five 8-byte slots (`cap_inheritable` through
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn cred_layout_reads_caps_and_refs() {
         let text_base = 0xffff_ffc0_0800_0000u64;
-        let mut bytes = vec![0u8; CRED_COPY_SIZE as usize];
+        let mut bytes = vec![0u8; crate::family::CRED_COPY_SIZE as usize];
         bytes[0..8].copy_from_slice(&4u64.to_le_bytes());
         for offset in [0x30usize, 0x38, 0x40] {
             bytes[offset..offset + 8].copy_from_slice(&CAP_FULL_SET.to_le_bytes());
@@ -647,7 +647,7 @@ mod tests {
         let mut extended = bytes.clone();
         extended.extend_from_slice(&(text_base + 0x4000).to_le_bytes());
         assert_eq!(
-            derive_cred_layout_5_10(&extended, 0, text_base),
+            derive_cred_layout_5_10(&extended, 0, text_base, crate::family::CRED_COPY_SIZE as usize),
             Some(Cred5x {
                 caps_offset: 0x28,
                 caps_count: 5,

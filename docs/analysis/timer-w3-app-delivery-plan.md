@@ -94,7 +94,7 @@ The service, on its own thread:
    tailer-free-of-backpressure relay to `onLog`;
 6. terminates on a **log marker**, not on process exit (the tool parks on both success and several
    failures):
-   - `[+] done; fake cred page held by this process, reboot to clean` → `onComplete(0)`;
+   - `[+] done; fake cred page held by this process until reboot (expected)` → `onComplete(0)`;
    - `[!] ` containing `parking without reap` → `onComplete(2)` (parked failure);
    - the process exiting first → its exit code;
    - a 10-minute watchdog → `onComplete(3)` (still alive, no verdict);

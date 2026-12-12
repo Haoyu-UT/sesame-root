@@ -17,7 +17,8 @@ else
   NDK_CXX := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(API)-clang++
 endif
 
-C_SRCS := core/profile/json.c core/vrko/vrko_tag.c
+C_SRCS := core/profile/json.c core/vrko/vrko_tag.c \
+  core/support/cpu_alloc.c core/support/cpu_facts.c
 
 CXX_SRCS := \
   core/main.cpp \
@@ -90,7 +91,10 @@ COMPAT_BUILD_DIR := $(NATIVE_BUILD_DIR)/compat
 COMPAT_BIN := $(NATIVE_BUILD_DIR)/ghostlock32
 COMPAT_CXX_SRCS := core/compat/carrier_main.cpp \
   core/compat/carrier_engine.cpp
-COMPAT_OBJS := $(patsubst %.cpp,$(COMPAT_BUILD_DIR)/%.o,$(COMPAT_CXX_SRCS))
+COMPAT_C_SRCS := core/support/cpu_alloc.c core/support/cpu_facts.c
+COMPAT_CC ?= $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/$(COMPAT_TRIPLE)-clang
+COMPAT_OBJS := $(patsubst %.cpp,$(COMPAT_BUILD_DIR)/%.o,$(COMPAT_CXX_SRCS)) \
+  $(patsubst %.c,$(COMPAT_BUILD_DIR)/%.o,$(COMPAT_C_SRCS))
 COMPAT_FLAGS := -O2 -flto -Wall -Wextra -Wconversion -Wsign-conversion \
   -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
   -std=c++23 -fno-rtti -fno-exceptions -Icore
@@ -134,8 +138,8 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
-TIMER_HDR := timer/profile_fields.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
+TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h timer/profile_fields.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product
@@ -150,7 +154,7 @@ $(TIMER_BIN): $(TIMER_SRC) $(TIMER_HDR) $(HANDOFF_HDR) Makefile
 	@echo "Using timer compiler: $(TIMER_CC)"
 	@mkdir -p $(dir $@)
 	$(TIMER_CC) -O2 -g -Wall -Wextra -Wno-unused-parameter -static \
-	  -Itimer -Icore -I$(NATIVE_BUILD_DIR) -o $@ $(TIMER_SRC) -lz -pthread
+	  -Icore -I$(NATIVE_BUILD_DIR) -o $@ $(TIMER_SRC) -lz -pthread
 
 dfprobe: $(DFPROBE_BIN)
 
@@ -189,6 +193,10 @@ $(COMPAT_BUILD_DIR)/%.o: %.cpp $(HDRS) Makefile
 	@mkdir -p $(dir $@)
 	$(COMPAT_CXX) $(COMPAT_FLAGS) -c $< -o $@
 
+$(COMPAT_BUILD_DIR)/%.o: %.c $(HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(COMPAT_CC) -O2 -flto -Wall -Wextra -std=gnu11 -Icore -c $< -o $@
+
 .PHONY: cpp-link-probe-test target-constants-test native-resource-test native-host-tests host-attack-dataflow-test lint-tidy
 cpp-link-probe-test: $(HOST_BUILD_DIR)/cpp_link_probe_test
 	$(HOST_BUILD_DIR)/cpp_link_probe_test
@@ -210,7 +218,7 @@ NATIVE_HOST_TESTS := \
   number_parse_test runtime_paths_test runtime_config_test handoff_probe_test victim_context_test \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
-  anchor_align_test cpu_select_test cpu_pin_test
+  anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -322,6 +330,11 @@ $(HOST_BUILD_DIR)/cpu_select_test: core/tests/cpu_select_test.cpp core/session/c
 $(HOST_BUILD_DIR)/cpu_pin_test: core/tests/cpu_pin_test.cpp core/support/cpu_pin.h core/support/cpu_affinity.hpp
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore $< -o $@
+
+$(HOST_BUILD_DIR)/cpu_alloc_test: core/tests/cpu_alloc_test.cpp core/support/cpu_alloc.c core/support/cpu_alloc.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/support/cpu_alloc.c -o $(HOST_BUILD_DIR)/cpu_alloc_test_alloc.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/cpu_alloc_test.cpp $(HOST_BUILD_DIR)/cpu_alloc_test_alloc.o -o $@
 
 $(HOST_BUILD_DIR)/backend_contract_test: core/tests/backend_contract_test.cpp \
   core/route/backend_contract.hpp core/route/backend_policy.hpp core/route/component_catalog.hpp \

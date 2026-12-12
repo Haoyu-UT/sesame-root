@@ -16,6 +16,8 @@
 #include "compat/carrier_engine.h"
 
 #include "support/cpu_affinity.hpp"
+#include "support/cpu_alloc.h"
+#include "support/cpu_facts.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -139,6 +141,9 @@ namespace {
         std::atomic<int> cpu_ready[2];
         std::atomic<int> cpu_go{0};
         std::atomic<int> cpu_retry{0};
+        /* The fail-closed compat placement (support/cpu_alloc.h). -1 means the
+         * pair-test path, which keeps the old per-thread resolve/fallback. */
+        struct cpu_carrier_plan plan {-1, -1, -1};
         uint32_t wait_futex = 0;
         uint32_t target_futex = 0;
         uint32_t chain_futex = 0;
@@ -401,7 +406,19 @@ namespace {
     void *waiter_main(void *arg) {
         auto *engine = static_cast<Engine *>(arg);
         const CarrierCommand &command = *engine->cmd;
-        if (!resolve_cpu(engine, 0, command.waiter_cpu, -1, "waiter")) {
+        if (engine->plan.waiter >= 0) {
+            /* Fail-closed: the allocator chose this CPU; a refusal is the
+             * attempt's outcome, never a fallback to a different CPU. */
+            if (!pin_cpu(static_cast<uint32_t>(engine->plan.waiter))) {
+                log_line("compat-engine: waiter cpu refused; refusing the dance");
+                engine->cpu_error.store(1);
+                engine->consumer_stop.store(1);
+                engine->owner_stop.store(1);
+                return nullptr;
+            }
+            engine->cpu_eff[0].store(engine->plan.waiter);
+            log_value("compat-engine: waiter pinned cpu", engine->plan.waiter);
+        } else if (!resolve_cpu(engine, 0, command.waiter_cpu, -1, "waiter")) {
             engine->cpu_error.store(1);
             engine->consumer_stop.store(1);
             engine->owner_stop.store(1);
@@ -534,6 +551,14 @@ namespace {
     void *owner_main(void *arg) {
         auto *engine = static_cast<Engine *>(arg);
         const CarrierCommand &command = *engine->cmd;
+        if (engine->plan.driver >= 0 &&
+            !pin_cpu(static_cast<uint32_t>(engine->plan.driver))) {
+            log_line("compat-engine: owner cpu refused; refusing the dance");
+            engine->cpu_error.store(1);
+            engine->consumer_stop.store(1);
+            engine->owner_stop.store(1);
+            return nullptr;
+        }
         errno = 0;
         const long locked = futex_op(command, &engine->target_futex,
                                      FUTEX_LOCK_PI, 0, nullptr, nullptr, 0);
@@ -566,6 +591,24 @@ namespace {
     void *consumer_main(void *arg) {
         auto *engine = static_cast<Engine *>(arg);
         const CarrierCommand &command = *engine->cmd;
+        if (engine->plan.consumer >= 0) {
+            if (!pin_cpu(static_cast<uint32_t>(engine->plan.consumer))) {
+                log_line("compat-engine: consumer cpu refused; refusing the dance");
+                engine->cpu_error.store(1);
+                engine->consumer_stop.store(1);
+                engine->owner_stop.store(1);
+                return nullptr;
+            }
+            engine->cpu_eff[1].store(engine->plan.consumer);
+            engine->cpu_ready[1].store(1);
+            log_value("compat-engine: consumer pinned cpu", engine->plan.consumer);
+            while (!engine->cpu_go.load()) {
+                if (engine->cpu_error.load() != 0) return nullptr;
+                relax();
+            }
+        }
+        /* The pair-test path only: the old per-thread resolve/retry. */
+        else {
         /* Serialize on the waiter (the stamp holder): its effective CPU is the
          * one to avoid. Userspace spin only -- a lock here would be a futex
          * syscall on the very stacks the dance depends on. */
@@ -597,6 +640,7 @@ namespace {
             }
             if (engine->cpu_go.load()) break;
             seen_retry = engine->cpu_retry.load();
+        }
         }
         int32_t seen = 0;
         while (!engine->consumer_stop.load()) {
@@ -730,6 +774,60 @@ namespace ghostlock::compat {
         engine.cpu_eff[0].store(-1);
         engine.cpu_eff[1].store(-1);
         result->status = static_cast<uint32_t>(kRouteRetryable);
+
+        /* The shared census + placement (support/cpu_facts.h,
+         * support/cpu_alloc.h): the same 16 exact-pin rounds the timer route
+         * uses, from a 32-bit task so the probes also filter CPUs without
+         * AArch32 EL0. The main (and every thread it creates) then inherits
+         * the driver CPU; the waiter and consumer re-pin to their plan CPUs.
+         * With only two stable CPUs the driver shares the consumer (never the
+         * waiter) and the plan logs it. */
+        {
+            struct cpu_fact facts[CPU_ALLOC_MAX_CPUS];
+            (void) cpu_facts_gather(facts, CPU_ALLOC_MAX_CPUS,
+                                    CPU_FACTS_ALLOWED_PROBE,
+                                    CPU_FACTS_CENSUS_ROUNDS,
+                                    CPU_FACTS_CENSUS_GAP_US);
+            for (int i = 0; i < CPU_ALLOC_MAX_CPUS; i++) {
+                const struct cpu_fact *f = &facts[i];
+                char line[192];
+                const int written = snprintf(
+                    line, sizeof(line),
+                    "compat-engine: cpu%d %s freq=%lu cls=S%d probes=%d refusals=%d "
+                    "ctl=%d/%d/%d/%d/%d/%d%s",
+                    f->cpu, f->allowed ? "allowed" : "denied", f->freq,
+                    cpu_alloc_class(f), f->probes, f->refusals, f->ctl_present,
+                    f->ctl_enable, f->ctl_min, f->ctl_max, f->ctl_active,
+                    f->ctl_need, f->ctl_paused ? " paused" : "");
+                if (written > 0) log_line(line);
+            }
+            struct cpu_carrier_plan cplan;
+            const int layout = cpu_alloc_carrier(facts, CPU_ALLOC_MAX_CPUS, &cplan);
+            if (layout != CPU_ALLOC_OK) {
+                log_value("compat-engine: layout status", layout);
+                log_line("compat-engine: no stable CPU pair; refusing the dance");
+                result->status = static_cast<uint32_t>(kRouteRetryable);
+                result->step = kCarrierStepLayoutLost;
+                result->error_number = EINVAL;
+                result->kernel_disarmed = 0;
+                return;
+            }
+            engine.plan = cplan;
+            log_value("compat-engine: plan waiter cpu", cplan.waiter);
+            log_value("compat-engine: plan consumer cpu", cplan.consumer);
+            log_value("compat-engine: plan driver cpu", cplan.driver);
+            if (cplan.driver == cplan.consumer) {
+                log_line("compat-engine: no third stable cpu; the driver shares the consumer");
+            }
+            if (!pin_cpu(static_cast<uint32_t>(cplan.driver))) {
+                log_line("compat-engine: driver cpu refused; refusing the dance");
+                result->status = static_cast<uint32_t>(kRouteRetryable);
+                result->step = 34;
+                result->error_number = EINVAL;
+                result->kernel_disarmed = 0;
+                return;
+            }
+        }
 
         FdPlan plan;
         const int32_t fd_setup = setup_fds(&plan);

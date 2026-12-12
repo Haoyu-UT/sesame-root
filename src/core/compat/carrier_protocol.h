@@ -36,6 +36,12 @@ namespace ghostlock::compat {
     inline constexpr uint32_t kCarrierNfds = 320U;
     inline constexpr uint32_t kCarrierWordsPerSet = kCarrierNfds / 32U;
     inline constexpr uint32_t kCarrierBitmapBytes = 3U * kCarrierWordsPerSet * 4U;
+    /* The carrier result step for a terminal layout loss: fewer than two
+     * distinct stable CPUs, so nothing was placed and nothing was planted. The
+     * native maps it to the run's layout-lost verdict (exit 5); step 34 stays
+     * the retryable pin refusal. */
+    inline constexpr int32_t kCarrierStepLayoutLost = 35;
+
     /* The compat MCAST_BLOCK_SOURCE argument: a 32-bit `group_source_req`
      * (u32 interface, then two sockaddr_storage's). Its size is derived from
      * the image (`compat_buffer_size`) and must fit this buffer. */

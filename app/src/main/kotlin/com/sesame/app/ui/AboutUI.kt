@@ -149,8 +149,8 @@ internal fun AboutScreen(onBack: () -> Unit) {
             item(key = "source") {
                 AboutLink(
                     title = stringResource(R.string.about_source_code),
-                    summary = "github.com/Haoyu-UT/robust-ghostlock-app",
-                    onClick = { uriHandler.openUri("https://github.com/Haoyu-UT/robust-ghostlock-app") },
+                    summary = "github.com/Haoyu-UT/sesame-root",
+                    onClick = { uriHandler.openUri("https://github.com/Haoyu-UT/sesame-root") },
                 )
             }
             item(key = "origins-title") {

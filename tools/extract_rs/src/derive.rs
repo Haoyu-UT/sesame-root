@@ -14,6 +14,36 @@ use crate::disasm::{
 use crate::error::{ExtractError, Result};
 use crate::kallsyms::unique_or_err;
 
+/// Whether `line` writes the x-register `reg` (the destination is the first
+/// operand; `ldp` writes its first two; stores do not write the data register).
+fn writes_x_register(line: &str, reg: &str) -> bool {
+    let (mnemonic, operands) = split_line(line);
+    let mnemonic = mnemonic.to_ascii_lowercase();
+    if mnemonic.starts_with("st")
+        || mnemonic.starts_with("b.")
+        || matches!(
+            mnemonic.as_str(),
+            "b" | "bl" | "br" | "blr" | "cbz" | "cbnz" | "tbz" | "tbnz" | "ret"
+                | "cmp" | "cmn" | "tst" | "ccmp" | "ccmn" | "fcmp" | "fcmpe"
+                | "nop" | "yield" | "csdb" | "dmb" | "dsb" | "isb" | "hint"
+                | "paciasp" | "autiasp" | "prfm"
+        )
+    {
+        return false;
+    }
+    let destinations: Vec<&str> = if matches!(mnemonic.as_str(), "ldp" | "ldpsw" | "ldnp") {
+        operands.split(',').take(2).collect()
+    } else {
+        operands.split(',').take(1).collect()
+    };
+    destinations.iter().any(|destination| {
+        destination
+            .trim()
+            .trim_start_matches('[')
+            .eq_ignore_ascii_case(reg)
+    })
+}
+
 pub const PSELECT_ROUTE_NFDS: u64 = 320;
 pub const OBJDUMP_CAP: usize = 0x2000;
 
@@ -1492,18 +1522,40 @@ pub fn derive_pselect_layout(
     let pi_tree = waiter.pi_tree_entry;
     let wake_state = waiter.wake_state;
 
+    /* A register can materialise several stack locals over the function's
+     * lifetime (`x27 = sp+0xa0` for the waiter, later `x27 = sp+8` for another
+     * local). The waiter is the assignment whose `pi_tree` access lies between
+     * it and the next write to that register; pairing the access with every
+     * assignment made a vendor codegen look ambiguous (Honor X50: x27 at 160
+     * and 8). */
+    let futex_lines = &dis["futex_wait"];
+    let re_sp_local =
+        Regex::new(r"(?i)^add\s+(x\d+),\s*sp,\s*#0x([0-9a-f]+)").unwrap();
     let mut waiter_candidates: Vec<(String, u64)> = Vec::new();
-    for (reg, imm) in add_sp_immediates(&dis["futex_wait"]) {
+    for (idx, line) in futex_lines.iter().enumerate() {
+        let Some(caps) = re_sp_local.captures(line) else {
+            continue;
+        };
+        let reg = caps[1].to_ascii_lowercase();
+        let Ok(imm) = u64::from_str_radix(&caps[2], 16) else {
+            continue;
+        };
+        let window_end = futex_lines[idx + 1..]
+            .iter()
+            .position(|candidate| writes_x_register(candidate, &reg))
+            .map(|offset| idx + 1 + offset)
+            .unwrap_or(futex_lines.len());
+        let window = &futex_lines[idx + 1..window_end];
         if pi_tree != 0 {
             let re =
                 Regex::new(&format!(r"(?i)\badd\s+x\d+,\s*{reg},\s*#0x{pi_tree:x}\b")).unwrap();
-            if dis["futex_wait"].iter().any(|line| re.is_match(line)) {
+            if window.iter().any(|candidate| re.is_match(candidate)) {
                 waiter_candidates.push((reg, imm));
             }
         } else {
             let re =
                 Regex::new(&format!(r"(?i)\bstp\s+xzr,\s*xzr,\s*\[sp,\s*#0x{imm:x}\]")).unwrap();
-            if dis["futex_wait"].iter().any(|line| re.is_match(line)) {
+            if futex_lines.iter().any(|candidate| re.is_match(candidate)) {
                 waiter_candidates.push((reg, imm));
             }
         }

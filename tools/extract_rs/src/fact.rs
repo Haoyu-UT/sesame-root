@@ -25,6 +25,11 @@ pub enum Domain {
     RuntimeVa,
     FieldOffset,
     SizeOf,
+    /// The size argument of the image's `kmem_cache_create*` call — what the
+    /// allocator trace reports as `bytes_req`/`object_size`. A vendor build can
+    /// pass a size that is not `sizeof(T)` (iQOO 12 `cred_jar`: 184 vs 176), so
+    /// this is not comparable with [`Domain::SizeOf`].
+    AllocRequest,
     SlabStride,
     FrameDepth,
     EnumValue,
@@ -39,6 +44,7 @@ impl Domain {
             Domain::RuntimeVa => "runtime-va",
             Domain::FieldOffset => "field-offset",
             Domain::SizeOf => "sizeof",
+            Domain::AllocRequest => "alloc-request",
             Domain::SlabStride => "slab-stride",
             Domain::FrameDepth => "frame-depth",
             Domain::EnumValue => "enum",
@@ -489,6 +495,12 @@ fn phys_provenance(source: &str) -> (Source, Confidence) {
 
 fn task_provenance(prov: &Provenance<'_>, name: &str, present: bool) -> (Source, Confidence) {
     if let Some(source) = prov.field_sources.get(name) {
+        if source.starts_with("verified:") {
+            return (Source::Btf, Confidence::Verified);
+        }
+        if source.starts_with("suspect:") {
+            return (Source::Unknown, Confidence::Suspect);
+        }
         if source.starts_with("derived:") {
             return (Source::Disassembly, Confidence::Derived);
         }
@@ -516,6 +528,12 @@ fn cred_group(key: &str) -> &'static str {
 
 fn cred_provenance(prov: &Provenance<'_>, key: &str, major: Option<u32>) -> (Source, Confidence) {
     if let Some(source) = prov.field_sources.get(cred_group(key)) {
+        if source.starts_with("verified:") {
+            return (Source::Btf, Confidence::Verified);
+        }
+        if source.starts_with("suspect:") {
+            return (Source::Unknown, Confidence::Suspect);
+        }
         if source.starts_with("derived:") {
             return (Source::Disassembly, Confidence::Derived);
         }

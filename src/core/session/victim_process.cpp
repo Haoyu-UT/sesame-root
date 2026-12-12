@@ -56,16 +56,18 @@ namespace ghostlock::session::victim {
         const uint32_t seq = spin_child_begin(page);
 
         /* The child inherited the forking thread's mask -- the native main
-         * thread is pinned to the route's main CPU -- so the inherited mask is
-         * not the allowed set. Widen it by trying each non-pair CPU: the cgroup
-         * cpuset is the real bound, and the first success is the pin. */
+         * thread is pinned to the driver CPU -- so the inherited mask is not
+         * the allowed set. Widen it by trying each CPU outside the pair and the
+         * driver: the cgroup cpuset is the real bound, and the first success is
+         * the pin. */
         uint32_t chosen = kSpinCpuNone;
         const uint32_t main_cpu = page->main_cpu;
         const uint32_t consumer_cpu = page->consumer_cpu;
+        const uint32_t driver_cpu = page->driver_cpu;
         /* 64 covers every Android SoC; the rest of CPU_SETSIZE never exists. */
         constexpr uint32_t kSpinMaxCpu = 64;
         for (uint32_t cpu = 0; cpu < kSpinMaxCpu; cpu++) {
-            if (cpu == main_cpu || cpu == consumer_cpu) continue;
+            if (cpu == main_cpu || cpu == consumer_cpu || cpu == driver_cpu) continue;
             cpu_set_t set;
             CPU_ZERO(&set);
             CPU_SET(static_cast<int32_t>(cpu), &set);
@@ -325,6 +327,8 @@ namespace ghostlock::session::victim {
         const auto &cfg = config::runtime_config_snapshot();
         page->main_cpu = static_cast<uint32_t>(cfg.main_cpu);
         page->consumer_cpu = static_cast<uint32_t>(cfg.consumer_cpu);
+        page->driver_cpu = cfg.driver_cpu >= 0 ? static_cast<uint32_t>(cfg.driver_cpu)
+                                               : kSpinCpuNone;
         page->cpu = kSpinCpuNone;
         const uint32_t seq = spin_parent_arm(page);
         errno = 0;
