@@ -1031,7 +1031,7 @@ fn run(cli: &Cli) -> Result<i32> {
         }
     }
 
-    let pipeline_facts = pipeline::measure(
+    let mut pipeline_facts = pipeline::measure(
         &boot.kernel,
         &symbols,
         &rel_symbols,
@@ -1039,6 +1039,10 @@ fn run(cli: &Cli) -> Result<i32> {
         kernel_config.as_ref(),
         !cli.no_disasm,
     );
+    /* The KDP-safe stage's completeness decides the full chain's verdict on a
+     * KDP image (docs/analysis/kdp-delivery-oracle-plan.md §5.4). `umh_facts`
+     * is derived exactly for those images above; a hollow block is not. */
+    pipeline_facts.kdp_stage = umh_facts.is_some();
     let mut pipeline_verdicts = pipeline::verdicts_with_primitive(
         &pipeline_facts,
         &route_verdicts,

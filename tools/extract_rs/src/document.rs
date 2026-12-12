@@ -293,6 +293,13 @@ fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
         ("slide".to_string(), Node::Obj(slide)),
         ("host".to_string(), Node::Obj(hosts)),
         ("carrier".to_string(), Node::Obj(carrier_entries)),
+        (
+            "delivery".to_string(),
+            Node::Obj(vec![
+                ("entry_data".to_string(), number(umh.delivery.entry_data)),
+                ("value".to_string(), number(umh.delivery.value)),
+            ]),
+        ),
     ])
 }
 
