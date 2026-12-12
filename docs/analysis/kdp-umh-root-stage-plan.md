@@ -943,6 +943,25 @@ system-wide hot probe on the exploit run (known to reset the box).
   for the restore; the restore/disarm path under the promotion protocol.
 - **Cold, app-openable carrier nodes** per ROM: the diting has one 0666 misc node (hot); the A16
   has none of the two this stage expects (`/dev/fuse` is 0600 root there).
+
+  **App-uid node audit (2026-12-13).** Run with the app's real credentials (uid 10301/10315/10374,
+  supplementary groups [3003, 5xxxx] — `dumpsys package com.sesame.app` shows `gids=[3003]`; a
+  `run-as` group listing is misleading because run-as inherits the shell's groups). A 30 s
+  screen-on `misc_open` kprobe (`dev=+0x4c(%x0):x32`; the offset is the same 0x4c in 5.10/6.1/6.6)
+  counted ambient opens:
+  - diting: ashmem 127 (2), metis 124 (0), migt 122 (0), uhid 239 (0), vhost-vsock 241 (0);
+    uinput/fuse EACCES.
+  - POCO: ashmem 125 (~1), ashmem_ignore_unset_prot_exec 122 (0), ashmem_ignore_unset_prot_read
+    123 (0), ashmem_unpinning_enable 124 (0), metis 92 (6 — hot), uhid 239 (0), apusys 101,
+    mali0 99; uinput/fuse EACCES.
+  - OnePlus: ashmem 125 (0 in the window), gunyah 124 (0), oplus_consumer_ir 114 (0),
+    ssc_screenshot_info 111 (93 — hot), vhost-vsock 241 (0); uinput/fuse EACCES.
+
+  The compiled candidate list (`/dev/ashmem`, `/dev/uinput`, `/dev/fuse`) therefore finds only
+  **one** openable node as the app on every rig and cannot satisfy the two-node requirement
+  (uinput and fuse are not app-openable). The product needs a curated per-image carrier-node pair
+  (or a runtime policy); the zero-ambient candidates above are the input to that choice. The
+  seccomp dimension is not covered by this audit (the helper ran without the app's filter).
 - **The A16 `6.12.23`** delivery and carrier facts remain image-derived and unmeasured.
 
 ## 6. Stage pipeline (as implemented)
