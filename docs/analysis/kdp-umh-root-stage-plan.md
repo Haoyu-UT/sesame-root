@@ -8,7 +8,8 @@ contract, new handoff).
 6.6; the POCO delivery is byte-verified, and the 6.1 engine on a valid delivery is the next gate.
 Family differences are carried as profile facts, not version gates. The product is gated by
 **miss safety** (a delivery miss panics in the stage's own `/proc/misc` gate), a **verifiable leak
-identity** (the scan can pick a false mm; `collisions ≥ 6` measured 4/4 on the POCO) and the
+identity** (the scan can pick a false mm; `collisions=10` measured 6/6 on the POCO, and the scan now
+filters structurally impossible candidates and fails closed) and the
 **SLUB order-0 fallback** (a leaked order-0 slab cannot be delivered by the order-3 vehicle).
 §0 carries the current shape and the ordered next experiments; §5.4 keeps the per-item detail. The
 page-free host write remains refuted (its collateral lands in read-only text); the carrier is the
@@ -45,7 +46,7 @@ trigger → restore/disarm.
 
 | gate | current evidence | product need |
 |---|---|---|
-| leak identity | ~half wrong at `collisions=4`; 4/4 at 6 (POCO); the scan takes the first hash-predicate match | a second independent collision set, or an identity check |
+| leak identity | ~half wrong at 4; 4/4 at 6, **6/6 at 10** (POCO); the scan takes the first hash-predicate match | carry `collisions=10`; a second independent collision set |
 | slab order | SLUB order-0 fallback recurs on some boots | avoid/seed order-3, or an order-agnostic vehicle |
 | allocator receipt | the freed block is not always the block the send receives | drain/retry tuning; a delivery oracle |
 | miss safety | a miss + the `/proc/misc` gate read panics (foreign-page ride) | fail-safe gate before the insert |
@@ -609,11 +610,17 @@ a false candidate wins wherever the predicate happens to hold. The strength knob
 `kernel.heap.collisions` (4 → 3 equalities). Controlled fresh-boot runs with the same prepare-only
 script and the `md` identity check: **collisions=6 → 4/4 MATCH** (screens 6/5, 7/5, 9/5, 10/5);
 **collisions=4 → one MISMATCH and one MATCH** (screens 6/3 and 3/3), and the session-wide rate at 4
-was roughly half wrong. Scan cost rose to ~3–13 s. Delivery is independent of the threshold (at 6,
-1/4 delivered; at 4, the matched run delivered). Proposal: raise the profile's
-`kernel.heap.collisions` to at least 6 — a profile fact, not a code gate — validate it on the
-diting/OnePlus, and treat it as a statistical improvement that still wants a second independent
-collision set (or a non-dereferencing delivery oracle) before relying on full runs.
+was roughly half wrong; **collisions=8 → 3/3 MATCH** (screens 8/7); **collisions=10 → 6/6 MATCH**
+(screens 12/9, 14/9, and no finder failures). Scan cost stayed ~2–13 s and the finder was never
+starved at 8/10. Delivery is independent of the threshold (at 6, 1/4 delivered; at 4, the matched
+run delivered). Two code changes landed with the sweep: a **scan-side geometry filter** (a candidate
+must be stride-aligned inside at least one supported slab order, so a structurally impossible false
+match cannot stop the sweep) and a **fail-closed leak gate** (after the vote, an implausible leak
+aborts the prepare and is retried — it can never become the insert target). Built clean, lint 0,
+host tests pass, `cmp_disasm` identical on the strict targets; 3/3 MATCH with the new code at 10.
+Proposal: carry `kernel.heap.collisions = 10` in the POCO profile and validate it on the
+diting/OnePlus; the geometry filter and gate are product-path-safe (no lab lever). A second
+independent collision set remains the structural next step, as 10 is still statistical.
 
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
@@ -845,9 +852,11 @@ system-wide hot probe on the exploit run (known to reset the box).
   via `misc_seq_show`; measured on the POCO). Need a fail-safe gate before the insert — a delivery
   oracle that does not dereference the fake node, or a leak/order/delivery check.
 - **Leak identity.** The kernelsnitch scan accepts the first candidate on `collisions − 1` hash
-  equalities with no second check: ~half the POCO runs at 4 were wrong, 4/4 at 6. Validate
-  `collisions ≥ 6` on the diting/OnePlus and add a second independent collision set (the threshold
-  is statistical, not proof).
+  equalities with no second check: ~half the POCO runs at 4 were wrong; 4/4 at 6 and 6/6 at 10.
+  The scan now filters candidates that cannot be mm objects (stride-aligned inside a supported slab
+  order) so a structurally impossible false match cannot stop the sweep, and the prepare fails
+  closed when the final leak is implausible. Carry `collisions=10`, validate it on diting/OnePlus,
+  and add the second independent collision set (the threshold is statistical, not proof).
 - **Order-0 slab fallback.** SLUB's `allocate_slab()` drops to `s->min` (order 0, 4 objects) under
   pressure/fragmentation, and an order-0 slab cannot be delivered by the order-3 vehicle
   (measured; boot-state dependent). Decide: avoid/seed order-3 slabs, detect the fallback, or an

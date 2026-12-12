@@ -16,6 +16,7 @@ using ghostlock::kernelsnitch::SLAB_ORDER_MIN;
 using ghostlock::kernelsnitch::SlabOrderVote;
 using ghostlock::kernelsnitch::slab_bytes;
 using ghostlock::kernelsnitch::slab_candidate_passes;
+using ghostlock::kernelsnitch::slab_candidate_plausible;
 using ghostlock::kernelsnitch::slab_order_prior;
 
 namespace {
@@ -78,6 +79,15 @@ int main() {
     assert(count_passes(3, 1) == 8);
     assert(count_passes(3, 2) == 17);
     assert(count_passes(3, 3) == 34);
+
+    /* The plausibility helper is the union over the supported orders: a true
+     * object passes, a stride-misaligned address never does. Object 20 of a
+     * 32 KiB slab passes only order 3 and is still plausible. */
+    assert(slab_candidate_plausible(kBase, kStride));
+    assert(slab_candidate_plausible(kBase + 20 * kStride, kStride));
+    assert(!slab_candidate_passes(kBase + 20 * kStride, kStride, 1));
+    assert(!slab_candidate_passes(kBase + 20 * kStride, kStride, 2));
+    assert(!slab_candidate_plausible(kBase + 0x100, kStride));
 
     /* No observations: the prior decides, clamped into the candidate range. */
     {

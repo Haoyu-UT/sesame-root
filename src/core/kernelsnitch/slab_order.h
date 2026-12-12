@@ -86,6 +86,19 @@ namespace ghostlock::kernelsnitch {
         return offset % stride == 0 && offset + stride <= slab;
     }
 
+    /* The leak must be a plausible mm object under at least one supported slab
+     * order (the true order always passes). Used as the scan-side filter — a
+     * false hash match at a structurally impossible address must not stop the
+     * sweep — and as the fail-closed gate on the final leak. */
+    constexpr bool slab_candidate_plausible(std::uintptr_t leaked,
+                                            std::uint32_t stride) {
+        for (std::uint32_t order = SLAB_ORDER_MIN; order <= SLAB_ORDER_MAX;
+             ++order) {
+            if (slab_candidate_passes(leaked, stride, order)) return true;
+        }
+        return false;
+    }
+
     class SlabOrderVote {
     public:
         /* One fresh leak per prepare round. The same address is scored against
