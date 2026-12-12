@@ -959,8 +959,9 @@ system-wide hot probe on the exploit run (known to reset the box).
 
   The compiled candidate list (`/dev/ashmem`, `/dev/uinput`, `/dev/fuse`) therefore finds only
   **one** openable node as the app on every rig and cannot satisfy the two-node requirement
-  (uinput and fuse are not app-openable). The product needs a curated per-image carrier-node pair
-  (or a runtime policy); the zero-ambient candidates above are the input to that choice. The
+  (uinput and fuse are not app-openable). Design: an on-device, per-device, user-confirmed node
+  selection with a profile overlay — `umh-carrier-node-selection-plan.md`; the store/test-kernels
+  profiles stay capability-only (no UMH-only profile order). The
   seccomp dimension is not covered by this audit (the helper ran without the app's filter).
 - **The A16 `6.12.23`** delivery and carrier facts remain image-derived and unmeasured.
 
