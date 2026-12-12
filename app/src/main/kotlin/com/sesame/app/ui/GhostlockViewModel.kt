@@ -2595,7 +2595,7 @@ class GhostlockViewModel(
     fun openCarrierNodes() {
         val device = mutableState.value.session.device.deviceName
         val prefs = appListPrefs()
-        val saved = if (device.isBlank()) null else CarrierNodes.read(prefs, device)
+        val saved = CarrierNodes.read(prefs, CarrierNodes.deviceKey())
         val nodes = CarrierNodes.enumerate()
             .filter { !it.hidden }
             .map { node ->
@@ -2636,8 +2636,8 @@ class GhostlockViewModel(
     fun onCarrierNodesSave() {
         val picker = mutableState.value.overlay.carrierNodesPicker ?: return
         val selected = picker.nodes.filter { it.selected }.map { it.path }
-        if (selected.size != 2 || picker.device.isBlank()) return
-        CarrierNodes.write(appListPrefs(), picker.device, selected)
+        if (selected.size != 2) return
+        CarrierNodes.write(appListPrefs(), CarrierNodes.deviceKey(), selected)
         mutableState.update { state ->
             state.copy(overlay = state.overlay.copy(carrierNodesPicker = null))
         }

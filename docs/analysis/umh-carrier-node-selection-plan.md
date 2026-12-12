@@ -64,6 +64,24 @@ The app's generation/validation flow gains a carrier-node step:
    residual-risk note suffices, no acknowledgement gate.
 4. The user picks **two distinct minors**.
 
+**Blocker measured 2026-12-13 (diting, build 1045): the picker cannot enumerate under
+Enforcing.** With `setenforce 1` (the shipped state), the app's `untrusted_app` domain is denied
+`read` on the `/dev` directory (`avc: denied { read } name="/" … tclass=dir permissive=0`) and
+`getattr` on the nodes (`/dev/uhid … tclass=chr_file permissive=0`), so `File.listFiles()` yields
+nothing and the dialog reports `未找到可打开的主设备号为 10 的节点`. `Os.access` is no help:
+`selinux_inode_permission()` still checks the read/write bits for `MAY_ACCESS` (only the audit
+changes). Under `setenforce 0` the same build lists every major-10 node, hides the known-hot names
+and the ashmem UUID aliases (minor-matching), saves the pair, and the route/ladder reflect it —
+the UI, storage and overlay work. Consequently the 2026-12-13 app-uid audit's "app-openable"
+list was measured with SELinux permissive; **the engine's post-W1 (permissive) open is the only
+moment the pair is genuinely openable as the app uid**, which is exactly when the stage runs.
+The selection source therefore cannot be a pre-W1 enumeration. Options for the operator:
+(a) bundle the audited per-device candidate paths (the audit table) and let the picker show them
+without any `stat`, the engine still validating every claim at run time; (b) enumerate through
+Shizuku's shell domain when the user has Shizuku enabled; (c) let the engine enumerate and pick
+the pair itself inside the (permissive) stage, with the picker as an optional override. None is
+implemented: each changes the agreed "on-device, user-selected" shape.
+
 ### 3.2 Storage and run-time validation (operator decision, 2026-12-13)
 
 - The selection is keyed by the **device name (codename)**, the same way the profile's other
@@ -91,6 +109,12 @@ devices {
 Wire JSON: `devices.<codename>.umh_carrier_nodes = [string, string]` (schema 3, additive). The native
 reads it for the current device and applies the §3.2 validation. `GHOSTLOCK_LAB_CARRIER_NODES`
 keeps priority for lab runs; there is no compiled default.
+
+The overlay is **shape-only** (two absolute paths) and does not `stat` the pair: it runs before
+W1, where SELinux denies the app `getattr` on device nodes (measured 2026-12-13), and asking the
+kernel there would silently drop a pair the user saved after a permissive window. The engine's
+post-W1 validation is the only enforcement (the operator's decision). The preference key is
+`Build.DEVICE` (the codename the profile's `devices` entry uses), never the marketing name.
 
 ### 3.4 Ladder rule
 
@@ -130,6 +154,14 @@ not; GhostLock only for a document that carries a pair, never from image-only ex
 
 1. **App-uid node test on the lab rigs**: enumeration + open-test as the app's credentials matches
    the 2026-12-13 audit (uinput/fuse unselectable; the hot names hidden).
+
+   **Run record (2026-12-13, diting, app build 1045).** Under `setenforce 0` the picker
+   enumerated every major-10 node, hid ashmem/metis and the ashmem UUID aliases, and saved
+   `/dev/migt` + `/dev/uhid`; the preference landed as `umh_carrier_nodes.diting`. Under
+   `setenforce 1` (shipped state) the list is empty — SELinux denies the app the `/dev` read and
+   the node `getattr`. The app builds, unit tests (71 profile-core + the app suite) and installs
+   over the release build (same debug key, data kept). The pre-W1 selection source is the open
+   design question recorded in §3.1; the engine-side gate remains the only enforcement.
 2. **Lab stage with a user-selected pair**: one delivered insert per rig using the device-block
    pair (diting metis/migt, POCO ashmem control 122/123, OnePlus gunyah/oplus_consumer_ir), the
    engine's run-time validation passing, the oracle reached.
@@ -175,6 +207,16 @@ not; GhostLock only for a document that carries a pair, never from image-only ex
    No run reached the prepare or a route.
 4. **App-path run** on a lab rig: the profile overlay + the app's resolved pipeline, as the app uid
    with seccomp (W3 or the adb flow as appropriate).
+
+   **Run record (2026-12-13, diting, app build 1045).** With the GhostLock route selected in the
+   app, the run completed (`state=completed`, `native exited code=0`, handoff ok, enforcing
+   restored). Its `profile.json` sidecar is the exact document handed to the native: it carries
+   the `umh` block **without** `delivery`, so the native's `has_umh()` is false and the run took
+   the classic W1→W1p→W2→W3 chain — the UMH stage was correctly not selected. The document also
+   lacked the pair, which was the pre-W1 overlay stat failing under Enforcing (fixed: the overlay
+   is now shape-only). A true app-uid UMH run needs a document whose `umh.delivery` is present —
+   by design that is a KDP profile (the diting asset is non-KDP and must not carry one), so this
+   gate stays with E6 unless a lab import of the test document is used.
 5. **A16**: on-device enumeration, selection and a supervised run when a unit is available (E6).
 
    **Static re-check (2026-12-13).** The 5.10 `kern_table` copy finding had invalidated the old

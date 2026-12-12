@@ -1,6 +1,7 @@
 package com.sesame.app.data
 
 import android.content.SharedPreferences
+import android.os.Build
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -31,6 +32,20 @@ object CarrierNodes {
         val hidden: Boolean,
     )
 
+    /**
+     * Hide every node that shares a minor with a hidden name. ashmem creates
+     * per-process UUID aliases (`ashmem<binder-uuid>`) with the same minor as
+     * `/dev/ashmem`; the insert keys on the minor, so an alias is exactly as
+     * dangerous as the name it aliases. Pure so the unit test can cover it.
+     */
+    fun applyHiddenMinors(nodes: List<Node>): List<Node> {
+        val hiddenMinors = nodes.filter { it.hidden }.map { it.minor }.toSet()
+        if (hiddenMinors.isEmpty()) return nodes
+        return nodes.map {
+            if (!it.hidden && it.minor in hiddenMinors) it.copy(hidden = true) else it
+        }
+    }
+
     /** Every char device under /dev (one level into subdirectories) with major 10. */
     fun enumerate(): List<Node> {
         val out = mutableListOf<Node>()
@@ -45,8 +60,20 @@ object CarrierNodes {
             }
         }
         scan(File("/dev"), 0)
-        return out.sortedWith(compareBy({ it.hidden }, { it.path }))
+        return applyHiddenMinors(out).sortedWith(compareBy({ it.hidden }, { it.path }))
     }
+
+    /**
+     * The major of a userspace `struct stat.st_rdev`, which the kernel fills
+     * with `new_encode_dev` (major bits 8..19) — **not** the in-memory
+     * `dev_t` layout (`dev >> 20`) that an i_rdev kprobe shows. Using the
+     * kernel layout here hid every node on the diting (picker found none).
+     */
+    fun devMajor(rdev: Long): Int = ((rdev shr 8) and 0xfff).toInt()
+
+    /** The minor of the same `new_encode_dev` userspace encoding. */
+    fun devMinor(rdev: Long): Int =
+        ((rdev and 0xff) or ((rdev shr 12) and 0xfff00)).toInt()
 
     /** The node's major/minor from stat, or null when it is not a major-10 char device. */
     fun describe(path: String): Node? = try {
@@ -55,14 +82,14 @@ object CarrierNodes {
             null
         } else {
             val dev = st.st_rdev
-            val major = ((dev shr 20) and 0xfff).toInt()
+            val major = devMajor(dev)
             if (major != 10) {
                 null
             } else {
                 Node(
                     path = path,
                     major = major,
-                    minor = (dev and 0xfffff).toInt(),
+                    minor = devMinor(dev),
                     mode = (st.st_mode and 0x1ff).toInt(),
                     hidden = isHidden(path),
                 )
@@ -84,35 +111,41 @@ object CarrierNodes {
 
     /* ---- pure logic (unit-tested without Android) ---- */
 
-    /** Two absolute paths naming distinct major-10 nodes. */
-    fun validPair(paths: List<String>?, describe: (String) -> Node?): Boolean {
-        if (paths == null || paths.size != 2) return false
-        if (paths.any { !it.startsWith("/") }) return false
-        val first = describe(paths[0]) ?: return false
-        val second = describe(paths[1]) ?: return false
-        return first.major == 10 && second.major == 10 && first.minor != second.minor
-    }
-
     /**
-     * Overlay the pair into the resolved document's single device entry. An
-     * invalid pair, a document without the umh stage, or a multi-entry devices
-     * map leaves the document unchanged (no carrier, no UMH in the profile).
+     * Overlay the pair into the resolved document's single device entry.
+     *
+     * Shape only: this runs **before W1**, while SELinux is still Enforcing,
+     * and `untrusted_app` cannot `stat` or `access(2)` device nodes then
+     * (`getattr` on the chr_file and `read` on `/dev` are denied), so asking
+     * the kernel here would drop every pair a user could have saved after a
+     * permissive window. The engine re-validates the pair at run time (post-W1,
+     * permissive) and fails closed — the operator's 2026-12-13 decision.
+     * A document without the umh stage or with a multi-entry devices map is
+     * left unchanged (no carrier, no UMH in the profile).
      */
-    fun overlayDocument(
-        document: ValueMap,
-        paths: List<String>?,
-        describe: (String) -> Node?,
-    ): ValueMap {
+    fun overlayDocument(document: ValueMap, paths: List<String>?): ValueMap {
         if (document["umh"] == null) return document
         val devices = document["devices"] as? Map<*, *> ?: return document
         if (devices.size != 1) return document
         val entry = devices.values.firstOrNull() as? ValueMap ?: return document
-        if (!validPair(paths, describe)) return document
+        if (!hasPairShape(paths)) return document
         entry["umh_carrier_nodes"] = paths
         return document
     }
 
+    /** Exactly two absolute paths (the engine checks majors, minors, opens). */
+    fun hasPairShape(paths: List<String>?): Boolean =
+        paths != null && paths.size == 2 && paths.all { it.startsWith("/") }
+
     /* ---- per-device storage ---- */
+
+    /**
+     * The preference identity: the profile's device codename (`Build.DEVICE`),
+     * not the marketing name the dialog shows. The profile's `devices` entry
+     * is keyed by the codename, and the overlay and the picker must agree on
+     * one key; the marketing name ("Redmi K50 Ultra") never matches a profile.
+     */
+    fun deviceKey(): String = Build.DEVICE.orEmpty().trim().lowercase().ifEmpty { "unknown" }
 
     fun selectionKey(device: String): String = PrefPrefix + device.lowercase()
 
@@ -131,9 +164,12 @@ object CarrierNodes {
     }
 
     /** The engine-side overlay: the stored pair for the resolved device. */
-    fun overlay(document: ValueMap, prefs: SharedPreferences): ValueMap {
-        val devices = document["devices"] as? Map<*, *> ?: return document
-        val name = devices.keys.firstOrNull()?.toString() ?: return document
-        return overlayDocument(document, read(prefs, name)) { describe(it) }
+    fun overlay(
+        document: ValueMap,
+        prefs: SharedPreferences,
+        key: String = deviceKey(),
+    ): ValueMap {
+        if (document["devices"] as? Map<*, *> == null) return document
+        return overlayDocument(document, read(prefs, key))
     }
 }
