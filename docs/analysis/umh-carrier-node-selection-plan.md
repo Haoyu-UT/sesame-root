@@ -30,23 +30,22 @@ app path.
 
 ## 2. Consequences for profiles and the store (operator decision, 2026-12-13)
 
-**Derivation and runtime are separate.** The pipeline facts are derived from the kernel: with KDP
-present and the primitive vulnerable, pure GhostLock is feasible when the KDP-safe stage facts
-derive and a W1 route exists — independent of DirtyFrag. DirtyFrag is only an ordering preference:
-it comes first when it is feasible, and its infeasibility does not remove GhostLock. The runtime
-gate is the device node pair: the app offers the GhostLock pipeline only after the on-device
-selection validates, and the native fails closed without a node source, so a derived pipeline is
-never silently claimed to be runnable on a device that cannot run it.
+**The carrier pair is part of the profile's UMH availability (operator clarification,
+2026-12-13).** If there is no carrier available, UMH is unavailable in the profile. The ghostlock
+verdict therefore requires the device's `umh_carrier_nodes` pair: image-only extraction has none,
+so a store/test-kernels profile does not offer the UMH pipeline (its order is DirtyFrag when
+feasible, otherwise nothing). The on-device selection supplies the pair; with KDP present, the
+primitive vulnerable, the KDP-safe stage facts derived, a W1 route and the pair, pure GhostLock is
+feasible independent of DirtyFrag, and DirtyFrag is only ordered first when it is itself feasible.
 
-- The store/test-kernels order follows the derived feasibility with DirtyFrag first when feasible;
-  a **ghostlock-only order is valid** when DirtyFrag is infeasible. Image-only extraction does not
-  gate the ghostlock verdict on the node pair.
+- Image-only extraction → no pair → no UMH availability (DirtyFrag-only when feasible).
 - The native requires a node source — the profile's pair, or the explicit lab env — and **fails
   closed** without one. The compiled list is removed; there is no implicit fallback.
 - The A16 bundled profile remains dirtyfrag-only until its device gate (the standing "no supported
-  profile without real-device verification" rule); its derived facts may still say GhostLock is
-  feasible.
-- Lab profiles are test artifacts; they may carry a pair for the lab but are not shipping orders.
+  profile without real-device verification" rule); a pair from the on-device selection is what
+  would make its UMH pipeline available, and the bundling rule keeps it out until the device run.
+- Lab profiles are test artifacts; they carry a pair for the lab (or the env) but are not shipping
+  orders.
 
 ## 3. Design
 
@@ -95,17 +94,17 @@ keeps priority for lab runs; there is no compiled default.
 
 ### 3.4 Ladder rule
 
-The app ladder mirrors the derived feasibility rather than treating DirtyFrag as a hard gate:
+The app ladder applies the same availability rule:
 
 - DirtyFrag is included when `kernel.dirtyfrag == feasible` (and comes first).
-- GhostLock is included when the umh block is complete (including `delivery`) **and** the device
-  block carries a pair that the engine validates at run time.
-- Both present → `dirtyfrag, ghostlock`; one present → that one alone; neither → nothing.
-- A KDP document with a complete stage but no pair (store/imported) offers DirtyFrag only if it is
-  feasible; the on-device selection is what adds GhostLock.
+- GhostLock is included only when the umh block is complete (including `delivery`) **and** the
+  device block carries a pair that the engine validates at run time — **no carrier, no UMH**.
+- Both → `dirtyfrag, ghostlock`; one → that one; neither → nothing.
+- A KDP document with a complete stage but no pair (store/imported) has no UMH availability; the
+  on-device selection is what makes it available.
 
-The store's pipeline facts/order are the derived feasibility (DirtyFrag first when feasible); they
-do not make DirtyFrag a prerequisite for GhostLock.
+The store's pipeline order follows the same availability: DirtyFrag when feasible and nothing when
+not; GhostLock only for a document that carries a pair, never from image-only extraction.
 
 ## 4. What the app and engine can verify
 
@@ -142,11 +141,12 @@ do not make DirtyFrag a prerequisite for GhostLock.
 
 ## 7. Decisions (accepted 2026-12-13)
 
-1. **Derivation is vulnerability-based; runtime is gated by the node pair.** With KDP present,
-   pure GhostLock is feasible when the KDP-safe stage facts derive and a W1 route exists,
-   independent of DirtyFrag; DirtyFrag is a preference when feasible, not a hard gate. The app
-   ladder offers GhostLock only with the validated device pair, and the native requires a node
-   source and fails closed.
+1. **UMH availability requires the carrier pair.** With no carrier available, UMH is unavailable
+   in the profile: the ghostlock verdict is gated on the device `umh_carrier_nodes` pair, so
+   image-only extraction never offers it. With KDP present, the primitive vulnerable, the
+   KDP-safe stage facts and a W1 route and the pair, pure GhostLock is feasible independent of
+   DirtyFrag; DirtyFrag is preferred first when feasible, not a hard gate. The native requires a
+   node source and fails closed.
 2. **Known-dangerous nodes are hidden in the app UI** (filtered out of the selectable list), not
    merely warned about.
 3. **The selection is keyed by device name**, like the profile's other per-device fields; only the
