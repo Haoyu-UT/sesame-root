@@ -133,6 +133,18 @@ not; GhostLock only for a document that carries a pair, never from image-only ex
 2. **Lab stage with a user-selected pair**: one delivered insert per rig using the device-block
    pair (diting metis/migt, POCO ashmem control 122/123, OnePlus gunyah/oplus_consumer_ir), the
    engine's run-time validation passing, the oracle reached.
+
+   **Run record (2026-12-13).** Diting, profile pair only (no lab env): the stage logged
+   `carrier node=/dev/metis minor=124 second=/dev/migt minor=122`, the prepare ran, the probe
+   delivered, and the run parked. Fail-closed with a nonexistent second path: `carrier node
+   /dev/does-not-exist is not a major-10 char device; refusing the stage`, exit 255, no prepare.
+   POCO: the profile pair (`ashmem_ignore_unset_prot_exec` 122 / `ashmem_ignore_unset_prot_read`
+   123) was accepted and used — `carrier node=… 122 second=… 123`. That run's test profile
+   accidentally carried the stale `kern_table` delivery block, so the probe correctly reported
+   `write-miss` and the redirect then hit the known compat page-free write panic (comm
+   `ghostlock32`, `_raw_spin_trylock` ← `rt_mutex_adjust_prio_chain+0x130` — the class the
+   operator accepted on 2026-12-13). The correct pool-delivery profile plus the pair is restored.
+   OnePlus pending.
 3. **Engine fail-closed gate**: a missing/unopenable/non-major-10/duplicate-minor pair refuses the
    stage before any route; no compiled fallback.
 4. **App-path run** on a lab rig: the profile overlay + the app's resolved pipeline, as the app uid
