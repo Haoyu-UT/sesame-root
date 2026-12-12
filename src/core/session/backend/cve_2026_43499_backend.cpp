@@ -1198,6 +1198,16 @@ namespace ghostlock::session::backend {
                                            errno, probe, kDeliveryProbeAttempts);
                                 break;
                             }
+                            /* The entry changed but is not the sentinel: the
+                             * write landed and redirected it to a page that is
+                             * not this attempt's payload (a wrong leak, a
+                             * receipt miss, or the order-0 fallback). Retrying
+                             * the same page cannot change that verdict, and on
+                             * the 6.1 compat route each retry is another route
+                             * (exposure). Retry only an unchanged read, i.e. a
+                             * genuine write miss. */
+                            const bool landed = static_cast<uint32_t>(seen) !=
+                                                static_cast<uint32_t>(before);
                             delivered = static_cast<uint32_t>(seen) ==
                                         plan.probe_sentinel;
                             pr_info("umh stage: delivery probe waited %dms\n",
@@ -1208,7 +1218,11 @@ namespace ghostlock::session::backend {
                                     static_cast<unsigned>(plan.probe_sentinel),
                                     static_cast<unsigned>(
                                             static_cast<uint32_t>(seen)),
-                                    delivered ? "delivered" : "miss");
+                                    delivered
+                                            ? "delivered"
+                                            : (landed ? "landed/foreign"
+                                                      : "write-miss"));
+                            if (landed) break;
                         }
                     } else {
                         pr_warning("umh stage: delivery probe forced miss (lab)\n");

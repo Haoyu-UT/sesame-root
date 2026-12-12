@@ -154,6 +154,12 @@ does not.
    b. Read `/proc/sys/kernel/random/poolsize` (open/read/close). Parse the signed decimal and
       compare its bits with this attempt's random 32-bit sentinel.
    c. On a match: **delivered** → break.
+   d. The entry changed but is not the sentinel: the write **landed on a foreign page** (wrong
+      leak, receipt miss, or the order-0 fallback). Retrying cannot change that page's content or
+      the verdict — end the probe loop and discard the attempt.
+   e. The entry is unchanged after the bounded wait: the write **missed** — retry, up to K.
+   (Only (e) uses the K budget; on a foreign page the loop issued K redundant routes before this
+   rule, which is the 6.1 route-exposure cut measured in E1b.)
 3. Restore the `heap.current` snapshot.
 4. If delivered: proceed exactly as today (the parked page-route insert, the head gate, the fds,
    the oracle).
@@ -311,7 +317,7 @@ Required companion changes (product path, staged with the probe):
 
 | mode | detected? | result |
 |---|---|---|
-| wrong leak identity | probe reads ≠ sentinel (page content is another slab's) | retry attempt |
+| wrong leak identity | the entry changed but the read ≠ sentinel (another slab's page) | end the probe loop, discard the attempt |
 | order-0 slab fallback | the payload lands at a 4 KiB base; the sentinel at +0x980 is still inside the page, but the order-3 vehicle cannot have delivered it — probe reads ≠ sentinel | retry attempt |
 | allocator receipt miss | probe reads ≠ sentinel | retry attempt |
 | probe write misses (route race) | file prints the previous value | re-probe up to K, then retry attempt |
@@ -349,8 +355,17 @@ Required companion changes (product path, staged with the probe):
   **all 20** boots (`waited 2 ms` each), so `p = 20/20 = 1.0`. 6/20 pages were delivered (page
   watch `hits=2`, `sentinel == seen`); 14/20 wrote the entry but the read showed a foreign page's
   word (0x10, 0x0, 0xeb68, …) — the allocator-receipt variance, not a write miss. Note the log's
-  verdict word: "miss" covers both a foreign page and a write miss; `waited 2 ms` means the entry
-  changed (the write landed), while a write miss polls the full 2000 ms with the value unchanged.
+  verdict: after the 2026-12-13 rule change it prints `delivered`, `landed/foreign` (the entry
+  changed, but the value is not the sentinel — the page is not ours) or `write-miss` (unchanged
+  after the full 2000 ms). Only `write-miss` uses the K retries; a foreign page ends the probe
+  loop, so that attempt issues 1 probe + 1 redirect instead of the 3 + 1 the series measured.
+
+  **Capture boot with the rule (2026-12-13, light env).** `ghostlock13` with `panic_on_oops=0`
+  and the kmsg drain: the native's startup read `panic_on_oops=0`; the page watch read 0
+  (undelivered page); the probe printed `1/3 … seen=0x10 landed/foreign` and ended the loop after
+  one write, then the redirect and the probe-stop park. No oops that boot. So the landed-foreign
+  rule works end to end (2 routes on a foreign attempt instead of 4) and the capture path is
+  armed and validated; one boot cannot characterize the rare panic itself.
 - **E2 — diting/POCO, lab, root.** Oracle vs ground truth on real deliveries: probe a prepared page
   and, on the same run, read the page at `base+kDeliveryProbeOff` with an absolute kprobe fetch.
   Require: oracle "delivered" ⇔ the kprobe reads the sentinel; every "miss" leaves the device
@@ -398,7 +413,9 @@ Required companion changes (product path, staged with the probe):
   strip-clobber class, in the write's route, before the probe's read. The gate is not the
   trigger, but each probe write is an added route and thus added exposure; the compat page-free
   write had ~1 panic in ~80 routes today (E1b ~68 + E4 ~12), against 0 in the diting's 40 select
-  routes. Open: characterize the rate and decide K/route. The POCO carries pstore/ramoops —
+  routes. The crash was the attempt's **first** probe write, so the landed-foreign rule above
+  cuts the per-boot exposure on the foreign path but does not remove that first write's risk.
+  Open: characterize the rate/class. The POCO carries pstore/ramoops —
   `/sys/fs/pstore/console-ramoops-0` (root) held this trace.
 - **E5 — regressions.** The diting 5.10 (select route, `.cfi_jt`) and OnePlus 6.6 (compat route)
   with the probe enabled, one series each.
