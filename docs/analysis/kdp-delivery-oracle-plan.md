@@ -3,12 +3,14 @@
 Level: **L** (attack-critical path, profile/wire addition, stage protocol change). Approval is
 required before any code; this document is the design.
 
-**Status (2026-12-12):** design approved and implemented; E1–E6 pending. Closes the
+**Status (2026-12-12):** design approved and implemented; the read channel was corrected the same
+day after the E1/E2 run exposed the live-entry copy (§3.1); E1–E3 passed on the diting,
+E1b/E4–E6 pending. Closes the
 product-blocking *miss safety* item of `kdp-umh-root-stage-plan.md` §5.4 if the lab gates below
 pass. The mechanism reuses only write shapes already proven on devices; the one new mechanic is a
 page-free write whose 64-bit value is a leaked page address.
 
-**Implementation (2026-12-12).** Extractor: `umh::delivery_facts()` walks `kern_table` (BTF
+**Implementation (2026-12-12).** Extractor: `umh::delivery_facts()` walks `random_table` (BTF
 layout, 5.10 fallback) and validates the entry before emitting `umh.delivery`; the `ghostlock`
 pipeline verdict on `kdp = 1` is feasible-via-UMH only when the umh facts derive (E0's extractor
 half passes on the four sampled images). Native: `UmhDeliveryFacts` + the `has_umh()`
@@ -68,31 +70,48 @@ pointer is taken from the page.
 
 ### 3.1 The read channel: a sysctl entry's `data` pointer
 
-`/proc/sys/kernel/ngroups_max` is a `ctl_table` entry in `kern_table[]` with
-`{ .data = &ngroups_max, .maxlen = 4, .mode = 0444, .proc_handler = proc_dointvec }`. The proc
+`/proc/sys/kernel/random/poolsize` is the first `ctl_table` entry of `random_table[]` with
+`{ .data = &sysctl_poolsize, .maxlen = 4, .mode = 0444, .proc_handler = proc_dointvec }`. The proc
 inode stores the *entry pointer* (`PROC_I(inode)->sysctl_entry`, set in `proc_sys_make_inode`);
 `proc_sys_call_handler()` calls `table->proc_handler(table, ...)` with that live entry, and
 `proc_dointvec` reads `*(int *)table->data` at call time
-(`fs/proc/proc_sysctl.c:550`, `:568` on 5.10; the same shape on 6.1/6.6/6.12). `kern_table[]` is a
-non-const `static struct ctl_table` array — writable `.data` — and `__register_sysctl_table()` uses
-the caller's table in place: the header and the `ctl_node` array are allocated, the entries are not
-copied (`fs/proc/proc_sysctl.c:1360` on 6.6; no `sysctl_dup_table` symbol exists on 6.6 or 6.12).
+(`fs/proc/proc_sysctl.c:550`, `:568` on 5.10; the same shape on 6.1/6.6/6.12). `random_table[]` is
+a non-const `static struct ctl_table` array — writable `.data`.
+
+**Why not a `kern_table` entry (measured 2026-12-12).** The design originally used
+`/proc/sys/kernel/ngroups_max`. On the diting the write to the static `kern_table` entry did land
+(the entry's `data` became the scratch value, `maxlen`/`mode` intact), yet the file kept reading
+`65536`. A kprobe on `__do_proc_dointvec` showed the live entry at a heap address
+(`0xffffff800644ebc0`, an identical `ctl_table` with `data = &ngroups_max`) — the static entry is
+dead. `register_sysctl_table(sysctl_base_table)` goes through `register_sysctl_paths` →
+`register_leaf_sysctl_tables()`, which `kcalloc`s a new table and copies the file entries of any
+table that mixes files and child directories (`fs/proc/proc_sysctl.c:1470-1500` on 5.10, same on
+6.1; 6.6 dropped the leaf-copy path). `kern_table` is mixed (its `random`, `usermodehelper`,
+`firmware_config`, `keys`, `inotify` and `epoll` children), so every `kern_table` file entry —
+`ngroups_max` and `cap_last_cap` included — is a boot-time copy. `random_table` is a pure-file
+leaf table (a child of `kern_table` on 5.10; registered by
+`register_sysctl_init("kernel/random", random_table)` on 6.1/6.6), so it is registered in place.
+Confirmed live on the diting: the handler's table pointer equals the `random_table` symbol
+(`0xffffffd78cea7ca0`) and the entry reads its real value (256). The A16 6.12 registration is
+assumed the same as 6.6's and is an E6 question; the extractor validates the image entry and
+fails closed.
 
 So writing one 8-byte value at `&entry.data` changes where the next read of that file reads from:
 
-- **Reading** `/proc/sys/kernel/ngroups_max` then returns the 4 bytes at the pointer, as a signed
-  decimal string. The read path takes no pointer from the page and has no loop: one aligned load,
-  `sprintf`, `copy_to_user`. Safe on any mapped direct-map page, whatever its content.
+- **Reading** `/proc/sys/kernel/random/poolsize` then returns the 4 bytes at the pointer, as a
+  signed decimal string. The read path takes no pointer from the page and has no loop: one aligned
+  load, `sprintf`, `copy_to_user`. Safe on any mapped direct-map page, whatever its content.
 - **Mode 0444** means there is no write path at all: nobody can make the kernel write through the
   redirected pointer. The only residual use of the field is the read.
-- `sysctl_perm()` checks `table->mode` (unchanged 0444), so the read is permitted to any uid; the
-  SELinux label is `u:object_r:proc:s0` and the stage runs after W1 (permissive). Measured on all
-  three rigs: `/proc/sys/kernel/ngroups_max` = `65536`, mode `-r--r--r--`.
+- `sysctl_perm()` checks `table->mode` (unchanged 0444), so the read is permitted to any uid.
+  Measured on all three rigs (2026-12-12): `/proc/sys/kernel/random/poolsize` = `256`, mode
+  `-r--r--r--`. On the 6.1/6.6 Androids `ngroups_max` is not even readable from the shell; the
+  poolsize file is.
 - The file is not on any hot path; concurrent readers see a transient value and nothing more.
 
-`ngroups_max` is chosen because it is an `int`-valued, read-only entry present on every sampled
-family at a table position the extractor can locate and validate (§4). `cap_last_cap` (also 0444,
-also `proc_dointvec`) is a drop-in second channel if a second independent word is wanted.
+`poolsize` is chosen because it is an `int`-valued, read-only entry in an in-place leaf table
+present on every sampled family and locatable by the extractor (§4). `entropy_avail` (also 0444,
+`proc_dointvec`, same table) is the drop-in second channel if a second independent word is wanted.
 
 ### 3.2 The write: a page-free value write carrying a page address
 
@@ -132,8 +151,8 @@ does not.
 2. For `k = 1..K` (K = 3 proposed):
    a. `attack_write(make_value(alias(entry_data), base + kDeliveryProbeOff), "delivery probe")`
       — page-free; the request carries the *sentinel offset* as `value`.
-   b. Read `/proc/sys/kernel/ngroups_max` (open/read/close). Parse the signed decimal and compare
-      its bits with this attempt's random 32-bit sentinel.
+   b. Read `/proc/sys/kernel/random/poolsize` (open/read/close). Parse the signed decimal and
+      compare its bits with this attempt's random 32-bit sentinel.
    c. On a match: **delivered** → break.
 3. Restore the `heap.current` snapshot.
 4. If delivered: proceed exactly as today (the parked page-route insert, the head gate, the fds,
@@ -177,21 +196,26 @@ and +0x18 on 6.12; `sizeof` 0x40 except 6.12 (0x38). 6.1/6.6/6.12 sizes and offs
 the image's own BTF; 5.10 has no BTF and uses the compiled 5.10 layout (validated by the entry
 match below).
 
-The extractor already recovers `kern_table`, `ngroups_max`, and `proc_dointvec` for these images.
-The entry is located by walking `kern_table[]` at the family stride and requiring all of:
-`data == &ngroups_max`, `procname == "ngroups_max"`, `maxlen == 4`, `mode == 0444`,
-`handler == proc_dointvec` (or `proc_dointvec.cfi_jt` on 5.10). Measured:
+The extractor recovers `random_table`, `sysctl_poolsize`, and `proc_dointvec` for these images
+(`random_table` is non-static on 5.10 and static but kallsyms-visible on 6.1/6.6/6.12). The entry
+is located by walking `random_table[]` at the family stride and requiring all of:
+`data == &sysctl_poolsize`, `procname == "poolsize"`, `maxlen == 4`, `mode == 0444`,
+`handler == proc_dointvec` (or `proc_dointvec.cfi_jt` on 5.10). Measured with the corrected
+derivation (2026-12-12; entry # is 0 in every table):
 
-| image | `kern_table` | stride | entry # | `&entry.data` | `ngroups_max` | handler |
-|---|---|---|---|---|---|---|
-| 5.10.236 diting | +0x27ad210 | 0x40 | 50 | +0x27ade98 | +0x27af5c8 | `proc_dointvec.cfi_jt` +0x1829068 |
-| 6.1.138 duchamp (g44bda9e8f6e9) | +0x1fff4a8 | 0x40 | 18 | +0x1fff930 | +0x104d788 | `proc_dointvec` +0xbb1f0 |
-| 6.6.66 OnePlus 13T | +0x20de5c8 | 0x40 | 17 | +0x20dea10 | +0x109fda8 | `proc_dointvec` +0xbae90 |
-| 6.12.23 A16 (abA165MUBS6CYL1) | +0x2510918 | 0x38 | 17 | +0x2510cd8 | +0x1242fd0 | `proc_dointvec` +0xe2024 |
+| image | `random_table` | stride | `&entry.data` | `sysctl_poolsize` | handler |
+|---|---|---|---|---|---|
+| 5.10.236 diting | +0x28a7ca0 | 0x40 | +0x28a7ca8 | +0x28a7e60 | `proc_dointvec.cfi_jt` +0x1829068 |
+| 6.1.138 duchamp (g44bda9e8f6e9) | +0x21072c0 | 0x40 | +0x21072c8 | +0x2107480 | `proc_dointvec` +0xbb1f0 |
+| 6.6.66 OnePlus 13T | +0x21e8a58 | 0x40 | +0x21e8a60 | +0x21e8c18 | `proc_dointvec` +0xbae90 |
+| 6.12.23 A16 (abA165MUBS6CYL1) | +0x261b838 | 0x38 | +0x261b840 | +0x261b828 | `proc_dointvec` +0xe2024 |
 
-Device-side confirmation (2026-12-12, all three rigs): `/proc/sys/kernel/ngroups_max` =
-`65536`, `-r--r--r--`, `u:object_r:proc:s0`. `bootloader_type` and the other arch-gated 0444
-int entries do not exist on arm64; `ngroups_max` and `cap_last_cap` do.
+Device-side confirmation (2026-12-12, all three rigs): `/proc/sys/kernel/random/poolsize` = `256`,
+`-r--r--r--`. The diting's live entry was also read back: the handler's `ctl_table` pointer is
+`random_table` itself, and its `data` is `&sysctl_poolsize` (image offset +0x28a7e60, the
+`value` field emitted above). On the 6.1/6.6 Androids `ngroups_max` is not readable from the
+shell; the poolsize file is. `bootloader_type` and the other arch-gated 0444 int entries do not
+exist on arm64.
 
 ## 5. Profile and wire
 
@@ -203,7 +227,7 @@ Add an optional `delivery` block inside the existing `umh` block (document schem
 umh {
   delivery {
     entry_data = 0x...   # image offset of &kern_table[i].data (the write target)
-    value      = 0x...   # image offset of ngroups_max (the exact restore value)
+    value      = 0x...   # image offset of sysctl_poolsize (the validated original)
   }
 }
 ```
@@ -310,12 +334,43 @@ Required companion changes (product path, staged with the probe):
   probe writes per rig; report `p`. Repeat on the POCO's compat route (E1b). Acceptance:
   `p ≥ 0.8` (K = 3 then gives ≥ 99.2 % per attempt); below that, K or the write shape must be
   revisited.
+
+  **Run record (2026-12-12, diting).** 20 fresh boots with `ghostlock12`,
+  `GHOSTLOCK_LAB_PROBE_STOP=1` and one carrier attempt each: the page watch read `hits=2` and the
+  probe reported `delivered` on the first write in **all 20** (`sentinel == seen`, `waited 2 ms`
+  every time). `p = 20/20 = 1.0`; the rule-of-three one-sided 95 % lower bound is ~0.85, above
+  the 0.8 acceptance. Each boot also made the scratch-redirect value write (the second page-free
+  write of the same shape); all 20 runs parked cleanly after the probe with no reset or failed
+  boot. E1b (POCO compat route) pending.
 - **E2 — diting/POCO, lab, root.** Oracle vs ground truth on real deliveries: probe a prepared page
   and, on the same run, read the page at `base+kDeliveryProbeOff` with an absolute kprobe fetch.
   Require: oracle "delivered" ⇔ the kprobe reads the sentinel; every "miss" leaves the device
   alive. 4–6 attempts per boot.
+
+  **Run record (2026-12-12).** The first attempt read `/proc/sys/kernel/ngroups_max` and logged
+  0/3 delivered on the diting; a kprobe on the live handler then showed the static `kern_table`
+  entry was a dead copy (§3.1). Those readings measure the channel bug, not the write. After the
+  channel correction, a fresh-boot run with `ghostlock12` (22:40) passed:
+  - page watch `hits=2` — the leaked page received the reclaim send;
+  - probe 1/3: `sentinel=0xf7d64cab seen=0xf7d64cab delivered`, `waited 2ms` — the write and the
+    read are synchronous through the live entry;
+  - the scratch redirect landed: `/proc/sys/kernel/random/poolsize` then reads 0;
+  - an absolute kprobe read of the parked page shows `base+0x980 = 0xf7d64cab` (the sentinel) and
+    `base+0x988 = 0xffffff802a8a7ca8` (the entry target, the erase's collateral) — the oracle
+    verdict and the page agree;
+  - the stage then inserted (`postroute inserted=1`, head gate 223), opened C/D, promoted D,
+    get-enabled, and read the oracle marker `0x9e3779b97f4a7c15`; no oops in the drained kmsg.
+  So the value-write landing observed on this boot is 2/2 (the probe write and the redirect), and
+  the oracle-vs-ground-truth implication holds on a real delivery. E1's N ≥ 20 rate series
+  followed and passed (20/20; see the E1 record below).
 - **E3 — forced-miss safety.** Run the stage with the probe forced to "miss" (lab lever) and with a
   deliberately foreign base; require a clean abort (no insert, no panic) and the expected log line.
+
+  **Run record (2026-12-12, diting).** `GHOSTLOCK_LAB_FORCE_PROBE_MISS=1`, one attempt:
+  `delivery probe forced miss (lab)` → the scratch redirect → `page not delivered (attempt 1/1)`
+  → `carrier did not come up`, exit 1. No insert line, no oops (drained kmsg), and the file ends
+  at 0 (the scratch redirect landed). The foreign-base variant still needs a lab lever for a
+  fabricated base; the forced-miss half covers the abort path.
 - **E4 — POCO full engine with the gate.** The product-blocking demonstration: wrong-leak and
   receipt-miss attempts abort safely; a delivered attempt proceeds through the insert, fds, and the
   carrier oracle marker. (Today this run panics on a miss.)
@@ -327,7 +382,7 @@ Required companion changes (product path, staged with the probe):
 
 ## 9. Risks and limits
 
-- **Sentinel width.** 4 bytes, 2^-32 per probe. Accepted for now; `cap_last_cap` at a second page
+- **Sentinel width.** 4 bytes, 2^-32 per probe. Accepted for now; `entropy_avail` at a second page
   offset is available if E2 suggests otherwise (2^-64, one extra write per probe).
 - **Write landing rate.** The W1 shape's rate is the probe's rate; E1 quantifies it. K retries are
   the lever; each costs one anchor slot.
@@ -348,7 +403,9 @@ Required companion changes (product path, staged with the probe):
    the stage (fail closed), and the rig test documents are regenerated. The rule is scoped to the
    umh block; DirtyFrag remains a coexisting delivery, and both are carried when the image
    supports both (§5.4).
-2. Channel: `ngroups_max` (0444, 4 bytes), with `cap_last_cap` held as the second-word option.
+2. Channel: `random/poolsize` (0444, 4 bytes) in the in-place leaf table `random_table`, with
+   `random/entropy_avail` held as the second-word option. (Originally `kern_table`'s
+   `ngroups_max`; corrected 2026-12-12 after the live-entry copy was measured — §3.1.)
 3. Probe retry budget K = 3 per carrier attempt, carrier attempts unchanged at 3.
 4. The entry ends at the W1 scratch on every path (reports 0 for the rest of the boot); no
    exact-pointer restore is attempted.

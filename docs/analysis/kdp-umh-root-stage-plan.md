@@ -50,7 +50,7 @@ the private root repo (`external/port/…`); the A16 image facts are from
 | Model-agnostic anchors (12/11) | done (both partial models; `nrp` 16/19) | §5.2.3 |
 | Carrier engine (insert → promotion → oracle) | done on 5.10/6.6; 6.1 on a valid delivery pending | §5.2.3 |
 | Leak identity (collisions + filter + gate + two groups) | done as far as statically possible; validated 5.10/6.1/6.6; not a formal proof | §5.2.3 |
-| Miss safety (fail-safe on a wrong leak) | implementation landed 2026-12-12; E1–E4 pending | §5.4, `kdp-delivery-oracle-plan.md` |
+| Miss safety (fail-safe on a wrong leak) | implementation + channel correction 2026-12-12; E1 passed on the diting (20/20, `p̂=1.0`, 2 ms), E2 verified (delivered page, oracle = the on-page sentinel, carrier oracle reached), E3 forced-miss abort clean; E1b/E4–E6 pending | §5.4, `kdp-delivery-oracle-plan.md` |
 | Slab order-0 fallback | open (boot-state dependent) | §5.2.3 |
 | Allocator receipt / delivery variance | open (6.6 3/4; POCO 1/4 at 10) | §5.2.3 |
 | POCO full engine on a matched run | pending (one wrong-leak attempt → panic) | §5.2.3 |
@@ -896,14 +896,17 @@ system-wide hot probe on the exploit run (known to reset the box).
   via `misc_seq_show`; measured on the POCO). Need a fail-safe gate before the insert — a delivery
   oracle that does not dereference the fake node. **Design ready (2026-12-12, pending approval):**
   `docs/analysis/kdp-delivery-oracle-plan.md` — point a read-only `proc_dointvec` sysctl entry's
-  `data` at the candidate page (`ngroups_max`, 0444), read the file for a per-attempt 32-bit
+  `data` at the candidate page (`random/poolsize`, 0444), read the file for a per-attempt 32-bit
   sentinel, and never insert on a miss. The read is one inline int load; the write is W1's proven
   page-free shape. Lab gates E0–E6 are in that document. **Implementation landed 2026-12-12:**
-  the extractor derives the entry on all four sampled images (diting +0x27ade98, POCO +0x1fff930,
-  OnePlus +0x20dea10, A16 +0x2510cd8; E0's extractor half passes); the profile model/parser
+  the extractor derives the entry on all four sampled images (diting +0x28a7ca8, POCO +0x21072c8,
+  OnePlus +0x21e8a60, A16 +0x261b840; E0's extractor half passes); the profile model/parser
   require `umh.delivery` (a hollow umh block refuses the stage); the native probes before the
   insert (K=3, heap.current snapshot/restore, W1-scratch end state, page-free-route guard); the
-  app's ladder offers both deliveries on a KDP image whose stage is complete.
+  app's ladder offers both deliveries on a KDP image whose stage is complete. **The read channel
+  was corrected the same day:** `kern_table` file entries are boot-time copies (the live entry is
+  a heap `kcalloc`, measured), so the first E1/E2 run could never see the write; the channel is
+  now `random_table`'s `poolsize` entry, which is registered in place — detail in that plan §3.1/§4.
 - **Leak identity.** The kernelsnitch scan accepts the first candidate on `collisions − 1` hash
   equalities with no second check: ~half the POCO runs at 4 were wrong; 4/4 at 6 and 6/6 at 10.
   The scan now (a) filters candidates that cannot be mm objects (stride-aligned inside a supported
