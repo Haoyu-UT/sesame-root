@@ -98,7 +98,14 @@ the verified set minus the victim, logger and lockers and pins those threads wit
 `pin_role`. The early-spray masks in §6 are the allocator's vectors, not the runtime placement.
 The `after-spray` row is activated and used.
 
-The `killable` table is the same minus gate and crash (the killer shares the victim).
+The `killable` table has no crasher (the killer shares the victim) and adds the ordered
+release's gate ahead of the lockers — the gate takes the first hold, locker slot 0 the second.
+The gate's class floor is **S1**, not the core_state row's S0: on rigs whose vendor core_ctl is
+active on every CPU (the 13T: S1 needed, S3 paused) an S0 ceiling leaves the gate with no
+eligible CPU; `PIN_STABLE` still prefers S0 where it exists (the diting/Xiaomi class the pauser
+cannot touch). The killable conflicts also name `gate`; the counts are logger 4, gate 3,
+locker 4, wake 4, early-spray 4, sentinel 3, leader 2. The 2026-12-12 QEMU run plans the
+killable layout on the same 8-CPU guest as `victim 0, logger 1, gate 2, lockers 3–5, wake 2`.
 
 **Co-residency is the `conflict` / `may_share` pair, by name.** A conflict declared in either row
 applies (the check is both ways, so the table does not repeat it); the requester's `may_share` is

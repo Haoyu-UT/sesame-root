@@ -479,7 +479,7 @@ void test_staged() {
     expect_cpu("ST wake", l, "wake", 6);
 }
 
-/* The killable trigger has no gate or crasher. */
+/* The killable trigger has the ordered-release gate and no crasher. */
 void test_killable() {
     cpu_fact f[4] = {
         fact(0, 2016000, 0, 1, 4, 4, 4, 0, 16, 0),
@@ -491,7 +491,10 @@ void test_killable() {
     pinning_layout l{};
     expect_int("K rc", plan(st, CPU_ALLOC_TRIGGER_KILLABLE, l), CPU_ALLOC_OK);
     expect_cpu("K victim", l, "victim", 4);
-    expect_int("K gate absent", pinning_find(&l, "gate"), -1);
+    /* The gate precedes the lockers and takes the other stable little; the
+     * logger keeps 0 by the stable rank's cpu-id tiebreak. */
+    expect_int("K gate present", pinning_find(&l, "gate") >= 0, 1);
+    expect_cpu("K gate", l, "gate", 1);
     expect_int("K crash absent", pinning_find(&l, "crash"), -1);
 }
 

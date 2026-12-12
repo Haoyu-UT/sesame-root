@@ -693,33 +693,47 @@ static const struct pinning_request timer_core[] = {
       c_leader_c, 3, c_leader_s, 1, "victim", NULL, 2, 2 },
 };
 
-/* The killable trigger: no gate and no crasher. */
-static const char *const k_logger[] = { "victim", "locker", "wake" };
-static const char *const k_locker_c[] = { "victim", "logger", "wake" };
-static const char *const k_wake_c[] = { "victim", "logger", "locker" };
-static const char *const k_early_c[] = { "victim", "logger", "locker" };
-static const char *const k_sentinel_c[] = { "victim", "logger" };
-static const char *const k_leader_c[] = { "logger" };
+/* The killable trigger: the ordered release's gate, no crasher.
+ *
+ * The gate's class floor is S1, not the core_state row's S0: on rigs whose
+ * vendor core_ctl is active on every CPU (the 13T: S1 needed, S3 paused, no
+ * S0 at all) an S0 ceiling would leave the gate with no eligible CPU.  S1 is
+ * the same liveness floor the killable victim uses -- the cores the
+ * controller keeps because it needs them.  PIN_STABLE still prefers S0 where
+ * it exists (the diting/Xiaomi class the pauser cannot touch). */
+static const char *const k_logger[] = { "victim", "gate", "locker", "wake" };
+static const char *const k_gate_c[] = { "victim", "logger", "locker" };
+static const char *const k_locker_c[] = { "victim", "logger", "gate", "wake" };
+static const char *const k_wake_c[] = { "victim", "logger", "gate", "locker" };
+static const char *const k_early_c[] = { "victim", "logger", "gate", "locker" };
+static const char *const k_sentinel_c[] = { "victim", "logger", "gate" };
+static const char *const k_leader_c[] = { "logger", "gate" };
 
 static const struct pinning_request timer_killable[] = {
     { "victim", PIN_EXACT, 1, CLS_S1, PIN_FAST, CPU_ALLOC_E_VICTIM,
       NULL, 0, NULL, 0, NULL, NULL, 0, 2 },
     { "logger", PIN_EXACT, 1, CLS_S3, PIN_STABLE, CPU_ALLOC_E_LOGGER,
-      k_logger, 3, NULL, 0, NULL, NULL, 0, 2 },
+      k_logger, 4, NULL, 0, NULL, NULL, 0, 2 },
+    /* The ordered release's first hold: a stable CPU, allocated before the
+     * lockers (whose slot 0 requests the second hold on the parent's 'D'
+     * observation).  The gate only has to keep the leader visible until the
+     * second-hold request; the second hold is the cover. */
+    { "gate", PIN_EXACT, 1, CLS_S1, PIN_STABLE, CPU_ALLOC_E_TRIGGER,
+      k_gate_c, 3, NULL, 0, NULL, NULL, 2, 2 },
     { "locker", PIN_EXACT, 3, CLS_S2, PIN_LOW, CPU_ALLOC_E_NO_CPU,
-      k_locker_c, 3, c_share_logger, 1, NULL, NULL, 2, 2 },
+      k_locker_c, 4, c_share_logger, 1, NULL, NULL, 2, 2 },
     { "wake", PIN_EXACT, 1, CLS_S1, PIN_LOW, CPU_ALLOC_E_NO_CPU,
-      k_wake_c, 3, c_share_logger, 1, NULL, NULL, 1, 1 },
+      k_wake_c, 4, c_share_logger, 1, NULL, NULL, 1, 1 },
     { "leak", PIN_MASK, 3, CLS_S3, PIN_STABLE, CPU_ALLOC_E_NO_CPU,
       c_leak_c, 1, NULL, 0, NULL, NULL, 1, 1 },
     { "early-spray", PIN_SET, 0, CLS_S3, PIN_FAST, CPU_ALLOC_E_NO_CPU,
-      k_early_c, 3, NULL, 0, NULL, "victim", 2, 2 },
+      k_early_c, 4, NULL, 0, NULL, "victim", 2, 2 },
     { "after-spray", PIN_SET, 0, CLS_S3, PIN_FAST, CPU_ALLOC_E_NO_CPU,
       NULL, 0, NULL, 0, NULL, NULL, 2, 2 },
     { "sentinel", PIN_ATTACHED, 1, CLS_S2, PIN_LOW, CPU_ALLOC_E_NO_CPU,
-      k_sentinel_c, 2, c_sentinel_s, 2, "locker", NULL, 2, 2 },
+      k_sentinel_c, 3, c_sentinel_s, 2, "locker", NULL, 2, 2 },
     { "leader", PIN_ATTACHED, 1, CLS_S2, PIN_LOW, CPU_ALLOC_E_NO_CPU,
-      k_leader_c, 1, c_leader_s, 1, "victim", NULL, 2, 2 },
+      k_leader_c, 2, c_leader_s, 1, "victim", NULL, 2, 2 },
 };
 
 int cpu_timer_layout_init(struct pinning_layout *l, int trigger)
