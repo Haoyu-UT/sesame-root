@@ -422,7 +422,6 @@ namespace ghostlock::route {
          * waiter the walk must not be pointed at, so the route has to fail
          * instead of running the dance. */
         bool stamped = true;
-        bool anchor_ok = true;
 
         /* The `lock` word decides where the walk's rt_mutex tree lives, for
          * both waiter shapes -- the anchor is not a compact-only object. The
@@ -459,10 +458,16 @@ namespace ghostlock::route {
                 *anchor_image, context->layout.lock_anchor_bytes,
                 context->layout.lock_anchor_stride, attempt, &slot);
             if (anchored == 0) {
-                anchor_ok = false;
-            } else {
-                lock_word = anchored;
+                /* Consumption-site fail-close (2026-12-12): the caller must
+                 * fail the route. The pre-fix code kept going with the
+                 * page-free lock word (0), stamped a fake waiter whose lock
+                 * the walk cannot dereference, and oopsed at
+                 * rt_mutex_adjust_prio_chain+0x188. */
+                pr_error("pselect anchor unavailable; refusing the route "
+                         "before the dance\n");
+                return false;
             }
+            lock_word = anchored;
         }
 
         /* Page dependence, for the record (measured 2026-12-02):
@@ -651,7 +656,7 @@ namespace ghostlock::route {
                            "note in pselect_put_waiter_word\n");
             }
         }
-        return stamped && anchor_ok;
+        return stamped;
     }
 } // namespace ghostlock::route
 

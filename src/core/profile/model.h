@@ -489,16 +489,12 @@ namespace ghostlock::profile {
          * the 5.10 shape (templates are not runnable profiles).
          *
          * See docs/analysis/waiter-layout-family-gating-plan.md. */
-        [[nodiscard]] bool compact_waiter_has_wake_state() const noexcept {
+        /* The release's rt_mutex_waiter family: does its +0x40 word pack
+         * `wake_state` with `prio` (5.15+), or is +0x40 a bare prio (5.10)?
+         * Shared by the accessor below and by the route entry's fact gate so
+         * the two readings cannot drift. */
+        [[nodiscard]] bool release_has_wake_state() const noexcept {
             if (!loaded_) return false;
-            /* A per-image waiter layout is authoritative when present: the
-             * compact shape with a wake_state field is 5.15/6.1, the
-             * non-compact shape is 6.6/6.12. The release predicate below
-             * covers a document that leaves the per-image shape null. */
-            if (values_.waiter.compact.has_value()) {
-                return *values_.waiter.compact != 0 &&
-                       values_.waiter.wake_state.has_value();
-            }
             unsigned major = 0;
             unsigned minor = 0;
             const char *p = release();
@@ -515,6 +511,33 @@ namespace ghostlock::profile {
             }
             if (major == 0) return values_.meta.kernel_major >= 6;
             return major > 5U || (major == 5U && minor >= 15U);
+        }
+
+        [[nodiscard]] bool compact_waiter_has_wake_state() const noexcept {
+            if (!loaded_) return false;
+            /* A per-image waiter layout is authoritative when present: the
+             * compact shape with a wake_state field is 5.15/6.1, the
+             * non-compact shape is 6.6/6.12. The release predicate below
+             * covers a document that leaves the per-image shape null. */
+            if (values_.waiter.compact.has_value()) {
+                return *values_.waiter.compact != 0 &&
+                       values_.waiter.wake_state.has_value();
+            }
+            return release_has_wake_state();
+        }
+
+        /* Consumption-site fail-close (2026-12-12): the routes stamp the fake
+         * waiter from these per-image facts, and a missing fact must not
+         * become a default. Measured: a v3 document without the waiter block
+         * ran the node stamp on a compact-waiter kernel, and the walk read
+         * waiter->lock (waiter+0x38) from the wrong stack word --
+         * rt_mutex_adjust_prio_chain+0x188. The route entry refuses instead. */
+        [[nodiscard]] bool waiter_layout_stated() const noexcept {
+            return loaded_ && values_.waiter.compact.has_value();
+        }
+
+        [[nodiscard]] bool waiter_wake_state_stated() const noexcept {
+            return loaded_ && values_.waiter.wake_state.has_value();
         }
 
         [[nodiscard]] const struct execution_settings *execution() const noexcept {

@@ -207,6 +207,38 @@ int32_t main(void) {
         std::fprintf(stderr, "waiter decode wrong\n");
         return 1;
     }
+    {
+        /* The route entry's consumption-site gate reads these. */
+        const profile::TargetProfile stated{decoded};
+        if (!stated.waiter_layout_stated() ||
+            !stated.release_has_wake_state() ||
+            !stated.waiter_wake_state_stated()) {
+            std::fprintf(stderr, "waiter facts not stated\n");
+            return 1;
+        }
+        /* A document without the waiter block is loadable (the parser keeps
+         * the block optional) but must not arm a route. */
+        std::string hollow(kDocument);
+        if (!replace_all(&hollow,
+                         "\"waiter\": { \"shape\": \"compact\", "
+                         "\"pi_tree\": 24, \"task\": 48, \"lock\": 56, "
+                         "\"wake_state\": 64 }",
+                         "\"waiter\": null")) {
+            std::fprintf(stderr, "the waiter removal did not apply\n");
+            return 1;
+        }
+        profile::kernel_offsets without = {};
+        char release[128] = {};
+        if (parse(hollow, &without, release, sizeof(release)) != 0) {
+            std::fprintf(stderr, "the waiter-less document did not decode\n");
+            return 1;
+        }
+        const profile::TargetProfile unstated{without};
+        if (unstated.waiter_layout_stated()) {
+            std::fprintf(stderr, "a waiter-less document states a layout\n");
+            return 1;
+        }
+    }
     if (decoded.offsets.init_task != 0x1ff0000 ||
         decoded.offsets.selinux_enforcing != 0x222a000 ||
         decoded.offsets.slide_nfulnl_logger != 0x1fe2000 ||
