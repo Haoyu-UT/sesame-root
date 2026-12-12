@@ -3,10 +3,20 @@
 Level: **L** (attack-critical path, profile/wire addition, stage protocol change). Approval is
 required before any code; this document is the design.
 
-**Status (2026-12-12):** design only. Closes the product-blocking *miss safety* item of
-`kdp-umh-root-stage-plan.md` §5.4 if the lab gates below pass. The mechanism reuses only write
-shapes already proven on devices; the one new mechanic is a page-free write whose 64-bit value is
-a leaked page address.
+**Status (2026-12-12):** design approved and implemented; E1–E6 pending. Closes the
+product-blocking *miss safety* item of `kdp-umh-root-stage-plan.md` §5.4 if the lab gates below
+pass. The mechanism reuses only write shapes already proven on devices; the one new mechanic is a
+page-free write whose 64-bit value is a leaked page address.
+
+**Implementation (2026-12-12).** Extractor: `umh::delivery_facts()` walks `kern_table` (BTF
+layout, 5.10 fallback) and validates the entry before emitting `umh.delivery`; the `ghostlock`
+pipeline verdict on `kdp = 1` is feasible-via-UMH only when the umh facts derive (E0's extractor
+half passes on the four sampled images). Native: `UmhDeliveryFacts` + the `has_umh()`
+requirement, `CarrierPagePlan.probe_off/probe_sentinel`, the sentinel fill, and the in-attempt
+probe with the page-free guard, the `heap.current` snapshot/restore and the W1-scratch end
+state. Profile-core: `umhStageComplete()` mirrors `has_umh()` and `pipelineOrder` offers both
+deliveries on a KDP image whose stage is complete. Host tests grow the delivery decode and the
+hollow-block refusal, the extractor's entry validation, and the two ladder cases.
 
 ## 1. Problem
 
@@ -291,11 +301,15 @@ Required companion changes (product path, staged with the probe):
   deliberately corrupted table yields a missing `delivery` block. Wire round-trip tests for the new
   keys; `native-host-tests` extended with the sentinel compare, the sysctl parse, and the page
   offset mapping.
-- **E1 — diting, lab, root.** Landing rate of the page-free value write, measured with a
-  *verifiable* value: point the entry at the W1 scratch (`value = scratch_alias + 0x100`, the exact
-  W1 write) and read `ngroups_max` (0 = landed, 65536 = missed). N = 20 per boot; report p. Repeat
-  on the POCO's compat route (E1b). Acceptance: `p ≥ 0.8` (K = 3 then gives ≥ 99.2 % per attempt);
-  below that, K or the write shape must be revisited.
+- **E1 — diting, lab, root.** Landing rate of the page-free value write, measured through E2's
+  run: with the kprobe confirming a delivered page, each probe read shows either the sentinel
+  (write landed) or not (write missed), so E2's per-probe log yields `p` directly. (The earlier
+  scratch/original alternation is dropped: restoring the entry to the original symbol with a value
+  write clobbers the neighbour at +8, which is `const` and lives in ``.rodata`` on 6.1+ — a
+  kernel write fault, so that shape is unsafe by construction and not in the product.) N ≥ 20
+  probe writes per rig; report `p`. Repeat on the POCO's compat route (E1b). Acceptance:
+  `p ≥ 0.8` (K = 3 then gives ≥ 99.2 % per attempt); below that, K or the write shape must be
+  revisited.
 - **E2 — diting/POCO, lab, root.** Oracle vs ground truth on real deliveries: probe a prepared page
   and, on the same run, read the page at `base+kDeliveryProbeOff` with an absolute kprobe fetch.
   Require: oracle "delivered" ⇔ the kprobe reads the sentinel; every "miss" leaves the device
