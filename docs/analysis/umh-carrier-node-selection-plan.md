@@ -2,134 +2,140 @@
 
 Level: **L** (profile/wire addition, app run-plan and UI, native consumption of a new fact).
 
-**Status (2026-12-13):** proposed. This is the design for the remaining product blocker found by
+**Status (2026-12-13):** proposed and reviewed; operator decisions recorded in §7. Implementation
+requires the operator's go-ahead. This is the design for the remaining product blocker found by
 the app-uid audit: the carrier's two misc nodes are a per-device, app-credential fact that neither
-the offline extractor nor the test-kernels store can supply. Approval is required before code.
+the offline extractor nor the test-kernels store can supply.
 
 ## 1. Problem
 
 The UMH stage's carrier insert needs two app-openable major-10 misc nodes with distinct minors.
 The compiled candidate list (`/dev/ashmem`, `/dev/uinput`, `/dev/fuse`) is not usable as the app:
 
-- `uinput` and `fuse` return `EACCES` for the app uid on all three lab rigs (they are
-  group/root-only); only `ashmem` opens, so the two-node requirement fails closed.
-- The nodes that *are* app-openable differ per ROM and are not image-derivable: diting
+- `uinput` and `fuse` return `EACCES` for the app uid on all three lab rigs (group/root-only);
+  only `ashmem` opens, so the two-node requirement fails closed.
+- The app-openable nodes differ per ROM and are not image-derivable: diting
   metis/migt/uhid/vhost-vsock, POCO ashmem_ignore_unset_prot_{exec,read}/
   ashmem_unpinning_enable, OnePlus gunyah/oplus_consumer_ir/vhost-vsock.
 - Ambient-open activity ("coldness") decides whether the fake miscdevice is opened by an
   unrelated process during the carrier window — the hot diting ashmem panics within ~1 s. The app
-  cannot observe ambient opens (no root before the helper), so coldness cannot be a runtime fact
-  for the stage.
+  cannot observe ambient opens, so coldness cannot be a runtime fact for the stage.
 - The intended target, the Samsung A16 (SM-A165M), is not in hand: its `/dev` set, modes/groups
-  and activity are unknown, and the offline test-kernels environment is image-derived only.
+  and activity are unknown, and the test-kernels environment is image-derived only.
 
-The lab and the app also differ in kind: every lab run was root from an adb shell with
+The lab and the app also differ in kind: all lab runs were root from an adb shell with
 `GHOSTLOCK_LAB_CARRIER_NODES` and `--load-prebuilt-profile`; the product runs as the app uid with
-its seccomp filter and a resolved profile. A lab-verified "ghostlock" profile therefore does not
-prove the app path.
+its seccomp filter and a resolved profile. A lab-verified "ghostlock" profile does not prove the
+app path.
 
-## 2. Consequences for profiles and the store (operator note, 2026-12-13)
+## 2. Consequences for profiles and the store (operator decision, 2026-12-13)
 
-**No GhostLock-UMH-route-only profile can be shipped from the local test-kernels environment.**
-The store profile describes the *image* (symbols, structs, umh block, delivery entry) and may
-state the ghostlock pipeline as a **capability**. The runtime choice of ghostlock requires the
-per-device node selection plus the app's own validation. Therefore:
+**No GhostLock-UMH-route-only profile ships from the local test-kernels environment — and no
+"capability-only" ghostlock verdict either.** A profile that cannot be run must not advertise the
+UMH pipeline. Concretely:
 
-- A store/test-kernels profile for a KDP image stays **dirtyfrag-first** (or dirtyfrag-only where
-  the second way applies); it is not marked UMH-only or supported-for-UMH.
-- The A16 bundled profile remains dirtyfrag-only; the UMH stage is offered only after the on-device
-  node selection and a real-device run (the standing "no supported profile without real-device
-  verification" rule).
-- The lab profiles used to exercise the stage are test artifacts; they may carry a node pair for
-  the lab, but they are not shipping profile orders.
+- The pipeline verdict requires the device's carrier-node pair in the document (image-only
+  extraction never has one), so a KDP image's store/test-kernels order is **dirtyfrag-only**, and
+  the output says the stage needs an on-device node selection.
+- The native requires a node source — the profile's pair, or the explicit lab env — and **fails
+  closed** without one. The compiled list is removed; there is no implicit fallback.
+- The A16 bundled profile remains dirtyfrag-only; the UMH stage is offered on a device only after
+  that device's selection exists and the native validates it at run time (the standing
+  "no supported profile without real-device verification" rule).
+- Lab profiles are test artifacts; they may carry a pair for the lab but are not shipping orders.
 
 ## 3. Design
 
-### 3.1 App: enumerate and test
+### 3.1 App: enumerate, test, hide dangerous nodes
 
 The app's generation/validation flow gains a carrier-node step:
 
 1. Enumerate `/dev` char devices with major 10, one level into subdirectories (e.g.
-   `/dev/dma_heap/*`); record path, minor, mode, owner/group, and the basename (the misc name
-   where the ROM names it so).
+   `/dev/dma_heap/*`); record path, minor, mode, owner/group.
 2. Test each in a **child process with a timeout** (`O_RDWR|O_NONBLOCK|O_CLOEXEC`, read 8 bytes,
    kill after a bounded interval) so a driver that ignores `O_NONBLOCK` cannot hang the UI. Mark
    openable/unopenable and record errno; a node whose open hangs or fails is not selectable.
-3. Show the list; require the user to pick **two distinct minors**. Nodes on the known-hot list
-   (ashmem and the per-rig names measured on 2026-12-13) are warned against; a first-use
-   acknowledgement says that a wrong or hot choice can reboot the phone during a run.
+3. **Known-dangerous names are hidden from the list, not merely warned about** (operator decision,
+   2026-12-13): the known-hot set (ashmem and the measured hot nodes) is filtered out, with a note
+   that some nodes are hidden for safety. Only unknown-hot nodes remain selectable; a one-line
+   residual-risk note suffices, no acknowledgement gate.
+4. The user picks **two distinct minors**.
 
-### 3.2 Storage and re-validation
+### 3.2 Storage and run-time validation (operator decision, 2026-12-13)
 
-- The selection is stored **per device** in app data, keyed by codename + kernel release + ROM
-  fingerprint. It is not part of the shared store profile.
-- Only the **paths** are stored. The minors are re-read on every run (they can change across
-  boots); the stage's fake minor is always the node's runtime minor.
-- Each run re-validates the saved pair (exists, major 10, openable, distinct minors) before the
-  stage starts; a missing or failed node refuses the run with a prompt to re-select. This also
-  covers a ROM update that renames or removes a node.
+- The selection is keyed by the **device name (codename)**, the same way the profile's other
+  per-device fields are — in the resolved document under `devices.<codename>.carrier_nodes`, and in
+  app data keyed by the same codename. No ROM fingerprint, node-set hash or stale-selection
+  machinery.
+- Only the **paths** are stored. Minors are never persisted; the engine reads them at run time.
+- At run time the engine validates the profile's pair against live facts: each path exists, is a
+  char device with major 10, opens with the engine's own credentials, and the two minors are
+  distinct. Any failure → **fail closed**; the stage does not run, and the app may prompt the user
+  to re-select. The engine's validation is the only enforcement; nothing auto-falls back.
 
-### 3.3 Overlay into the resolved profile
+### 3.3 Overlay and wire
 
-The app overlays the validated pair into the resolved document at run time, the way `mode` and
-`heap.collisions` are already written, as an optional block:
+The app writes the validated pair into the resolved document for the current device:
 
 ```hocon
-umh {
-  carrier {
-    nodes = ["/dev/metis", "/dev/migt"]   # optional, two paths, distinct runtime minors
+devices {
+  <codename> {
+    carrier_nodes = ["/dev/metis", "/dev/migt"]   # optional; two paths, distinct runtime minors
   }
 }
 ```
 
-Wire JSON: `umh.carrier.nodes = [string, string]` (schema 3, additive). The native's
-`probe_carrier_nodes` tries the profile's pair first, verifies every predicate at run time (stat,
-major 10, open, distinct minor) and fails closed if either fails; the compiled list remains a
-last-resort fallback for imported/lab profiles, and `GHOSTLOCK_LAB_CARRIER_NODES` keeps its
-priority for lab runs.
+Wire JSON: `devices.<codename>.carrier_nodes = [string, string]` (schema 3, additive). The native
+reads it for the current device and applies the §3.2 validation. `GHOSTLOCK_LAB_CARRIER_NODES`
+keeps priority for lab runs; there is no compiled default.
 
-### 3.4 Ladder and run-plan rule
+### 3.4 Ladder rule
 
-The app offers the ghostlock pipeline for a KDP document only when **all** of these hold: the
-document's umh block is complete (including `delivery`), the device has a saved node pair, and the
-pair passes the run-time re-validation. Otherwise the ladder stays dirtyfrag-first/only. The
-store's pipeline facts are unchanged (capability, not a runtime selection).
+The app offers the ghostlock pipeline only when the document's umh block is complete (including
+`delivery`) **and** the device block carries a pair that the engine validates at run time.
+Otherwise the ladder stays dirtyfrag-first/only. The store's pipeline facts/order never advertise
+the UMH stage.
 
-## 4. What the app can and cannot verify
+## 4. What the app and engine can verify
 
-- Can: existence, minor, mode/group, app-uid openability, distinctness, and that the pair is stable
-  for the run.
-- Cannot: ambient-open coldness. Mitigations: the hot-name warning, the acknowledgement, the
-  immediate `misc_list` restore after C/D open, and the fail-closed gate. Residual risk is owned by
-  the selection and documented in the app's warning text.
+- Can: existence, major, openability with the engine's credentials, distinct minors — the things
+  that blocked the audit.
+- Cannot: ambient-open coldness. Mitigations: known-hot names hidden, the short carrier window
+  (restore `misc_list` immediately after C/D open), and the fail-closed gate. The residual risk is
+  stated in the app's note.
 
 ## 5. Risks
 
-- **Hot node chosen.** A reboot during the run; the app cannot prevent it. Warn, default to the
-  safest known-cold candidates where the ROM matches a measured rig, and keep the window short.
+- **Unknown-hot node chosen.** A reboot during the run; the engine cannot prevent it. Mitigated by
+  hiding the measured-hot names and by the short window; the user can re-select after a failure.
 - **Blocking driver.** Handled by the child-process timeout; a hanging node is unselectable.
-- **Minors change.** Re-read every run (never persist a minor).
-- **Seccomp.** The node enumeration/open-test runs in the app process; the exploit flow's own
-  seccomp handling (W3 / the adb path) is unchanged and still to be validated in an app-uid run.
+- **Node changed by a ROM update or another device.** The engine's run-time validation fails
+  closed; the user re-selects. This is the accepted, deliberately simple behaviour.
+- **Seccomp.** The node test runs in the app process; the exploit flow's own seccomp handling
+  (W3 / the adb path) is unchanged and still to be validated in an app-uid run.
 - **A16 unknown.** The on-device selection is the only source; without a unit the A16 UMH path
   stays unshipped (E6).
 
 ## 6. Gates
 
 1. **App-uid node test on the lab rigs**: enumeration + open-test as the app's credentials matches
-   the 2026-12-13 audit (the negative uinput/fuse cases must remain unselectable).
-2. **Lab stage with a user-selected cold pair**: one delivered insert per rig using the profile's
-   `umh.carrier.nodes` (diting metis/migt, POCO ashmem control 122/123, OnePlus
-   gunyah/oplus_consumer_ir), oracle reached; the minors are the selected nodes'.
-3. **App-path run** on a lab rig: the profile overlay + the app's resolved pipeline, as the app
-   uid with seccomp (W3 or adb flow as appropriate).
-4. **A16**: on-device enumeration, selection and a supervised run when a unit is available (E6).
+   the 2026-12-13 audit (uinput/fuse unselectable; the hot names hidden).
+2. **Lab stage with a user-selected pair**: one delivered insert per rig using the device-block
+   pair (diting metis/migt, POCO ashmem control 122/123, OnePlus gunyah/oplus_consumer_ir), the
+   engine's run-time validation passing, the oracle reached.
+3. **Engine fail-closed gate**: a missing/unopenable/non-major-10/duplicate-minor pair refuses the
+   stage before any route; no compiled fallback.
+4. **App-path run** on a lab rig: the profile overlay + the app's resolved pipeline, as the app uid
+   with seccomp (W3 or the adb flow as appropriate).
+5. **A16**: on-device enumeration, selection and a supervised run when a unit is available (E6).
 
-## 7. Decisions for the operator
+## 7. Decisions (accepted 2026-12-13)
 
-- Confirm "no UMH-only store profile; the node pair is a per-device app overlay" (this document's
-  §2), and that the store/test-kernels profiles keep the capability-only semantics.
-- Confirm the app's warning/acknowledgement wording and whether known-hot names are hard-blocked
-  or only warned.
-- Confirm the per-device key (codename + kernel release + ROM fingerprint) and whether the
-  selection should survive a ROM update (re-validation will refuse stale nodes).
+1. **No capability-only UMH.** A profile that cannot run must not advertise the UMH pipeline; the
+   store/test-kernels order stays dirtyfrag-only, and the native requires a node source and fails
+   closed.
+2. **Known-dangerous nodes are hidden in the app UI** (filtered out of the selectable list), not
+   merely warned about.
+3. **The selection is keyed by device name**, like the profile's other per-device fields; only the
+   paths are stored, and the engine validates the pair against run-time facts and fails closed. No
+   fingerprint/hash/stale-selection machinery.
