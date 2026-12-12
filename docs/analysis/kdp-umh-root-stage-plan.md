@@ -46,14 +46,14 @@ trigger → restore/disarm.
 
 | gate | current evidence | product need |
 |---|---|---|
-| leak identity | ~half wrong at 4; 4/4 at 6, **6/6 at 10** (POCO); the scan takes the first hash-predicate match | carry `collisions=10`; a second independent collision set |
+| leak identity | ~half wrong at 4; 4/4 at 6, **6/6 at 10**; the scan takes the first hash-predicate match | `collisions=10` + two-group predicate + geometry filter + fail-closed gate (all in the build) |
 | slab order | SLUB order-0 fallback recurs on some boots | avoid/seed order-3, or an order-agnostic vehicle |
 | allocator receipt | the freed block is not always the block the send receives | drain/retry tuning; a delivery oracle |
 | miss safety | a miss + the `/proc/misc` gate read panics (foreign-page ride) | fail-safe gate before the insert |
 | app-uid path | all measurements ran as root | an app-uid (post-W1) delivery run |
 
 **Next experiments, in order.** (1) Miss safety — product-blocking. (2) Leak identity: validate
-`collisions ≥ 6` on diting/OnePlus and add the second collision set. (3) Order-0 fallback rate and
+`collisions=10` and the two-group find on diting/OnePlus. (3) Order-0 fallback rate and
 handling. (4) Delivery rate/variance per rig. (5) POCO full engine on a matched run. (6) 5.10
 regression with the 12/11 anchors. (7) A16 `6.12.23` profile and device gates. (8) Product path:
 UMH trigger/helper marker, restore values, cold app-openable nodes, app-uid, ship gates.
@@ -619,8 +619,15 @@ match cannot stop the sweep) and a **fail-closed leak gate** (after the vote, an
 aborts the prepare and is retried — it can never become the insert target). Built clean, lint 0,
 host tests pass, `cmp_disasm` identical on the strict targets; 3/3 MATCH with the new code at 10.
 Proposal: carry `kernel.heap.collisions = 10` in the POCO profile and validate it on the
-diting/OnePlus; the geometry filter and gate are product-path-safe (no lab lever). A second
-independent collision set remains the structural next step, as 10 is still statistical.
+diting/OnePlus; the geometry filter and gate are product-path-safe (no lab lever).
+**Second independent group (2026-12-12):** the finder now proves a second collision set in a
+different futex bucket (`&inc_futex[192]` vs `[128]`; `KERNELSNITCH_SECOND_COLLISIONS = 4`, i.e.,
+3 equalities) and `__mm_candidate_matches()` requires the candidate to satisfy both groups; a short
+second group fails the leak (fail closed, no silent weakening). Three fresh-boot runs at 10:
+group A screens 9–15/9, group B 6–15/3, identity 3/3, find ~4–9 s. Gates clean (`cmp_disasm`
+counts unchanged; only layout shifts). This is the closest thing to a proof available without a
+kernel read — still statistical, but a false candidate must now satisfy two independent
+predicates.
 
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
@@ -853,10 +860,12 @@ system-wide hot probe on the exploit run (known to reset the box).
   oracle that does not dereference the fake node, or a leak/order/delivery check.
 - **Leak identity.** The kernelsnitch scan accepts the first candidate on `collisions − 1` hash
   equalities with no second check: ~half the POCO runs at 4 were wrong; 4/4 at 6 and 6/6 at 10.
-  The scan now filters candidates that cannot be mm objects (stride-aligned inside a supported slab
-  order) so a structurally impossible false match cannot stop the sweep, and the prepare fails
-  closed when the final leak is implausible. Carry `collisions=10`, validate it on diting/OnePlus,
-  and add the second independent collision set (the threshold is statistical, not proof).
+  The scan now (a) filters candidates that cannot be mm objects (stride-aligned inside a supported
+  slab order) so a structurally impossible false match cannot stop the sweep, (b) requires a
+  **second independent collision group** (a different futex bucket) before a candidate matches,
+  and (c) fails the prepare closed when the final leak is implausible or either group is short.
+  Carry `collisions=10` and validate the two-group find on diting/OnePlus; it is a strong
+  statistical check, still not a formal proof.
 - **Order-0 slab fallback.** SLUB's `allocate_slab()` drops to `s->min` (order 0, 4 objects) under
   pressure/fragmentation, and an order-0 slab cannot be delivered by the order-3 vehicle
   (measured; boot-state dependent). Decide: avoid/seed order-3 slabs, detect the fallback, or an
