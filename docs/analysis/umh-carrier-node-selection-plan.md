@@ -208,15 +208,29 @@ not; GhostLock only for a document that carries a pair, never from image-only ex
 4. **App-path run** on a lab rig: the profile overlay + the app's resolved pipeline, as the app uid
    with seccomp (W3 or the adb flow as appropriate).
 
-   **Run record (2026-12-13, diting, app build 1045).** With the GhostLock route selected in the
-   app, the run completed (`state=completed`, `native exited code=0`, handoff ok, enforcing
-   restored). Its `profile.json` sidecar is the exact document handed to the native: it carries
-   the `umh` block **without** `delivery`, so the native's `has_umh()` is false and the run took
-   the classic W1→W1p→W2→W3 chain — the UMH stage was correctly not selected. The document also
-   lacked the pair, which was the pre-W1 overlay stat failing under Enforcing (fixed: the overlay
-   is now shape-only). A true app-uid UMH run needs a document whose `umh.delivery` is present —
-   by design that is a KDP profile (the diting asset is non-KDP and must not carry one), so this
-   gate stays with E6 unless a lab import of the test document is used.
+   **Run record (2026-12-13, diting, app builds 1045/1094).** With the GhostLock route selected
+   in the app, the run completed (`state=completed`, `native exited code=0`, handoff ok,
+   enforcing restored). Its `profile.json` sidecar carries the `umh` block **without**
+   `delivery`, so the native's `has_umh()` is false and the run took the classic W1→W1p→W2→W3
+   chain — the UMH stage was correctly not selected. The document also lacked the pair, the
+   pre-W1 overlay stat failing under Enforcing (fixed: the overlay is now shape-only).
+
+   **App-uid UMH run (build 1094, imported lab document).** The runtime document cannot be
+   imported as-is (`mode: invalid`, `safe_mode: invalid`); with those two run keys stripped, the
+   app accepted it (`外部 · select_stack`). The run reached the UMH stage **as the app uid**:
+   `carrier node=/dev/migt minor=122 second=/dev/uhid minor=239` — the picker's stored pair,
+   shape-overlaid pre-W1 and opened by the engine after W1 turned SELinux permissive. The
+   delivery probe did not deliver on this boot: run 1 had `landed/foreign` on attempt 1 then
+   write-misses and a `code=137` (the trimmer class, mid-retry); run 2, same boot, 9/9
+   write-misses and `carrier did not come up` with `native exited code=1` — the fail-closed path,
+   no panic. The same-boot zeroed-entry trap makes the retry's miss verdicts ambiguous (the
+   entry still pointed at the scratch, value 0). The app-uid pair/overlay/open path passes; the
+   app-uid delivery rate (0/12 on this boot) is a measurement item, not a crash class.
+
+   **Two app defects found while driving the UI.** (1) Under Enforcing the picker is empty
+   (§3.1); it also has no dismiss path — `保存` is the only exit and returns without closing
+   when fewer than two nodes are selected, so a user whose list is empty is stuck until the app
+   is killed. Both need fixing before the picker ships; neither blocks the engine-side work.
 5. **A16**: on-device enumeration, selection and a supervised run when a unit is available (E6).
 
    **Static re-check (2026-12-13).** The 5.10 `kern_table` copy finding had invalidated the old
