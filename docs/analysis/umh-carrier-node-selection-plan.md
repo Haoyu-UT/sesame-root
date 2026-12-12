@@ -167,9 +167,25 @@ not; GhostLock only for a document that carries a pair, never from image-only ex
    any case.
 3. **Engine fail-closed gate**: a missing/unopenable/non-major-10/duplicate-minor pair refuses the
    stage before any route; no compiled fallback.
+
+   **Run record (2026-12-13, diting, profile-only pairs).** Existing node twice:
+   `carrier nodes /dev/metis and /dev/metis share minor 124; refusing the stage`, exit 255.
+   A pair of `/dev/null` + `/dev/zero`: `carrier node /dev/null is not a major-10 char device;
+   refusing the stage`, exit 255. A nonexistent path refuses the same way (recorded under gate 2).
+   No run reached the prepare or a route.
 4. **App-path run** on a lab rig: the profile overlay + the app's resolved pipeline, as the app uid
    with seccomp (W3 or the adb flow as appropriate).
 5. **A16**: on-device enumeration, selection and a supervised run when a unit is available (E6).
+
+   **Static re-check (2026-12-13).** The 5.10 `kern_table` copy finding had invalidated the old
+   "no duplicate table ⇒ registered in place" reasoning, so the 6.12 registration path was read
+   from upstream v6.12: `register_sysctl_init("kernel/random", random_table)` →
+   `__register_sysctl_init` → `register_sysctl_sz` → `__register_sysctl_table` stores the
+   caller's table pointer (`init_header`: `head->ctl_table = table`) and allocates only the
+   header plus the `ctl_node` array; there is no `register_leaf_sysctl_tables` copy step and no
+   entry copy in the path. The local ACK 6.6.66 tree is identical. The delivery channel is
+   therefore expected to be in place on the A16; the device-side read-back (and the picker's
+   enumeration) stays open until a unit exists.
 
 ## 7. Decisions (accepted 2026-12-13)
 

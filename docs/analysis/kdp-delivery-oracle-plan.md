@@ -92,8 +92,17 @@ table that mixes files and child directories (`fs/proc/proc_sysctl.c:1470-1500` 
 leaf table (a child of `kern_table` on 5.10; registered by
 `register_sysctl_init("kernel/random", random_table)` on 6.1/6.6), so it is registered in place.
 Confirmed live on the diting: the handler's table pointer equals the `random_table` symbol
-(`0xffffffd78cea7ca0`) and the entry reads its real value (256). The A16 6.12 registration is
-assumed the same as 6.6's and is an E6 question; the extractor validates the image entry and
+(`0xffffffd78cea7ca0`) and the entry reads its real value (256). The A16 6.12 registration was
+re-checked against the upstream v6.12 source (2026-12-13): `register_sysctl_init("kernel/random",
+random_table)` expands to `__register_sysctl_init` → `register_sysctl_sz` →
+`__register_sysctl_table`, which allocates only the header and its `ctl_node` array and calls
+`init_header(header, …, table=random_table, 6)`; `head->ctl_table = table` stores the caller's
+pointer and lookup reads through `&head->ctl_table[ctl_node - head->node]`. There is no
+`register_leaf_sysctl_tables` copy step and no `kmemdup`/`kcalloc` of the entries anywhere in the
+6.12 registration path (the only copies are `new_dir`'s synthesized directory name and
+`new_links`, skipped for the default set `register_sysctl_init` uses). The local ACK 6.6.66 tree
+shows the identical path. So the poolsize entry is expected in place on 6.12 too; a device-side
+read-back on an A16 unit remains part of E6, and the extractor validates the image entry and
 fails closed.
 
 So writing one 8-byte value at `&entry.data` changes where the next read of that file reads from:
