@@ -7,8 +7,10 @@
 #include <array>
 #include <cstring>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ghostlock::profile {
     /* PROFILE-SUGGEST-01: only kernel geometry (kernel_major, symbol and struct
@@ -139,6 +141,10 @@ namespace ghostlock::profile {
         /* `sizeof(struct rt_mutex)` from BTF; the anchor's slot spacing must
          * not be smaller. Absent = the route's compiled minimum. */
         std::optional<uint32_t> rt_mutex_size;
+        /* devices.<id>.umh_carrier_nodes: the carrier pair the user selected on
+         * this device. Empty = unstated (the lab env can still supply one).
+         * The stage validates the pair at run time and fails closed. */
+        std::vector<std::string> umh_carrier_nodes;
     };
 
     /* Per-image `struct rt_mutex_waiter` shape. The field offsets are emitted
@@ -658,6 +664,12 @@ namespace ghostlock::profile {
         /* The KDP-safe stage facts. A profile without a complete core set has
          * no stage: the caller must not substitute defaults. */
         [[nodiscard]] const UmhFacts &umh() const noexcept { return values_.umh; }
+
+        /* The per-device carrier pair (empty when unstated). The stage requires
+         * a pair from here or from the lab env and validates it at run time. */
+        [[nodiscard]] const std::vector<std::string> &umh_carrier_nodes() const noexcept {
+            return values_.misc.umh_carrier_nodes;
+        }
 
         [[nodiscard]] bool has_umh() const noexcept {
             if (!loaded_) return false;

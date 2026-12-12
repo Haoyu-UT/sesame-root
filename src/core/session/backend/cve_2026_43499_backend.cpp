@@ -425,87 +425,96 @@ namespace ghostlock::session::backend {
             return true;
         }
 
-        /* Two major-10 nodes the app uid can open, with distinct minors. The
+        /* Two major-10 nodes the app can open, with distinct minors. The
          * carrier needs them because misc_open returns the first minor match:
          * two opens of one node both bind C, so fd_d must be opened on a
-         * second node that D shadows (validated in QEMU: C=127 /dev/ashmem,
-         * D=223 /dev/uinput). /dev/ashmem is the diting's (0666); the A16 has
-         * no ashmem and /dev/fuse is 0600 root there, so the list is ordered
-         * by usefulness and the probe fails closed. */
+         * second node that D shadows. The pair is the user's per-device choice
+         * (devices.<id>.umh_carrier_nodes) or the explicit lab env; there is
+         * no compiled fallback. A missing, non-major-10, unopenable or
+         * duplicate pair refuses the stage (fail closed). Known-hot nodes
+         * (ashmem, metis on some ROMs, ...) are hidden in the app's picker
+         * because an ambient open of the fake minor panics; see
+         * docs/analysis/umh-carrier-node-selection-plan.md. */
         bool probe_carrier_nodes(const char **path, uint32_t *minor_out,
                                  const char **path2, uint32_t *minor2_out) {
-            static const char *const candidates[] = {
-                    "/dev/ashmem", "/dev/uinput", "/dev/fuse"};
-            /* Lab lever (2026-12-03): a landed insert puts the fake miscdevice
-             * at the head of misc_list. Any ambient open of the same minor
-             * binds the fake fops, whose simple_attr `get` word overlaps
-             * miscdevice.minor -- a read then calls (minor) as a function
-             * pointer and panics (panic_on_oops=1). /dev/ashmem (127) is opened
-             * and read constantly on this ROM, so a carrier on 127 panics the
-             * box within ~1 s of the insert. GHOSTLOCK_LAB_CARRIER_NODES lets a
-             * lab run choose two cold nodes, e.g. "/dev/uinput:/dev/fuse". */
-            /* static: the returned path pointers outlive this call */
+            /* static: the returned lab paths outlive this call */
             static char lab_nodes_buf[128];
             memset(lab_nodes_buf, 0, sizeof(lab_nodes_buf));
+            const char *pair[2] = {nullptr, nullptr};
             const char *lab_nodes = getenv("GHOSTLOCK_LAB_CARRIER_NODES");
-            const char *lab_candidates[3] = {nullptr, nullptr, nullptr};
-            const char *const *list = candidates;
-            if (lab_nodes != nullptr && lab_nodes[0] != 0 &&
-                strlen(lab_nodes) < sizeof(lab_nodes_buf)) {
+            if (lab_nodes != nullptr && lab_nodes[0] != 0) {
+                if (strlen(lab_nodes) >= sizeof(lab_nodes_buf)) {
+                    pr_error("umh stage: GHOSTLOCK_LAB_CARRIER_NODES is too "
+                             "long; refusing the stage\n");
+                    return false;
+                }
                 memcpy(lab_nodes_buf, lab_nodes, strlen(lab_nodes) + 1);
                 char *sep = strchr(lab_nodes_buf, ':');
-                if (sep != nullptr) {
-                    *sep = 0;
-                    lab_candidates[0] = lab_nodes_buf;
-                    lab_candidates[1] = sep + 1;
-                    list = lab_candidates;
+                if (sep == nullptr || sep == lab_nodes_buf || sep[1] == 0) {
+                    pr_error("umh stage: GHOSTLOCK_LAB_CARRIER_NODES must be "
+                             "p1:p2; refusing the stage\n");
+                    return false;
+                }
+                *sep = 0;
+                pair[0] = lab_nodes_buf;
+                pair[1] = sep + 1;
+            } else {
+                const auto &nodes = g_exploit_session.profile.umh_carrier_nodes();
+                if (nodes.size() == 2) {
+                    pair[0] = nodes[0].c_str();
+                    pair[1] = nodes[1].c_str();
                 }
             }
-            int32_t found = 0;
-            for (int32_t ci = 0; ci < 3; ci++) {
-                const char *candidate = list[ci];
-                if (candidate == nullptr) continue;
+            if (pair[0] == nullptr || pair[1] == nullptr ||
+                pair[0][0] != '/' || pair[1][0] != '/') {
+                pr_error("umh stage: no carrier-node pair "
+                         "(devices.<id>.umh_carrier_nodes or "
+                         "GHOSTLOCK_LAB_CARRIER_NODES); refusing the stage\n");
+                return false;
+            }
+            for (int32_t i = 0; i < 2; i++) {
                 struct stat st {};
-                if (stat(candidate, &st) != 0 || !S_ISCHR(st.st_mode) ||
+                if (stat(pair[i], &st) != 0 || !S_ISCHR(st.st_mode) ||
                     major(st.st_rdev) != 10) {
-                    continue;
+                    pr_error("umh stage: carrier node %s is not a major-10 "
+                             "char device; refusing the stage\n", pair[i]);
+                    return false;
                 }
-                const uint32_t candidate_minor =
+                const uint32_t node_minor =
                         static_cast<uint32_t>(minor(st.st_rdev));
-                if (found == 1 && candidate_minor == *minor_out) continue;
+                if (i == 1 && node_minor == *minor_out) {
+                    pr_error("umh stage: carrier nodes %s and %s share minor "
+                             "%u; refusing the stage\n", pair[0], pair[1],
+                             node_minor);
+                    return false;
+                }
                 /* A missed insert leaves both carrier fds on this real device,
                  * and the oracle reads through them: the node must return
                  * promptly rather than block. O_NONBLOCK rides every later
                  * open of this path for the same reason. */
-                support::UniqueFd probe(open(candidate,
+                support::UniqueFd probe(open(pair[i],
                                              O_RDWR | O_NONBLOCK | O_CLOEXEC));
                 if (!probe.valid()) {
-                    pr_info("umh stage: carrier node %s not openable errno=%d\n",
-                            candidate, errno);
-                    continue;
+                    pr_error("umh stage: carrier node %s not openable errno=%d; "
+                             "refusing the stage\n", pair[i], errno);
+                    return false;
                 }
-                /* With O_NONBLOCK the read returns at once for this candidate
-                 * set (ashmem/uinput have no read op, fuse honours the flag);
-                 * a driver that ignores the flag would hang here, which is
-                 * exactly why the fds below keep O_NONBLOCK too. */
                 char sink[8];
                 const ssize_t probed = read(probe.get(), sink, sizeof(sink));
                 if (probed > 0) {
                     pr_info("umh stage: carrier node %s reads %zd bytes\n",
-                            candidate, probed);
+                            pair[i], probed);
                 }
                 probe.reset();
-                if (found == 0) {
-                    *path = candidate;
-                    *minor_out = candidate_minor;
-                    found = 1;
+                if (i == 0) {
+                    *path = pair[0];
+                    *minor_out = node_minor;
                 } else {
-                    *path2 = candidate;
-                    *minor2_out = candidate_minor;
-                    return true;
+                    *path2 = pair[1];
+                    *minor2_out = node_minor;
                 }
             }
-            return false;
+            return true;
         }
 
         /* misc_proc_show() walks misc_list and prints minor+name only -- no

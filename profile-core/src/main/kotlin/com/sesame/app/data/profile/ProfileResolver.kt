@@ -200,18 +200,54 @@ object ProfileResolver {
                 errors += ConfigError("devices.$name", "not an object")
                 continue
             }
-            checkKeys(entry, listOf("phys"), "devices.$name", errors)
-            val phys = entry["phys"] ?: continue
-            val body = phys as? Map<*, *> ?: run {
-                errors += ConfigError("devices.$name.phys", "not an object")
-                continue
+            checkKeys(entry, listOf("phys", "umh_carrier_nodes"), "devices.$name", errors)
+            val phys = entry["phys"]
+            if (phys != null) {
+                val body = phys as? Map<*, *> ?: run {
+                    errors += ConfigError("devices.$name.phys", "not an object")
+                    continue
+                }
+                checkKeys(body, listOf("load", "offset"), "devices.$name.phys", errors)
+                for (key in listOf("load", "offset")) {
+                    if (!body.containsKey(key)) {
+                        errors += ConfigError("devices.$name.phys.$key", "missing")
+                    } else if (body[key] != null && unsigned(body[key]) == null) {
+                        errors += ConfigError("devices.$name.phys.$key", "not an address")
+                    }
+                }
             }
-            checkKeys(body, listOf("load", "offset"), "devices.$name.phys", errors)
-            for (key in listOf("load", "offset")) {
-                if (!body.containsKey(key)) {
-                    errors += ConfigError("devices.$name.phys.$key", "missing")
-                } else if (body[key] != null && unsigned(body[key]) == null) {
-                    errors += ConfigError("devices.$name.phys.$key", "not an address")
+            /* The per-device carrier pair: two absolute node paths, meaningful
+             * only for a document that states the umh stage. The engine
+             * validates the pair against live facts and fails closed. */
+            val nodes = entry["umh_carrier_nodes"]
+            if (nodes != null) {
+                if (document["umh"] == null) {
+                    errors += ConfigError(
+                        "devices.$name.umh_carrier_nodes",
+                        "requires the umh block",
+                    )
+                }
+                val list = nodes as? List<*> ?: run {
+                    errors += ConfigError(
+                        "devices.$name.umh_carrier_nodes", "not a list",
+                    )
+                    continue
+                }
+                if (list.size != 2) {
+                    errors += ConfigError(
+                        "devices.$name.umh_carrier_nodes",
+                        "exactly two node paths",
+                    )
+                }
+                for (item in list) {
+                    val path = item as? String
+                    if (path == null || !path.startsWith("/")) {
+                        errors += ConfigError(
+                            "devices.$name.umh_carrier_nodes",
+                            "not an absolute node path",
+                        )
+                        break
+                    }
                 }
             }
         }
@@ -830,14 +866,29 @@ object ProfileResolver {
          * with a hollow stage keeps today's DirtyFrag-only refusal, and a
          * complete one offers both deliveries (the superset rule). */
         if (kdp) {
-            return if (umhStageComplete(document)) {
-                listOf("dirtyfrag", "ghostlock")
-            } else {
-                listOf("dirtyfrag")
-            }
+            /* No carrier, no UMH: the stage needs the device's
+             * umh_carrier_nodes pair (validated by the engine at run time).
+             * DirtyFrag is a preference when feasible, not a hard gate, so a
+             * complete stage with the pair and an infeasible DirtyFrag yields
+             * a ghostlock-only order. */
+            val dirty = kernel?.get("dirtyfrag") == "feasible"
+            val umhAvailable = umhStageComplete(document) &&
+                carrierNodes(document).size == 2
+            val order = mutableListOf<String>()
+            if (dirty) order.add("dirtyfrag")
+            if (umhAvailable) order.add("ghostlock")
+            return order
         }
         val verdict = kernel?.get("dirtyfrag") as? String
         return if (verdict == "feasible") listOf("dirtyfrag", "ghostlock") else listOf("ghostlock")
+    }
+
+    /** The resolved device's carrier pair (`devices.<id>.umh_carrier_nodes`), or empty. */
+    fun carrierNodes(document: Map<String, Any?>): List<String> {
+        val devices = document["devices"] as? Map<*, *> ?: return emptyList()
+        val entry = devices.values.firstOrNull() as? Map<*, *> ?: return emptyList()
+        val raw = entry["umh_carrier_nodes"] as? List<*> ?: return emptyList()
+        return raw.mapNotNull { it as? String }
     }
 
     /**

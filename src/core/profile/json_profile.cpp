@@ -314,7 +314,7 @@ namespace ghostlock::json_profile {
             "simple_attr_fmt",  "simple_attr_mutex", "fops_owner",
             "fops_llseek",      "fops_read",        "fops_write",
         };
-        const char *const kDeviceKeys[] = {"phys"};
+        const char *const kDeviceKeys[] = {"phys", "umh_carrier_nodes"};
         const char *const kPhysKeys[] = {"load", "offset"};
         const char *const kGhostlockKeys[] = {
             "syscall", "carrier", "anchor", "syscalls", "module", "execution",
@@ -695,15 +695,47 @@ namespace ghostlock::json_profile {
             if (!want_object(device, "devices.<id>", c)) return false;
             if (!keys_of(device, kDeviceKeys, "devices.<id>", c)) return false;
             const gl_json_value *phys = member(device, "phys");
-            if (null_or_absent(phys)) return true;
-            if (!want_object(phys, "devices.<id>.phys", c)) return false;
-            if (!keys_of(phys, kPhysKeys, "devices.<id>.phys", c)) return false;
-            if (!opt_u64(phys, "load", "devices.<id>.phys",
-                         out->misc.kernel_phys_load, c)) {
-                return false;
+            if (!null_or_absent(phys)) {
+                if (!want_object(phys, "devices.<id>.phys", c)) return false;
+                if (!keys_of(phys, kPhysKeys, "devices.<id>.phys", c)) return false;
+                if (!opt_u64(phys, "load", "devices.<id>.phys",
+                             out->misc.kernel_phys_load, c)) {
+                    return false;
+                }
+                if (!opt_u64(phys, "offset", "devices.<id>.phys",
+                             out->misc.kernel_phys_offset, c)) {
+                    return false;
+                }
             }
-            return opt_u64(phys, "offset", "devices.<id>.phys",
-                           out->misc.kernel_phys_offset, c);
+            /* The user's carrier pair for this device: exactly two absolute
+             * node paths. The stage validates them at run time (major 10,
+             * openable, distinct minors) and fails closed; this parser only
+             * enforces the shape. */
+            const gl_json_value *nodes = member(device, "umh_carrier_nodes");
+            if (null_or_absent(nodes)) return true;
+            if (nodes->type != GL_JSON_ARRAY) {
+                return fail(c, "devices.<id>.umh_carrier_nodes is not an array");
+            }
+            int32_t count = 0;
+            for (const gl_json_member *m = nodes->members; m != nullptr; m = m->next) {
+                if (m->value == nullptr || m->value->type != GL_JSON_STRING ||
+                    m->value->string == nullptr || m->value->string[0] != '/') {
+                    return fail(c,
+                                "devices.<id>.umh_carrier_nodes entries are not "
+                                "absolute node paths");
+                }
+                count++;
+            }
+            if (count != 2) {
+                return fail(c,
+                            "devices.<id>.umh_carrier_nodes must carry exactly "
+                            "two paths");
+            }
+            out->misc.umh_carrier_nodes.clear();
+            for (const gl_json_member *m = nodes->members; m != nullptr; m = m->next) {
+                out->misc.umh_carrier_nodes.emplace_back(m->value->string);
+            }
+            return true;
         }
 
         bool map_anchor(const gl_json_value *ghostlock,

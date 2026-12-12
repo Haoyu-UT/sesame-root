@@ -480,6 +480,37 @@ int32_t main(void) {
             !expect_refusal(bad_umh, "unknown umh key")) {
             return 1;
         }
+
+        /* The per-device carrier pair decodes, and its shape is enforced:
+         * exactly two absolute node paths. */
+        std::string with_nodes(with_umh);
+        if (!replace_all(&with_nodes,
+                         "\"duchamp\": { \"phys\"",
+                         "\"duchamp\": { \"umh_carrier_nodes\": "
+                         "[\"/dev/metis\", \"/dev/migt\"], \"phys\"")) {
+            std::fprintf(stderr, "the carrier-node insertion did not apply\n");
+            return 1;
+        }
+        profile::kernel_offsets node_offsets = {};
+        char node_release[128] = {};
+        if (parse(with_nodes, &node_offsets, node_release,
+                  sizeof(node_release)) != 0) {
+            std::fprintf(stderr, "the carrier-node document did not decode\n");
+            return 1;
+        }
+        const profile::TargetProfile node_stage{node_offsets};
+        if (node_stage.umh_carrier_nodes().size() != 2 ||
+            node_stage.umh_carrier_nodes()[0] != "/dev/metis" ||
+            node_stage.umh_carrier_nodes()[1] != "/dev/migt") {
+            std::fprintf(stderr, "the carrier-node pair decoded wrong\n");
+            return 1;
+        }
+        std::string one_node(with_nodes);
+        if (!replace_all(&one_node, "[\"/dev/metis\", \"/dev/migt\"]",
+                         "[\"/dev/metis\"]") ||
+            !expect_refusal(one_node, "exactly two paths")) {
+            return 1;
+        }
     }
 
     /* Refusals: the old wire bytes, malformed text, a duplicate key, an
