@@ -3,12 +3,13 @@
 Level: **L** (attack-critical path: a new root stage, a new kernel-object hijack, profile/wire
 contract, new handoff).
 
-**Status (2026-12-12):** the page-delivery mechanism is proven on 5.10.236 (diting), 6.6.66
-(OnePlus 13T, including the CN ROM) and 6.1.138 (POCO), and the carrier engine works on 5.10 and
-6.6; the POCO delivery is byte-verified, and the 6.1 engine on a valid delivery is the next gate.
-Family differences are carried as profile facts, not version gates. The product is gated by
-**miss safety** (a delivery miss panics in the stage's own `/proc/misc` gate; the fail-safe design is
-`docs/analysis/kdp-delivery-oracle-plan.md`), a **verifiable leak
+**Status (2026-12-13):** the page-delivery mechanism is proven on 5.10.236 (diting), 6.6.66
+(OnePlus 13T, including the CN ROM) and 6.1.138 (POCO), and the carrier engine works on 5.10, 6.6
+and — on a delivered page behind the new gate — 6.1 (first gated run reached the carrier oracle,
+2026-12-13). Family differences are carried as profile facts, not version gates. The product is
+gated by **miss safety** (the delivery probe now refuses a mistaken page before the insert:
+E1–E4 on the diting/POCO; remaining gates in `docs/analysis/kdp-delivery-oracle-plan.md`), a
+**verifiable leak
 identity** (the scan can pick a false mm; the scan now filters structurally impossible candidates,
 fails closed on an implausible leak, and requires two independent collision groups —
 `collisions=10` measured 6/6 on the POCO, and the two-group find is validated on 5.10/6.1/6.6) and
@@ -48,12 +49,12 @@ the private root repo (`external/port/…`); the A16 image facts are from
 |---|---|---|
 | Delivery groom/drain/reclaim | done on 5.10/6.1/6.6; POCO byte-verified | §5.2.3 |
 | Model-agnostic anchors (12/11) | done (both partial models; `nrp` 16/19) | §5.2.3 |
-| Carrier engine (insert → promotion → oracle) | done on 5.10/6.6; 6.1 on a valid delivery pending | §5.2.3 |
+| Carrier engine (insert → promotion → oracle) | done on 5.10/6.6; 6.1 passed once on a delivered page (2026-12-13) | §5.2.3 |
 | Leak identity (collisions + filter + gate + two groups) | done as far as statically possible; validated 5.10/6.1/6.6; not a formal proof | §5.2.3 |
-| Miss safety (fail-safe on a wrong leak) | implementation + channel correction 2026-12-12; E1 passed on the diting (20/20, `p̂=1.0`, 2 ms), E2 verified (delivered page, oracle = the on-page sentinel, carrier oracle reached), E3 forced-miss abort clean; E1b/E4–E6 pending | §5.4, `kdp-delivery-oracle-plan.md` |
+| Miss safety (fail-safe on a wrong leak) | implementation + channel correction 2026-12-12; E1 passed on the diting (20/20, `p̂=1.0`, 2 ms); E1b passed on the POCO compat route (first-write changed 20/20, 2 ms; 6/20 delivered); E2 verified (oracle = the on-page sentinel, carrier oracle reached); E3 forced-miss abort clean; E4: delivered runs + safe fail-closed pass on the POCO, but one compat page-free write panicked (NULL waiter lock, strip-clobber class) — route stability investigation open; E5/E6 pending | §5.4, `kdp-delivery-oracle-plan.md` |
 | Slab order-0 fallback | open (boot-state dependent) | §5.2.3 |
-| Allocator receipt / delivery variance | open (6.6 3/4; POCO 1/4 at 10) | §5.2.3 |
-| POCO full engine on a matched run | pending (one wrong-leak attempt → panic) | §5.2.3 |
+| Allocator receipt / delivery variance | open (6.6 3/4; POCO 6/20 at 10 delivered pages, first-write landing 20/20) | §5.2.3 |
+| POCO full engine on a matched run | passed once behind the gate (delivered attempt → insert/fds/promotion/oracle, 2026-12-13); repeat + miss-retry series running | §5.2.3 |
 | 5.10 regression with the 12/11 anchors | pending | §5.4 |
 | A16 `6.12.23` | unmeasured (image-derived only) | §7 |
 | Product path (UMH trigger/restore/cold nodes/app-uid) | open | §5.4 |
@@ -923,9 +924,20 @@ system-wide hot probe on the exploit run (known to reset the box).
 - **Allocator receipt / delivery variance.** The unmovable order-3 supply is tiny (318 before the
   run, 0 after the drain on the POCO), ambient frees compete, and 6.6 can place a freed block at
   the list tail (`buddy_merge_likely`); the retry rounds did not help. Tune the drain/anchors and
-  measure the per-rig delivery rate (6.6 measured 3/4; the number to beat).
+  measure the per-rig delivery rate (6.6 measured 3/4; 6.1 measured 6/20 delivered pages on 20
+  fresh boots at `collisions=10`, 2026-12-12/13 — the number to beat).
 - **POCO full engine** on a matched/delivered run (6.1 insert/promotion/oracle); safe to repeat
-  only once miss safety lands.
+  once miss safety has landed (it has: the 2026-12-13 runs inserted only behind the gate).
+- **Compat page-free write stability (new, 2026-12-13).** The POCO's compat page-free value write
+  — the probe's own route — panicked once in ~80 routes: `Unable to handle kernel NULL pointer
+  dereference at 0`, `_raw_spin_trylock+0x1c` ← `rt_mutex_adjust_prio_chain+0x130` ←
+  `rt_mutex_adjust_pi` ← `__sched_setscheduler` ← `sched_setattr` (compat), comm `ghostlock32`.
+  The walk met a waiter whose `lock` was NULL: the strip-clobber class, in the write before the
+  probe's read (page watch `hits=0`, log ends at `page-free write ready`). The gate cannot prevent
+  a route crash; every probe write is added exposure. The POCO recovers the trace from pstore
+  (`/sys/fs/pstore/console-ramoops-0`, root). Characterize the rate (panic_on_oops=0 + drain, or
+  count against route totals) and decide whether K=1, a different probe route, or route hardening
+  is the mitigation.
 - **5.10 regression** with the 12/11 anchor shape (the diting passed with 6/5).
 - **Binder UMH trigger/helper marker** within the stage's wait; the profile's `original` values
   for the restore; the restore/disarm path under the promotion protocol.

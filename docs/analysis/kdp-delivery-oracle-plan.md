@@ -341,7 +341,16 @@ Required companion changes (product path, staged with the probe):
   every time). `p = 20/20 = 1.0`; the rule-of-three one-sided 95 % lower bound is ~0.85, above
   the 0.8 acceptance. Each boot also made the scratch-redirect value write (the second page-free
   write of the same shape); all 20 runs parked cleanly after the probe with no reset or failed
-  boot. E1b (POCO compat route) pending.
+  boot.
+
+  **Run record — E1b (POCO duchamp 6.1.138, 2026-12-12/13).** 20 fresh boots; each boot was
+  rebooted, rooted with the timer exploit (`timer-exp … fake`), then ran one probe attempt on the
+  **compat multicast route** (`PROBE_STOP=1`). The first probe write changed the live entry on
+  **all 20** boots (`waited 2 ms` each), so `p = 20/20 = 1.0`. 6/20 pages were delivered (page
+  watch `hits=2`, `sentinel == seen`); 14/20 wrote the entry but the read showed a foreign page's
+  word (0x10, 0x0, 0xeb68, …) — the allocator-receipt variance, not a write miss. Note the log's
+  verdict word: "miss" covers both a foreign page and a write miss; `waited 2 ms` means the entry
+  changed (the write landed), while a write miss polls the full 2000 ms with the value unchanged.
 - **E2 — diting/POCO, lab, root.** Oracle vs ground truth on real deliveries: probe a prepared page
   and, on the same run, read the page at `base+kDeliveryProbeOff` with an absolute kprobe fetch.
   Require: oracle "delivered" ⇔ the kprobe reads the sentinel; every "miss" leaves the device
@@ -374,6 +383,23 @@ Required companion changes (product path, staged with the probe):
 - **E4 — POCO full engine with the gate.** The product-blocking demonstration: wrong-leak and
   receipt-miss attempts abort safely; a delivered attempt proceeds through the insert, fds, and the
   carrier oracle marker. (Today this run panics on a miss.)
+
+  **Run record (2026-12-13, POCO, 5 boots).** Boot 1: attempt 1 delivered → insert
+  (`postroute inserted=1`, head gate 223), C/D opened (fds 60/61), D promoted, get-enable, oracle
+  marker `0x9e3779b97f4a7c15`; parked at the oracle. Boot 2: three miss attempts → clean
+  fail-closed (`carrier did not come up`, no insert). Boot 3: one miss then a delivered attempt →
+  the full engine and oracle marker again — the miss→discard→retry→delivered path works. Boot 4:
+  the harness ended early (log truncation race); no panic record. Boot 5: **panic** during the
+  probe write of a miss attempt (page watch `hits=0`, log ends at `page-free write ready`):
+  `Unable to handle kernel NULL pointer dereference at 0000000000000000`, oops in
+  `_raw_spin_trylock+0x1c` ← `rt_mutex_adjust_prio_chain+0x130` ← `rt_mutex_adjust_pi` ←
+  `__sched_setscheduler` ← `sched_setattr` (compat), comm `ghostlock32`;
+  `ro.boot.bootreason=kernel_panic`. The walk met a waiter whose `lock` was NULL — the
+  strip-clobber class, in the write's route, before the probe's read. The gate is not the
+  trigger, but each probe write is an added route and thus added exposure; the compat page-free
+  write had ~1 panic in ~80 routes today (E1b ~68 + E4 ~12), against 0 in the diting's 40 select
+  routes. Open: characterize the rate and decide K/route. The POCO carries pstore/ramoops —
+  `/sys/fs/pstore/console-ramoops-0` (root) held this trace.
 - **E5 — regressions.** The diting 5.10 (select route, `.cfi_jt`) and OnePlus 6.6 (compat route)
   with the probe enabled, one series each.
 - **E6 — A16.** Extraction on the 6.12.23 image (done for the entry, §4); the live-entry question is
