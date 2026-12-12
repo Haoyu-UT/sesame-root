@@ -46,17 +46,19 @@ trigger → restore/disarm.
 
 | gate | current evidence | product need |
 |---|---|---|
-| leak identity | ~half wrong at 4; 4/4 at 6, **6/6 at 10**; the scan takes the first hash-predicate match | `collisions=10` + two-group predicate + geometry filter + fail-closed gate (all in the build) |
+| leak identity | ~half wrong at 4; 4/4 at 6, **6/6 at 10**; two-group find validated on 5.10/6.1/6.6 | `collisions=10` + two-group predicate + geometry filter + fail-closed gate (all in the build) |
 | slab order | SLUB order-0 fallback recurs on some boots | avoid/seed order-3, or an order-agnostic vehicle |
 | allocator receipt | the freed block is not always the block the send receives | drain/retry tuning; a delivery oracle |
 | miss safety | a miss + the `/proc/misc` gate read panics (foreign-page ride) | fail-safe gate before the insert |
 | app-uid path | all measurements ran as root | an app-uid (post-W1) delivery run |
 
-**Next experiments, in order.** (1) Miss safety — product-blocking. (2) Leak identity: validate
-`collisions=10` and the two-group find on diting/OnePlus. (3) Order-0 fallback rate and
-handling. (4) Delivery rate/variance per rig. (5) POCO full engine on a matched run. (6) 5.10
-regression with the 12/11 anchors. (7) A16 `6.12.23` profile and device gates. (8) Product path:
-UMH trigger/helper marker, restore values, cold app-openable nodes, app-uid, ship gates.
+**Next experiments, in order.** (1) Miss safety — product-blocking: a safe failure for a
+plausible-but-wrong leak (a delivery oracle that does not dereference the fake node, or a host
+that validates before dereferencing). (2) Order-0 fallback rate and handling. (3) Delivery
+rate/variance per rig. (4) POCO full engine on a matched run. (5) 5.10 regression with the 12/11
+anchors. (6) A16 `6.12.23` profile and device gates. (7) Product path: UMH trigger/helper marker,
+restore values, cold app-openable nodes, app-uid, ship gates. (Leak identity: the two-group find
+is validated on 5.10/6.1/6.6 at each rig's own collision count.)
 
 ## 1. Goal and chain shape
 
@@ -627,7 +629,15 @@ second group fails the leak (fail closed, no silent weakening). Three fresh-boot
 group A screens 9–15/9, group B 6–15/3, identity 3/3, find ~4–9 s. Gates clean (`cmp_disasm`
 counts unchanged; only layout shifts). This is the closest thing to a proof available without a
 kernel read — still statistical, but a false candidate must now satisfy two independent
-predicates.
+predicates. **Cross-rig validation (2026-12-12):** at each rig's own `collisions` (4), the OnePlus
+6.6.66 CN (stride 1280) matched with group screens 6/3 + 10/3, and the diting 5.10.236 (stride 960,
+order 3/34) matched with 5/3 + 15/3 and the delivery landed (page watch hits=2); the POCO 6.1 at 10
+was 3/3. The geometry filter accepted the 960-stride object. The diting test profile was generated
+with the worktree extractor (`--umh --format conf`, no BTF so the 5.10 layout fallback) and
+converted to the wire JSON: the `umh` block parsed from the conf, `mode = "ghostlock"`,
+`safe_mode = false`, `kernel.heap = {stride 960, collisions 4}`, and the execution tuning copied
+from an existing profile (`ghostlock.execution` is required by the loader and the store document
+carries it null).
 
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
