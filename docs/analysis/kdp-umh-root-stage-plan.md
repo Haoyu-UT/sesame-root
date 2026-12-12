@@ -3,22 +3,59 @@
 Level: **L** (attack-critical path: a new root stage, a new kernel-object hijack, profile/wire
 contract, new handoff).
 
-**Status (2026-12-03):** the stage is built; the carrier engine is proven in QEMU *and on the
-diting* (the insert lands, both carrier fds bind, and the engine's oracle reads back its marker).
-Page delivery is solved: the freed `mm_cachep` slab's buddy is pinned and the order-3 free lists
-emptied by draining K 64 KiB AF_UNIX messages before the leak close (K is per-boot state, not a
-kernel constant), and the payload fill's frag bias is 0 (the earlier 0xE80 setting double-shifted
-the page). The page-free host write remains refuted (its collateral lands in read-only text); the
-carrier is the only vehicle for the text `func` pointer — §5. The open items are the binder UMH
-trigger/helper marker, the profile's `original` values for the restore, cold and app-openable
-carrier nodes for the product path, and the A16 (unmeasured — QEMU cannot boot it past KDP).
-DirtyFrag is the second way.
+**Status (2026-12-12):** the page-delivery mechanism is proven on 5.10.236 (diting), 6.6.66
+(OnePlus 13T, including the CN ROM) and 6.1.138 (POCO), and the carrier engine works on 5.10 and
+6.6; the POCO delivery is byte-verified, and the 6.1 engine on a valid delivery is the next gate.
+Family differences are carried as profile facts, not version gates. The product is gated by
+**miss safety** (a delivery miss panics in the stage's own `/proc/misc` gate), a **verifiable leak
+identity** (the scan can pick a false mm; `collisions ≥ 6` measured 4/4 on the POCO) and the
+**SLUB order-0 fallback** (a leaked order-0 slab cannot be delivered by the order-3 vehicle).
+§0 carries the current shape and the ordered next experiments; §5.4 keeps the per-item detail. The
+page-free host write remains refuted (its collateral lands in read-only text); the carrier is the
+only vehicle for the text `func` pointer — §5. DirtyFrag is the second way.
 
-This document replaces the chronological 2026-11-07 → 2026-12-03 log. Wrong or superseded
+This document replaces the chronological 2026-11-07 → 2026-12-12 log. Wrong or superseded
 observations are gone; §11 keeps a short list of refuted ideas so they are not re-derived. The
 phone-settled facts are stated as conclusions; every QEMU gate is marked. Evidence records are in
 the private root repo (`external/port/…`); the A16 image facts are from
 `external/github_error_reports/6.12.23-android16-5-abA165MUBS6CYL1-4k/` (`Image.raw`, A165MUBS6CYL1).
+
+## 0. Status, product shape, and next experiments (2026-12-12)
+
+**Validated.**
+- Delivery is proven on 5.10.236, 6.1.138 and 6.6.66 (including the OnePlus CN ROM): pools →
+  anchors → order-3 drain → leak close → discard → reclaim send.
+- The anchor shape is model-agnostic: reserve 12 spray slabs and free 11 anchors (16 freezes with
+  the non-reserved first-frees) flushes under both the 5.10 object-count model (`cpu_partial` 13,
+  one pobject per full-slab freeze) and the 6.1/6.6 slab-count model (`cpu_partial_slabs` 2).
+  Measured `nr_partial` at the leak close: 16 (6.6), 19 (6.1); 5.10 passes with 6/5.
+- The carrier engine works on 5.10 and 6.6 (insert → open C → promote D → open D → get-enable →
+  oracle). POCO delivery is byte-verified: the reclaimed page holds the carrier (`%llx\n` at
+  +0x800, the selected `.cfi_jt` fops entries, C.minor 223, C.fops = page+0x820).
+- Family differences are profile facts: order/objects/`min_partial`, the partial-list model, the
+  carrier/fops offsets, the route, the waiter layout, the slide offsets, the cold nodes.
+
+**Product shape.** One profile per image (symbols, struct facts, heap stride + scan collisions,
+route, carrier facts, slide offsets, phys load/offset, KDP flags) and one runtime pipeline:
+W1 (if KDP) → slide vote → kernelsnitch leak (identity) → pools → anchors → drain → leak close →
+reclaim send → parked insert → open C → promote D → open D → get-enable → oracle → UMH write →
+trigger → restore/disarm.
+
+**Per-run gates.**
+
+| gate | current evidence | product need |
+|---|---|---|
+| leak identity | ~half wrong at `collisions=4`; 4/4 at 6 (POCO); the scan takes the first hash-predicate match | a second independent collision set, or an identity check |
+| slab order | SLUB order-0 fallback recurs on some boots | avoid/seed order-3, or an order-agnostic vehicle |
+| allocator receipt | the freed block is not always the block the send receives | drain/retry tuning; a delivery oracle |
+| miss safety | a miss + the `/proc/misc` gate read panics (foreign-page ride) | fail-safe gate before the insert |
+| app-uid path | all measurements ran as root | an app-uid (post-W1) delivery run |
+
+**Next experiments, in order.** (1) Miss safety — product-blocking. (2) Leak identity: validate
+`collisions ≥ 6` on diting/OnePlus and add the second collision set. (3) Order-0 fallback rate and
+handling. (4) Delivery rate/variance per rig. (5) POCO full engine on a matched run. (6) 5.10
+regression with the 12/11 anchors. (7) A16 `6.12.23` profile and device gates. (8) Product path:
+UMH trigger/helper marker, restore values, cold app-openable nodes, app-uid, ship gates.
 
 ## 1. Goal and chain shape
 
@@ -334,16 +371,13 @@ predicate gates the choice: every overwritten field's original must be zero or a
 for the page-free restore; through the engine the restore is exact and this is a wiring check,
 not a hard limit.
 
-## 5. Page delivery — current state (2026-12-03)
+## 5. Page delivery — mechanism (validated on 5.10/6.1/6.6; updated 2026-12-12)
 
-**Scope.** Everything measured here is on the diting `5.10.236` image: a QEMU guest with `-smp 8`
-(the geometry that matches the device — 960 B objects, 34 per slab, order 3, `cpu_partial` 13,
-`min_partial` 5) and `nokaslr` for the lab, and the diting device for the end-to-end runs. The
-mechanism is core mm — an empty slab's discard, buddy coalescing, and order-3 frag allocation —
-which the 5.x GKI kernels share; the *depths and sizes* below are per-image and per-boot state,
-not kernel constants. The reference's different geometry (1280 B objects, 25 per slab) does not
-transfer. The A16 `6.12.23` is **unmeasured** for delivery — KDP panics under QEMU before
-userspace and its carrier facts are image-derived only — so it is neither closed nor open.
+**Scope.** The mechanism — an empty slab's discard, buddy coalescing and the order-3 frag
+allocation — is core mm shared by the sampled GKI kernels, and it is measured on the diting
+5.10.236, the POCO duchamp 6.1.138 and the OnePlus 13T 6.6.66 (CN). The *depths and sizes* below
+are per-image and per-boot state, not kernel constants. The A16 `6.12.23` remains **unmeasured**
+for delivery: KDP panics under QEMU before userspace and its carrier facts are image-derived only.
 
 ### 5.1 What delivery requires
 
@@ -436,10 +470,12 @@ SELinux-gated and therefore readable by the app after W1):
   and ~30 within a day; 6.1/6.6 sampled at 92/254. A fixed K must overshoot the observed range;
   the app's only readable gauge is `buddyinfo`'s per-order total (movable-dominated), a coarse
   over-approximation.
-- **`cpu_partial` is per-image too** (13 on 5.10, 24 on 6.1/6.6): the number of partial-slab
-  freezes that drains the per-CPU list — the groom's "14 slabs" — is not a constant either. The
-  groom must size from the image's `cpu_partial`/`min_partial`, not from the diting's numbers.
-- The A16 `6.12.23` remains unmeasured (QEMU cannot boot it past KDP); the SLUB rule keeps an
+- **`cpu_partial` is per-image too** (13 on 5.10, 24 on 6.1/6.6), but the two families do not
+  spend it the same way: 5.10 limits the per-CPU chain by **objects** (`pobjects`, threshold 13,
+  one pobject per full-slab freeze), while 6.1/6.6 limit it by **slabs**
+  (`cpu_partial_slabs = DIV_ROUND_UP(24*2, objects)` = 2). The model-agnostic recipe (16 freezes)
+  covers both — §5.2.3 — so the groom no longer needs to size from `cpu_partial` alone. The
+  A16 `6.12.23` remains unmeasured (QEMU cannot boot it past KDP); the SLUB rule keeps an
   `mm_struct` of these sizes at order 3, but nothing on that image has been measured.
 
 **Diting and POCO re-run with the new shared code (2026-12-04).** The same binary (layout C at
@@ -655,7 +691,7 @@ the worst measured but is a probability, not a bound. Any K here is in **order-3
 (32 KiB = 8 pages each), ~one per 64 KiB send; if the derived slab order is not 3 this sizing does
 not apply (one frag covers half a larger slab).
 
-### 5.2.3 The 6.6 discard gate, measured (2026-12-03, OnePlus 13T 6.6.66)
+### 5.2.3 The discard gate and delivery, measured (6.6 2026-12-03; 6.1/6.6 2026-12-11/12)
 
 OnePlus runs were instrumented with the timer tool's temporary root: kprobes on `__mmdrop`,
 `__slab_free` (filtered to `mm_cachep`; fetching the slab counters at +0x28 and `n->nr_partial`
@@ -786,77 +822,48 @@ keep-the-buddy-live/gdbstub variants (superseded by the drain), the "A16 closed 
 (unmeasured), and reading the free-list depths as kernel constants (per-boot state). Do not arm a
 system-wide hot probe on the exploit run (known to reset the box).
 
-### 5.4 Open items on the delivery/stage path
+### 5.4 Delivery/stage items — closed and open (updated 2026-12-12)
 
-- The binder UMH trigger does not produce the helper marker within the stage's ~100 ms wait:
-  decide whether the trigger path, the written work fields or the wait duration is at fault.
-- The profile carries no `original` values for the binder work item; the restore is currently a
-  no-op. Supply them (the extractor side) before the stage can be considered clean.
-- A landed insert leaves the fake nodes reachable until the list is restored; the restore must
-  follow the engine setup promptly, and the product path needs two **cold, app-openable** nodes.
-  The diting has one 0666 misc node (`/dev/ashmem`, hot); the A16 has none of the two this stage
-  expects (`/dev/fuse` is 0600 root there). This is a product-path constraint, not a lab bug.
-- **Drain sizing in the product path — implemented 2026-12-03** (§5.2.2): the batch/margin/cap
-  loop, the no-progress stop and the unreadable-counter fallback are in `prepare_kernel_page()`,
-  and the reclaim budget is 16. The diting fresh-boot series passed 3/3 (adaptive drain +
-  one-frag sends, insert head and oracle), so this item is closed on the diting; the other rigs
-  are not yet run. The second skb's shifted frag (the 64 KiB send's trailing frag) was measured
-  as a parity miss and fixed by the one-frag send.
-- **Derive the groom from the image.** The freeze count that drains the per-CPU partial list
-  scales with `cpu_partial` (13 on 5.10, 24 on 6.1/6.6), and the direct-discard arm needs
-  `nr_partial >= min_partial`; the fixed "14 partial slabs" is a diting number. §5.2.3 measures
-  that on 6.6 the gate, not `cpu_partial`, is what the old recipe misses, and that the working
-  anchor shape is "reserve a killed-pool tail, free one object per full reserved slab just before
-  the drain". The product must size both the anchor count and the reclaim budget from the image
-  facts (and keep the lab lever out of the product path). **2026-12-11:** the shape can be made
-  model-agnostic rather than per-family: reserve 12 slabs and free 11 anchors (16 freezes with the
-  non-reserved first-frees) flushes under both the 5.10 object threshold (13, one pobject per
-  full-slab freeze) and the 6.1/6.6 slab threshold (2). Measured on the OnePlus CN boot: `nr_partial`
-  16 at the leak close, discard, delivery on attempt 1 (§5.2.3). The POCO's "object-based 6.1"
-  explanation is refuted by the 6.1 source; it needs the same kprobe measurement, and 5.10 needs a
-  regression run with the 12/11 shape.
-- **The leaked slab's order is not guaranteed (open, measured 2026-12-11 on the POCO).** SLUB's
-  `allocate_slab()` falls back to `s->min` (order 0, 4 objects) when the no-reclaim order-3
-  attempt fails, and the POCO run's leaked mm sat in such an order-0 slab: the discard freed a
-  4 KiB page the order-3 skb reclaim cannot take. The profile's `slab_order` is the cache's
-  configured value, not the slab's actual order, and the app cannot read the struct page. Decide:
-  seed/force order-3 slabs before the pressure, detect the fallback, or add a vehicle that takes
-  the actual page (order-0 pipe page + a 4 KiB payload, dual with the skb). See §5.2.3.
-  Fresh-boot re-runs (2026-12-11) show the fallback is boot-state dependent (zero 4-object slabs
-  on a fresh boot) and expose a second miss on the same rig: the unmovable order-3 supply is tiny
-  (318 before the run, 0 after the drain; the zone is healthy), so the send path's no-reclaim
-  order-3 frag allocations fall back/steal and the reclaim receives other blocks — the freed block
-  stays free. See the diagnostic snapshot in §5.2.3.
-- **The leak identity is not verified (open, measured 2026-12-11).** The kernelsnitch scan can
-  log an mm that the leak memfd close does not free: in 2 of 6 POCO runs this session the logged
-  `leaked` address appears in neither the `md` nor the `sf` stream, while the close freed a
-  different mm. A wrong leak is invisible to the product (the scan's votes do not catch it) and
-  guarantees a delivery miss. Every delivery measurement must check `md`/`sf` head == the logged
-  leak; the product needs a leak-verification step before targeting. The scan's first-match
-  predicate explains it: a candidate is accepted on `collisions − 1` hash equalities with no second
-  check. Raising the profile's `kernel.heap.collisions` from 4 to 6 gave 4/4 identity matches on
-  the POCO (vs ~half at 4; §5.2.3); carry the higher value in the profile and validate it across
-  rigs.
-- **POCO delivery verified on valid runs (closed 2026-12-11).** With the identity check passing
-  and an order-3 slab, the block is freed, taken by the send 29 µs later, and the page content is
-  the carrier (format string, fops entries, C.minor 223, C.fops = page+0x820 — read back through
-  absolute kprobe fetches). The per-run gates remain the leak identity and the slab order; the
-  retry rounds do not help. Next gate: the full engine (insert + oracle) on the POCO.
-- **POCO full engine (open, 2026-12-11).** The first full attempt was a wrong-leak miss; the
-  compat route was clean, but the stage's `/proc/misc` head-gate read walked the planned C on the
-  foreign page and panicked (data abort in `string()` via `misc_seq_show`). A full run is
-  therefore only safe on a matched/delivered run; the leak scan needs a verification step (or a
-  delivery oracle that does not dereference the fake node). See §5.2.3.
-- **6.6 residual/tail variance (open).** After the anchors the block is freed, but the reclaim's
-  16 sends miss it on some boots because 6.6 places a freed block at the order-3 list's tail when
-  `buddy_merge_likely()` sees a free order-4 neighbour. Tune the reclaim budget against the drain
-  residual, or use the default 3 carrier attempts; measured delivery is 3/4 with the current
-  settings, so the number to beat is one in four.
-- **CFI panic on the landed insert (open).** With delivery working, the insert phase panics the
-  OnePlus with a CFI fatal exception (2/2). A foreign page does not trap; the difference is the
-  fake waiter/task word the 6.6 PI walk follows. Check `compact_waiter_has_wake_state` and the
-  carrier pointer KCFI entries on 6.6 before treating the insert as portable.
-- The A16 `6.12.23` delivery and carrier offsets remain image-derived and unmeasured.
+**Closed (do not re-open without new measurements).**
+- The 6.6/6.1 direct-discard gate and the working anchor shape: reserve a killed-pool tail and
+  free one object per full reserved slab just before the drain (§5.2.3).
+- The landed-insert CFI trap on 6.6: C moved to `fops+0x80` (§5.2.3).
+- The destroyed `C.list.next` on 6.6: the promotion protocol — `C.data = misc_list.next`, one
+  plain `simple_attr_write` promotes D before D is opened (§5.2.3).
+- The 6.6 slide vote bias: the in-function residual gate (<64 KiB) (§5.2.3).
+- The adaptive drain (batch/margin/cap from `/proc/buddyinfo`, one skb/frag per message, §5.2.2);
+  the diting series passed 3/3.
+- POCO delivery on valid runs: with the identity passing and an order-3 slab, the block is freed,
+  taken by the send 29 µs later, and the page content is the carrier — verified byte-for-byte by
+  absolute kprobe fetches (§5.2.3).
+- The 6.1 partial-list model question: the source uses the slab-count model, and the gate
+  measurement confirmed it; the 6/5 vs 12/11 shape comparison is settled on 6.1.
+
+**Open (current).**
+- **Miss safety (product-blocking).** A delivery miss still links the planned C, and the stage's
+  own `/proc/misc` head-gate read then walks the foreign page and panics (data abort in `string()`
+  via `misc_seq_show`; measured on the POCO). Need a fail-safe gate before the insert — a delivery
+  oracle that does not dereference the fake node, or a leak/order/delivery check.
+- **Leak identity.** The kernelsnitch scan accepts the first candidate on `collisions − 1` hash
+  equalities with no second check: ~half the POCO runs at 4 were wrong, 4/4 at 6. Validate
+  `collisions ≥ 6` on the diting/OnePlus and add a second independent collision set (the threshold
+  is statistical, not proof).
+- **Order-0 slab fallback.** SLUB's `allocate_slab()` drops to `s->min` (order 0, 4 objects) under
+  pressure/fragmentation, and an order-0 slab cannot be delivered by the order-3 vehicle
+  (measured; boot-state dependent). Decide: avoid/seed order-3 slabs, detect the fallback, or an
+  order-agnostic vehicle (order-0 pipe page + 4 KiB payload, dual with the skb). See §5.2.3.
+- **Allocator receipt / delivery variance.** The unmovable order-3 supply is tiny (318 before the
+  run, 0 after the drain on the POCO), ambient frees compete, and 6.6 can place a freed block at
+  the list tail (`buddy_merge_likely`); the retry rounds did not help. Tune the drain/anchors and
+  measure the per-rig delivery rate (6.6 measured 3/4; the number to beat).
+- **POCO full engine** on a matched/delivered run (6.1 insert/promotion/oracle); safe to repeat
+  only once miss safety lands.
+- **5.10 regression** with the 12/11 anchor shape (the diting passed with 6/5).
+- **Binder UMH trigger/helper marker** within the stage's wait; the profile's `original` values
+  for the restore; the restore/disarm path under the promotion protocol.
+- **Cold, app-openable carrier nodes** per ROM: the diting has one 0666 misc node (hot); the A16
+  has none of the two this stage expects (`/dev/fuse` is 0600 root there).
+- **The A16 `6.12.23`** delivery and carrier facts remain image-derived and unmeasured.
 
 ## 6. Stage pipeline (as implemented)
 
@@ -868,12 +875,12 @@ system-wide hot probe on the exploit run (known to reset the box).
    still refuses, one zero write to `sysctl_perf_event_paranoid` lowers it.
 3. **Strings** — three threads, `prctl(PR_SET_NAME)`, each learns its `task_struct` via
    `perf_find_task()` and publishes `task + task.comm`. A pty supplies the script.
-4. **Carrier bring-up** (bounded retry, `GHOSTLOCK_LAB_CARRIER_ATTEMPTS`, default 3):
-   prepare the page (leak + fill C/D/fops/fmt/mutex + the insert stamp), **drain the order-3
-   free lists to the sizing line of §5.2.2 before the leak close** (today a fixed env K in the
-   lab lever; the product sizing is an implementation item, §5.4), run the parked insert
-   (page-forced route, tree park, disarms skipped), read `/proc/misc`, open fdC/fdD on the two
-   cold nodes, get-enable, marker self-test.
+4. **Carrier bring-up** (bounded retry, `GHOSTLOCK_LAB_CARRIER_ATTEMPTS`, default 3): prepare the
+   page (leak + fill C/D/fops/fmt/mutex + the insert stamp), **free the anchors and drain the
+   order-3 free lists with the adaptive sizing of §5.2.2 immediately before the leak close**, then
+   the 16 reclaim sends (one skb/frag each); run the parked insert (page-forced route, tree park,
+   disarms skipped), read `/proc/misc`, open fdC/fdD on the two cold nodes, get-enable, marker
+   self-test.
 5. **Host writes** — zeros first (`envp`, `wait`, `init`, `cleanup`), the completion link,
    `path`/argv pointers, the argv array; read each back; `func` last; read it back.
 6. **Trigger** — the chosen host's trigger; wait for the script's first marker.
@@ -898,6 +905,9 @@ Lab levers (all env-gated, never product paths): `GHOSTLOCK_LAB_SKIP_W1`,
 `GHOSTLOCK_LAB_WATCH_ONLY`, `GHOSTLOCK_LAB_DRAIN_SENDS`, `GHOSTLOCK_LAB_DRAIN_REPORT`,
 `GHOSTLOCK_LAB_CARRIER_TRACE`, `GHOSTLOCK_LAB_ENGINE_TRACE`, `GHOSTLOCK_LAB_CARRIER_NODES`,
 `GHOSTLOCK_LAB_FAKE_MINOR`, `GHOSTLOCK_LAB_FAKE_SECOND_MINOR`,
+`GHOSTLOCK_LAB_SPRAY_ANCHORS`, `GHOSTLOCK_LAB_SPRAY_ANCHOR_COUNT`, `GHOSTLOCK_LAB_DRAIN_CAP`,
+`GHOSTLOCK_LAB_DRAIN_MARGIN`, `GHOSTLOCK_LAB_TRACE_DUMP`, `GHOSTLOCK_LAB_STOP_AFTER_PREPARE`,
+`GHOSTLOCK_LAB_RECLAIM_ROUNDS`,
 `GHOSTLOCK_LAB_STOP_AT=head|open|get|oracle|postroute`, `GHOSTLOCK_LAB_INSERT_STOP`.
 
 ## 7. Extractor facts (per image, fail closed)
@@ -954,12 +964,13 @@ Lab levers (all env-gated, never product paths): `GHOSTLOCK_LAB_SKIP_W1`,
    (QEMU cannot boot it past KDP), and its carrier-node availability is an open product-path
    question.
 
-## 9. Risks / open questions
+## 9. Standing risks (current status and gates are in §0; updated 2026-12-12)
 
-- **Delivery probability and drain sizing.** The drain recipe delivered 5/5 in the lab and on the
-  diting, but K must cover the order-3 free depth at that moment (700–1,400 blocks measured
-  across boots, and it moves with system activity); the product must overshoot rather than reuse
-  a stale number. The A16 has no delivery measurement.
+- **Delivery probability.** The adaptive drain plus the anchors deliver on valid runs on all three
+  sampled families (5.10 3/3; 6.6 3/4 on 2026-12-03; 6.1 1/4 in the 2026-12-12 threshold series,
+  where the identity was fixed but the allocator receipt varied). The per-run probability is gated
+  by the leak identity, the slab order and the allocator receipt (§0); the A16 has no delivery
+  measurement.
 - **The insert is one-shot per boot.** A landed insert leaves `misc_list` pointing into the
   carrier page; a second insert double-links, and any later misc open walks it. The parking shape
   makes a miss a no-op, and `/proc/misc` gates the open, but the landed state is terminal for the
@@ -1059,6 +1070,16 @@ Lab levers (all env-gated, never product paths): `GHOSTLOCK_LAB_SKIP_W1`,
   nodes must be cold for the ROM, not just distinct.
 - **"The A16 is closed at app uid on this mechanism."** Unmeasured, not closed: delivery is
   core-mm and QEMU cannot boot the A16 past KDP; its node availability is a separate open item.
+- **"6.1's per-CPU partial accounting is the object-based `cpu_partial`."** Refuted by the 6.1
+  source (`slub_set_cpu_partial` → `cpu_partial_slabs`; `put_cpu_partial` flushes on
+  `oldslab->slabs >= s->cpu_partial_slabs`) and by the measured `nr_partial` staircase on the
+  POCO. The 6.6 anchor shape transfers; the POCO's miss had other causes (§5.2.3).
+- **"A bounded reclaim retry fixes the allocator receipt."** The valid 6.1 run with 8×16 retry
+  sends missed while the block stayed free; the runs that delivered did so in the first burst.
+  The retry lever stays lab-only.
+- **"Page-watch `hits > 0` proves delivery."** Under a wrong leak it fires on ambient writes into
+  a *live* slab. The proof is the byte-level read of the block (`"%llx\n"`, the fops entries,
+  C.minor, C.fops), as done for the verified POCO run.
 - **Flipping SELinux from the init hook / UMH helper** — `neverallow * kernel:security setenforce`.
 
 ## 12. Evidence
@@ -1073,6 +1094,11 @@ Private-root-repo records (conclusions in this doc; the directories are the raw 
   CVE survey.
 - `external/github_error_reports/6.12.23-android16-5-abA165MUBS6CYL1-4k/` — the A16 image report
   the detection model was derived from.
+
+The 2026-12-11/12 OnePlus-CN and POCO lab runs used the on-device kit at `/data/local/tmp/umh-run`
+plus `/data/local/tmp/glk-log` kprobe traces (scratch; the conclusions cite the inline excerpts in
+§5.2.3/§5.4). The POCO profile used for the collision-threshold series is backed up as
+`profile.json.coll4` (the working copy carries `kernel.heap.collisions = 6`).
 
 QEMU harness (scratch, `/tmp/qn2/`): `inject3.py` + `initramfs-inject.cpio.gz` (page injection)
 and `ctest2.py` + `initramfs-ctest2.cpio.gz` (isolated two-minor protocol, ORACLE-OK). The guest
