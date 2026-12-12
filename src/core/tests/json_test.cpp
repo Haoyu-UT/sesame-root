@@ -374,7 +374,8 @@ int32_t main(void) {
       "simple_attr_set": 8, "simple_attr_data": 64, "simple_attr_fmt": 72,
       "simple_attr_mutex": 80,
       "fops_owner": 0, "fops_llseek": 8, "fops_read": 16, "fops_write": 24
-    }
+    },
+    "delivery": { "entry_data": 33552688, "value": 17094536 }
   }
 )UMH";
 
@@ -410,8 +411,34 @@ int32_t main(void) {
             !f.key_gc.func || *f.key_gc.func != 0 ||
             !f.key_gc.path || *f.key_gc.path != 65536 ||
             !f.carrier.misc_list || *f.carrier.misc_list != 111 ||
-            !f.carrier.fops_write || *f.carrier.fops_write != 24) {
+            !f.carrier.fops_write || *f.carrier.fops_write != 24 ||
+            !f.delivery.entry_data || *f.delivery.entry_data != 33552688 ||
+            !f.delivery.value || *f.delivery.value != 17094536) {
             std::fprintf(stderr, "umh decode wrong\n");
+            return 1;
+        }
+
+        /* The probe is mandatory inside a umh block: a document that states
+         * the stage but not its delivery channel must not arm it. */
+        std::string hollow(with_umh);
+        if (!replace_all(&hollow,
+                         ",\n    \"delivery\": { \"entry_data\": 33552688, "
+                         "\"value\": 17094536 }",
+                         "")) {
+            std::fprintf(stderr, "the delivery removal did not apply\n");
+            return 1;
+        }
+        profile::kernel_offsets hollow_offsets = {};
+        char hollow_release[128] = {};
+        if (parse(hollow, &hollow_offsets, hollow_release,
+                  sizeof(hollow_release)) != 0) {
+            std::fprintf(stderr, "the hollow umh document did not decode\n");
+            return 1;
+        }
+        const profile::TargetProfile hollow_stage{hollow_offsets};
+        if (hollow_stage.has_umh() || hollow_stage.has_carrier()) {
+            std::fprintf(stderr,
+                         "a umh block without delivery armed the stage\n");
             return 1;
         }
 

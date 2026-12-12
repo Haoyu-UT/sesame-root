@@ -962,6 +962,16 @@ namespace ghostlock::support {
                 put64(dp, plan.miscdevice_list + 8, 0); /* control 4 */
                 put64(dp, plan.simple_attr_data, c + plan.simple_attr_data);
                 put64(dp, plan.simple_attr_fmt, fmt);
+                /* The delivery probe's sentinel: the stage reads it back
+                 * through a proc_dointvec entry pointed at this page offset
+                 * (docs/analysis/kdp-delivery-oracle-plan.md §3.3). The
+                 * value write's collateral lands at probe_off + 8, outside the
+                 * four sentinel bytes. */
+                if (plan.probe_off != 0 &&
+                    plan.probe_off + sizeof(uint32_t) <= kernel::KS_PAGE_SIZE) {
+                    memcpy(q + plan.probe_off, &plan.probe_sentinel,
+                           sizeof(plan.probe_sentinel));
+                }
             }
         }
         return 1;

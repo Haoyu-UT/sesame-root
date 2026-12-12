@@ -286,8 +286,9 @@ namespace ghostlock::json_profile {
         const char *const kUmhKeys[] = {
             "text_base_delta", "exec_work",        "work_func",
             "subprocess_info", "completion",       "slide",
-            "host",            "carrier",
+            "host",            "carrier",          "delivery",
         };
+        const char *const kUmhDeliveryKeys[] = {"entry_data", "value"};
         const char *const kUmhSubKeys[] = {
             "work", "complete", "path", "argv", "envp", "wait", "init",
             "cleanup", "data",
@@ -1229,6 +1230,23 @@ namespace ghostlock::json_profile {
                                  *entry.slot, c)) {
                         return false;
                     }
+                }
+            }
+
+            /* The delivery probe's channel: the stage refuses to insert
+             * without it (docs/analysis/kdp-delivery-oracle-plan.md), so a
+             * present-but-hollow block fails closed in has_umh(). */
+            const gl_json_value *delivery = member(umh, "delivery");
+            if (!null_or_absent(delivery)) {
+                if (!want_object(delivery, "umh.delivery", c)) return false;
+                if (!keys_of(delivery, kUmhDeliveryKeys, "umh.delivery", c)) {
+                    return false;
+                }
+                profile::UmhDeliveryFacts &f = u.delivery;
+                if (!opt_u64(delivery, "entry_data", "umh.delivery",
+                             f.entry_data, c) ||
+                    !opt_u64(delivery, "value", "umh.delivery", f.value, c)) {
+                    return false;
                 }
             }
             return true;

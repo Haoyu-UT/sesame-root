@@ -121,7 +121,19 @@ namespace ghostlock::support {
         uint32_t fops_llseek = 0;
         uint32_t fops_read = 0;
         uint32_t fops_write = 0;
+        /* The delivery probe's sentinel offset inside the payload page and
+         * the per-attempt value written there. The stage points a read-only
+         * proc_dointvec sysctl entry's `data` at base + probe_off and reads
+         * the file: one inline 32-bit load from the page, no pointer taken
+         * from it (docs/analysis/kdp-delivery-oracle-plan.md). 0 disables the
+         * sentinel fill (a profile without the probe). */
+        uint32_t probe_off = 0;
+        uint32_t probe_sentinel = 0;
     };
+
+    /* The probe sentinel's page offset: first 4 KiB, past the carrier objects
+     * (0x800..0x960) and clear of the route's fake lock/waiter/task. */
+    inline constexpr uint32_t kDeliveryProbeOff = 0x980;
 
     /* Carrier objects' page offsets. They must stay inside the payload's
      * FIRST 4 KiB page: 2026-12-01 device run (disarm skipped) walked a head

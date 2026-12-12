@@ -286,6 +286,16 @@ namespace ghostlock::profile {
         std::optional<uint32_t> fops_write;
     };
 
+    /* The delivery probe's channel (docs/analysis/kdp-delivery-oracle-plan.md):
+     * a read-only proc_dointvec sysctl entry whose `data` the stage redirects
+     * at the candidate page, and the value symbol it is left at. Required by
+     * a document that declares the umh stage; a document without `umh` is
+     * unchanged (DirtyFrag/timer/module/preview stay valid). */
+    struct UmhDeliveryFacts {
+        std::optional<uint64_t> entry_data;
+        std::optional<uint64_t> value;
+    };
+
     struct UmhFacts {
         std::optional<int64_t> text_base_delta;
         std::optional<uint64_t> exec_work;
@@ -308,6 +318,7 @@ namespace ghostlock::profile {
         UmhHostFacts netstamp;
         UmhHostFacts bio_dirty;
         UmhCarrierFacts carrier;
+        UmhDeliveryFacts delivery;
     };
 
     struct kernel_offsets {
@@ -650,7 +661,9 @@ namespace ghostlock::profile {
                    c.simple_attr_fmt.has_value() &&
                    c.simple_attr_mutex.has_value() &&
                    c.fops_owner.has_value() && c.fops_llseek.has_value() &&
-                   c.fops_read.has_value() && c.fops_write.has_value();
+                   c.fops_read.has_value() && c.fops_write.has_value() &&
+                   u.delivery.entry_data.has_value() &&
+                   u.delivery.value.has_value();
         }
 
         /* The carrier is part of the stage: without it the host's text
