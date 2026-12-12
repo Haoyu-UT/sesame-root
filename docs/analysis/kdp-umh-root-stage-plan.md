@@ -565,6 +565,20 @@ leak-identity variance is now the dominant failure (wrong leak ≈ half the POCO
 and the scan's votes do not catch it); until the scan is verified or the stage gets a delivery
 oracle that does not dereference the fake node, full runs on this rig remain a panic per miss.
 
+**Wrong-leak root cause and the collision threshold (2026-12-12).** The scan's match is a pure
+hash predicate: `__mm_candidate_matches()` requires the observed user futex addresses to collide in
+the *candidate* mm's futex hash (`ks->collisions − 1` equalities), and the workers mark the **first**
+candidate that satisfies it while sweeping the direct map in parallel. There is no second check, so
+a false candidate wins wherever the predicate happens to hold. The strength knob is the profile's
+`kernel.heap.collisions` (4 → 3 equalities). Controlled fresh-boot runs with the same prepare-only
+script and the `md` identity check: **collisions=6 → 4/4 MATCH** (screens 6/5, 7/5, 9/5, 10/5);
+**collisions=4 → one MISMATCH and one MATCH** (screens 6/3 and 3/3), and the session-wide rate at 4
+was roughly half wrong. Scan cost rose to ~3–13 s. Delivery is independent of the threshold (at 6,
+1/4 delivered; at 4, the matched run delivered). Proposal: raise the profile's
+`kernel.heap.collisions` to at least 6 — a profile fact, not a code gate — validate it on the
+diting/OnePlus, and treat it as a statistical improvement that still wants a second independent
+collision set (or a non-dereferencing delivery oracle) before relying on full runs.
+
 **Cross-family stage runs (2026-12-03, same route attempted on the 6.1/6.6 rigs).** umh test
 profiles were generated with the extractor `--umh` from each store image and merged into that
 release's bundled document (asset + `umh` + `mode`/`safe_mode` + execution tuning + the single
@@ -818,7 +832,11 @@ system-wide hot probe on the exploit run (known to reset the box).
   `leaked` address appears in neither the `md` nor the `sf` stream, while the close freed a
   different mm. A wrong leak is invisible to the product (the scan's votes do not catch it) and
   guarantees a delivery miss. Every delivery measurement must check `md`/`sf` head == the logged
-  leak; the product needs a leak-verification step before targeting.
+  leak; the product needs a leak-verification step before targeting. The scan's first-match
+  predicate explains it: a candidate is accepted on `collisions − 1` hash equalities with no second
+  check. Raising the profile's `kernel.heap.collisions` from 4 to 6 gave 4/4 identity matches on
+  the POCO (vs ~half at 4; §5.2.3); carry the higher value in the profile and validate it across
+  rigs.
 - **POCO delivery verified on valid runs (closed 2026-12-11).** With the identity check passing
   and an order-3 slab, the block is freed, taken by the send 29 µs later, and the page content is
   the carrier (format string, fops entries, C.minor 223, C.fops = page+0x820 — read back through
