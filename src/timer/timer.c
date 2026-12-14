@@ -4988,12 +4988,12 @@ static unsigned long long leak_cred(unsigned char *raw,
     return 0;
 }
 
-static int wait_child_main(const char *mode, int wake_fd)
+static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
 {
     struct child_report rep;
     char ch;
     struct child_hello hello;
-    int exec_cpu = sched_getcpu();
+    int exec_cpu = start_cpu;
     volatile unsigned *wake = NULL;
 
     /* The leak child was pinned to the victim CPU for the exec's cred
@@ -5407,6 +5407,11 @@ int main(int argc, char **argv)
     const char *tuning_path = NULL;
     const char *vr_tag_clear = NULL;
     const char *mode;
+    /* The CPU this process started on: for the leak child this is the CPU
+     * the execve (and its cred allocation) ran on, sampled before any
+     * startup work (marker probes, the profile parse) can migrate the task.
+     * The parent reads exactly this CPU's trace buffer. */
+    const int start_cpu = sched_getcpu();
 
     setvbuf(stdout, NULL, _IONBF, 0);
     /* A broken pipe (the arm timeout path, a closed spray socket) must not
@@ -5577,7 +5582,8 @@ int main(int argc, char **argv)
 
     if (!strcmp(mode, "wait"))
         return wait_child_main(argi + 1 < argc ? argv[argi + 1] : "verify",
-                               argi + 2 < argc ? atoi(argv[argi + 2]) : -1);
+                               argi + 2 < argc ? atoi(argv[argi + 2]) : -1,
+                               start_cpu);
 
     if (!strcmp(mode, "shell"))
         shell_mode = 1;
