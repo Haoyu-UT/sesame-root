@@ -62,9 +62,15 @@ stage log, as a `[obs] ...` line.
 | `pre` is `R` with `cpu > 0` | the leader ran in the window; its read was granted (or it was stealing past a queued gate) |
 | `pre` is `R` with `cpu = 0` | merely runnable — starved/descheduled through the window |
 | large `gap` spanning the window | the observer itself was descheduled; the series cannot distinguish S1 from S2 until the sampler is made uninterruptible (tight poll, or a pinned observer) |
-| `postD` with `wchan=rwsem_down_read_slowpath` | the takeover's `D` is the exec's read wait — the read really queues behind the second hold |
-| `postD` with another `wchan` (e.g. `release_task`, `mutex_lock`) | the arm is firing on a non-read wait; the `ed >= 0` reading of the series is invalid and the checker must not treat it as "the read queued" |
+| `postD` with `wchan=exec_mmap` | the takeover's exec read — it really queued behind a granted writer |
+| `postD` with any other `wchan` | the arm is firing on a non-read wait (release_task internals, a mutex, an LSM hook); the `ed >= 0` reading of the series is invalid and the checker must not treat it as "the read queued" |
 | `tr` shows `D` only after the exchange | the arm's first `D` is the takeover's, as suspected; a pre-exchange `D` never existed in view |
+
+The `wchan` mapping comes from the 2026-12-14 QEMU `de_thread` probe: there the leader's
+`exit_mm` read waits with **`wchan=do_exit`** (the function is inlined into `do_exit`), the
+takeover's `exec_mmap` read with **`wchan=exec_mmap`**, and `release_task` lasts 50–70 µs and
+never sleeps in the idle guest. `rwsem_down_read_slowpath` is the kprobe symbol, not the
+`wchan` string.
 
 The decision table: S1 → fix the observation (cadence/pinning or a different arm event)
 before touching the schedule. S2 → the trigger itself is wrong on this device; the release
