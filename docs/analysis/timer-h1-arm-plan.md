@@ -286,6 +286,15 @@ h1` (the killer-reason wait closed the earlier `killer-missing` race), then the 
 (`dph=none krsn=killed`, `h2a = h1 + 3–4 µs`) complete the chain. `h1` arm: `dph=none`
 (observer blinded in that run) `krsn=killed`, completed.
 
+**The series' cred-leak misses (13T, 2/5 runs) were a specific-commit regression and are fixed.**
+The leak scans the per-CPU trace buffer of the CPU in the child's hello, but the hello was
+written in `wait_child_main`, after the startup work; this commit's added marker probes
+(`obs_no_d`, `arm_d`, `arm_h1`) ran in that window and widened it enough for the leak child to
+migrate, so the parent scanned a CPU other than the exec's. Leak-only A/B on the 13T, alternating
+in one window: the pre-commit build 10/10, this build 3/10. The fix (`99b39e61`) captures the
+CPU at main's entry and passes it to the hello: 30/30 probes, all first-attempt, and the full app
+run `attempt=0 recs=1`.
+
 The A/B is complete for one run per arm per rig: both arms completed on both killable rigs, with
 the `d` arm's request arriving microseconds after `D` (13T and POCO) and the `h1` arm's request
 4–7 µs after `h1` on both rigs with the gate-self-hold (13–41 ms on the POCO with the
