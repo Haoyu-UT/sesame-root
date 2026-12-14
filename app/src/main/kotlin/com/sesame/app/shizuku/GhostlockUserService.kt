@@ -7,6 +7,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import androidx.annotation.Keep
+import com.sesame.app.BuildConfig
 import com.sesame.app.data.BugreportzOutput
 import com.sesame.app.data.CrashEvidenceStore
 import com.sesame.app.data.DropboxKmsg
@@ -405,6 +406,13 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             .apply {
                 environment()["HOME"] = workDir.absolutePath
                 environment()["TMPDIR"] = workDir.absolutePath
+                /* Debug builds instrument the arm observer so a series needs
+                 * no marker file or environment step; release builds leave it
+                 * off.  The native prints one [obs] line per plant; see
+                 * docs/analysis/timer-arm-observer-histogram-rationale.md. */
+                if (BuildConfig.DEBUG) {
+                    environment()["TIMER_OBS_HIST"] = "1"
+                }
                 /* The timer's own handoff core calls sgpatch_load; stage the
                  * per-KMI patches where this shell-uid process can read them
                  * (plan §17). Absent assets leave the variable unset. */
