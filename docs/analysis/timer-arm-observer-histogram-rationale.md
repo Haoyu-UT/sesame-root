@@ -40,6 +40,9 @@ carrier; none of its reads is in the critical window) into a state recorder:
   of what the old leader and then the takeover actually did;
 - the first and last `D` of each phase, the first `R` before the exchange, total samples and
   the **maximum gap between samples** (the observer's own blind stretch);
+- the thread's **CPU-tick delta** across each phase, so an `R`-only timeline separates "ran in
+  the window" (the read was granted and the exit progressed) from "merely runnable"
+  (starved — a flat delta);
 - the `/proc/<T>/wchan` string of the first `D` in each phase (the observer is the parent, so
   it has ptrace access);
 - `TIMER_OBS_SPIN=1` drops the 200 µs sleep from the exec's `t4` (entering `execve`) to the
@@ -56,6 +59,8 @@ stage log, as a `[obs] ...` line.
 |---|---|
 | `pre` has `d > 0`, `firstD` < `h1`, small `gap` | **S1** — the leader was blocked and the shipped cadence missed it; the tight-poll arm decides whether cadence alone can carry the arm |
 | `pre` has no `d`, many `R`/`S`, small `gap` | **S2** — the leader was not blocked on the first hold; the schedule's premise is false on this device |
+| `pre` is `R` with `cpu > 0` | the leader ran in the window; its read was granted (or it was stealing past a queued gate) |
+| `pre` is `R` with `cpu = 0` | merely runnable — starved/descheduled through the window |
 | large `gap` spanning the window | the observer itself was descheduled; the series cannot distinguish S1 from S2 until the sampler is made uninterruptible (tight poll, or a pinned observer) |
 | `postD` with `wchan=rwsem_down_read_slowpath` | the takeover's `D` is the exec's read wait — the read really queues behind the second hold |
 | `postD` with another `wchan` (e.g. `release_task`, `mutex_lock`) | the arm is firing on a non-read wait; the `ed >= 0` reading of the series is invalid and the checker must not treat it as "the read queued" |

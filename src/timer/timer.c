@@ -352,6 +352,10 @@ struct plant_stage
     /* [phase][letter]: R, S, D, Z/X, vanished (0), other. */
     _Atomic unsigned obs_cnt[2][6];
     _Atomic unsigned long long obs_first_d[2], obs_last_d[2];
+    /* [phase][first/last]: utime+stime ticks.  An 'R' timeline with a positive
+     * delta ran in the window (the read was granted); a flat one was merely
+     * runnable (starved). */
+    _Atomic unsigned long long obs_cpu[2][2];
     _Atomic unsigned obs_ntr, obs_tr_overflow;
     struct { unsigned long long t; unsigned char c; } obs_tr[32];
     _Atomic int obs_wchan_ok[2];     /* [phase]: a wchan string was stored */
@@ -2448,6 +2452,57 @@ static int task_state(int pid)
     return st;
 }
 
+/* task_state plus the thread's cumulative user+system ticks (USER_HZ).  Used
+ * only by the observer histogram: an 'R' sample with a positive tick delta
+ * means the task ran during the window, a flat one that it was merely
+ * runnable.  The stat fields after the comm are fixed: state is field 3, utime
+ * 14 and stime 15. */
+static int task_state_times(int pid, unsigned long long *ticks)
+{
+    char path[48], buf[512];
+    int fd, st = 0;
+    ssize_t n;
+    char *p;
+
+    *ticks = 0;
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = 0;
+    p = strrchr(buf, ')');
+    if (!p || p[1] != ' ' || !p[2])
+        return 0;
+    st = (unsigned char)p[2];
+    {
+        unsigned long long v[12];
+        char *q = p + 3; /* past ") " and the state letter */
+        int k = 0;
+
+        while (*q == ' ')
+            q++;
+        while (k < 12)
+        {
+            char *end;
+            unsigned long long val = strtoull(q, &end, 10);
+
+            if (end == q)
+                break;
+            v[k++] = val;
+            q = end;
+            while (*q == ' ')
+                q++;
+        }
+        if (k >= 12)
+            *ticks = v[10] + v[11]; /* utime + stime */
+    }
+    return st;
+}
+
 /* The observer histogram's letter class. */
 static int obs_bucket(int st)
 {
@@ -2516,6 +2571,7 @@ static void *leader_observer(void *x)
     int hist = o->hist, spin = o->spin;
     int hist_gone = 0;   /* the histogram's own pid-exchange read */
     int last_bucket = -1; /* the last letter recorded in obs_tr */
+    int cpu_seen[2] = {0, 0};
     unsigned long long last_ts = 0;
 
     if (hist && g_stage_page)
@@ -2531,7 +2587,7 @@ static void *leader_observer(void *x)
         if (hist && g_stage_page)
         {
             struct plant_stage *pg = g_stage_page;
-            unsigned long long ts;
+            unsigned long long ts, cpu;
             unsigned ph;
             int st, b;
 
@@ -2555,9 +2611,15 @@ static void *leader_observer(void *x)
                 }
             }
             ts = now_ns();
-            st = task_state(T);
+            st = task_state_times(T, &cpu);
             b = obs_bucket(st);
             ph = hist_gone ? 1u : 0u;
+            if (!cpu_seen[ph])
+            {
+                cpu_seen[ph] = 1;
+                atomic_store(&pg->obs_cpu[ph][0], cpu);
+            }
+            atomic_store(&pg->obs_cpu[ph][1], cpu);
             if (!atomic_load(&pg->obs_t_first))
                 atomic_store(&pg->obs_t_first, ts);
             if (last_ts && ts - last_ts > atomic_load(&pg->obs_max_gap))
@@ -3728,6 +3790,8 @@ static void log_obs_hist(int tag, const char *when)
     struct plant_stage *pg = g_stage_page;
     unsigned long long t1, tfirst, tlast, gap, fd[2], ld[2];
     unsigned cnt[2][6], n, ntr, ovf;
+    unsigned long long cp[2][2];
+    long long cpu_d[2];
     char tr[512];
     int off = 0, ok[2];
 
@@ -3747,6 +3811,12 @@ static void log_obs_hist(int tag, const char *when)
         fd[p] = atomic_load(&pg->obs_first_d[p]);
         ld[p] = atomic_load(&pg->obs_last_d[p]);
         ok[p] = atomic_load(&pg->obs_wchan_ok[p]);
+        cp[p][0] = atomic_load(&pg->obs_cpu[p][0]);
+        cp[p][1] = atomic_load(&pg->obs_cpu[p][1]);
+        cpu_d[p] = (cnt[p][0] + cnt[p][1] + cnt[p][2] + cnt[p][3] +
+                    cnt[p][4] + cnt[p][5])
+                       ? (long long)(cp[p][1] - cp[p][0])
+                       : -1;
     }
     {
         static const char lg[6] = {'R', 'S', 'D', 'Z', '0', '?'};
@@ -3765,13 +3835,13 @@ static void log_obs_hist(int tag, const char *when)
     logf("[obs] plant%d %s n=%u gap=%lluus first=%lld last=%lld "
          "pre R/S/D/Z/0/x=%u/%u/%u/%u/%u/%u "
          "post R/S/D/Z/0/x=%u/%u/%u/%u/%u/%u "
-         "firstD=%lld lastD=%lld postD=%lld tr=%s wpre=%s wpost=%s\n",
+         "firstD=%lld lastD=%lld postD=%lld cpu=%lld/%lld tr=%s wpre=%s wpost=%s\n",
          tag, when, n, gap / 1000, obs_rel_us(tfirst, t1),
          obs_rel_us(tlast, t1), cnt[0][0], cnt[0][1], cnt[0][2], cnt[0][3],
          cnt[0][4], cnt[0][5], cnt[1][0], cnt[1][1], cnt[1][2], cnt[1][3],
          cnt[1][4], cnt[1][5], obs_rel_us(fd[0], t1), obs_rel_us(ld[0], t1),
-         obs_rel_us(fd[1], t1), tr, ok[0] ? pg->obs_wchan[0] : "-",
-         ok[1] ? pg->obs_wchan[1] : "-");
+         obs_rel_us(fd[1], t1), cpu_d[0], cpu_d[1], tr,
+         ok[0] ? pg->obs_wchan[0] : "-", ok[1] ? pg->obs_wchan[1] : "-");
 }
 
 static void run_plant(unsigned long long target, int tag, int mode,
