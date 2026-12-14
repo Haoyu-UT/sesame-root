@@ -337,6 +337,25 @@ struct plant_stage
      * the observation window = the read was granted and the exec passed: the
      * per-plant verdict the QEMU rwsem probe gives, readable on the device. */
     _Atomic unsigned long long t_exec_d;
+    /* Observer histogram (TIMER_OBS_HIST=1): what the parent actually saw of
+     * the tgid's state, so a plant where the arm missed the first hold can be
+     * classified from one run.  The observer takes its own /proc/<T>/stat
+     * sample before the arm block (which keeps its own read), phase-labels it
+     * with its own /proc/<T>/comm read, records the letter transitions in
+     * time order and the wchan of the first 'D' in each phase.  The observer
+     * is the parent -- a different process from the carriers -- so none of
+     * these reads is in the critical window.  Written by the observer, read
+     * by the parent after pthread_join. */
+    _Atomic int obs_hist;            /* the histogram was enabled */
+    _Atomic unsigned obs_n;          /* state samples */
+    _Atomic unsigned long long obs_t_first, obs_t_last, obs_max_gap;
+    /* [phase][letter]: R, S, D, Z/X, vanished (0), other. */
+    _Atomic unsigned obs_cnt[2][6];
+    _Atomic unsigned long long obs_first_d[2], obs_last_d[2];
+    _Atomic unsigned obs_ntr, obs_tr_overflow;
+    struct { unsigned long long t; unsigned char c; } obs_tr[32];
+    _Atomic int obs_wchan_ok[2];     /* [phase]: a wchan string was stored */
+    char obs_wchan[2][24];
     _Atomic int h2_go;     /* parent -> gate: the leader was seen blocked */
     _Atomic int sched_err; /* ordered-release failure code (0 = none) */
     /* The exit-work lever's prep, done by the old main thread before the
@@ -2429,9 +2448,49 @@ static int task_state(int pid)
     return st;
 }
 
+/* The observer histogram's letter class. */
+static int obs_bucket(int st)
+{
+    switch (st)
+    {
+    case 'R': return 0;
+    case 'S': return 1;
+    case 'D': return 2;
+    case 'Z':
+    case 'X': return 3;
+    case 0:   return 4;
+    default:  return 5;
+    }
+}
+
+/* The sleeping function from /proc/<pid>/wchan.  The observer is the target's
+ * parent, so ptrace access admits the read.  Returns 0 when the file is
+ * unreadable or reports the running-task 0. */
+static int obs_wchan(int pid, char *buf, size_t n)
+{
+    char path[48];
+    int fd;
+    ssize_t r;
+
+    snprintf(path, sizeof path, "/proc/%d/wchan", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    r = read(fd, buf, n - 1);
+    close(fd);
+    if (r <= 0)
+        return 0;
+    buf[r] = 0;
+    while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == ' '))
+        buf[--r] = 0;
+    if (!r || (r == 1 && buf[0] == '0'))
+        return 0;
+    return 1;
+}
+
 struct kill_args { int target; int crasher; int sentinel; };
 
-struct leader_obs { int target; int crasher; };
+struct leader_obs { int target; int crasher; int hist; int spin; };
 
 /* The ordered release's process-table observations, done by the parent (a
  * different process: none of this is in the critical window).  'D' means the
@@ -2454,9 +2513,90 @@ static void *leader_observer(void *x)
     int seen_d = 0, seen_run = 0, seen_gone = 0;
     int seen_exec_d = 0;
     unsigned long long exec_d_deadline = 0;
+    int hist = o->hist, spin = o->spin;
+    int hist_gone = 0;   /* the histogram's own pid-exchange read */
+    int last_bucket = -1; /* the last letter recorded in obs_tr */
+    unsigned long long last_ts = 0;
 
+    if (hist && g_stage_page)
+        atomic_store(&g_stage_page->obs_hist, 1);
     while (!atomic_load(&g_obs_stop))
     {
+        /* The histogram's own sample.  It runs before the arm block so it also
+         * covers the phases the arm block stops sampling (after the leader's
+         * read is released, before the pid exchange), and it keeps its own
+         * pid-exchange read so the phase label is this sample's.  It never
+         * touches seen_d/seen_gone: the arm's observation order, its stamps
+         * and its release are unchanged. */
+        if (hist && g_stage_page)
+        {
+            struct plant_stage *pg = g_stage_page;
+            unsigned long long ts;
+            unsigned ph;
+            int st, b;
+
+            if (!hist_gone)
+            {
+                char cpath[48], cbuf[32];
+                int cfd, cn;
+
+                snprintf(cpath, sizeof cpath, "/proc/%d/comm", T);
+                cfd = open(cpath, O_RDONLY | O_CLOEXEC);
+                if (cfd >= 0)
+                {
+                    cn = (int)read(cfd, cbuf, sizeof cbuf - 1);
+                    close(cfd);
+                    if (cn > 0)
+                    {
+                        cbuf[cn] = 0;
+                        if (!strncmp(cbuf, "yexec", 5))
+                            hist_gone = 1;
+                    }
+                }
+            }
+            ts = now_ns();
+            st = task_state(T);
+            b = obs_bucket(st);
+            ph = hist_gone ? 1u : 0u;
+            if (!atomic_load(&pg->obs_t_first))
+                atomic_store(&pg->obs_t_first, ts);
+            if (last_ts && ts - last_ts > atomic_load(&pg->obs_max_gap))
+                atomic_store(&pg->obs_max_gap, ts - last_ts);
+            last_ts = ts;
+            atomic_store(&pg->obs_t_last, ts);
+            atomic_fetch_add(&pg->obs_n, 1);
+            atomic_fetch_add(&pg->obs_cnt[ph][b], 1);
+            if (b == 2)
+            {
+                if (!atomic_load(&pg->obs_first_d[ph]))
+                    atomic_store(&pg->obs_first_d[ph], ts);
+                atomic_store(&pg->obs_last_d[ph], ts);
+                if (!atomic_load(&pg->obs_wchan_ok[ph]))
+                {
+                    char wb[24];
+
+                    if (obs_wchan(T, wb, sizeof wb))
+                    {
+                        memcpy(pg->obs_wchan[ph], wb, sizeof wb);
+                        atomic_store(&pg->obs_wchan_ok[ph], 1);
+                    }
+                }
+            }
+            if (b != last_bucket)
+            {
+                unsigned ntr = atomic_load(&pg->obs_ntr);
+
+                if (ntr < (unsigned)(sizeof pg->obs_tr / sizeof pg->obs_tr[0]))
+                {
+                    pg->obs_tr[ntr].t = ts;
+                    pg->obs_tr[ntr].c = (unsigned char)b;
+                    atomic_store(&pg->obs_ntr, ntr + 1);
+                }
+                else
+                    atomic_fetch_add(&pg->obs_tr_overflow, 1);
+                last_bucket = b;
+            }
+        }
         if (!seen_d)
         {
             int st = task_state(T);
@@ -2581,7 +2721,13 @@ static void *leader_observer(void *x)
         }
         if (seen_d && seen_run && seen_gone && seen_exec_d)
             break;
-        usleep(200);
+        /* TIMER_OBS_SPIN=1: sample without sleeping from the exec's arm stamp
+         * to the pid exchange -- the window in which the old leader's read is
+         * supposed to be queued and visible as 'D'.  Diagnostic only: it
+         * burns one CPU and is never set by the app. */
+        if (!(spin && hist && g_stage_page && !seen_gone &&
+              atomic_load(&g_stage_page->t[4])))
+            usleep(200);
     }
     return NULL;
 }
@@ -3415,6 +3561,8 @@ static void plant_env_init(void)
 
 /* Log the stage page relative to the gate-in stamp (absolute us when no gate
  * ran).  The relative unit is microseconds. */
+static void log_obs_hist(int tag, const char *when);
+
 static void log_plant_stage(int tag, const char *when)
 {
     unsigned long long t1, t2, t3, t4, t5, cf, cx, tk, now;
@@ -3559,6 +3707,71 @@ static void log_plant_stage(int tag, const char *when)
         logf("[holds] plant%d %s tid_gone=%lld kg=%lld %s\n", tag, when, rtg,
              rkg, hb);
     }
+    if (!strcmp(when, "zombie"))
+        log_obs_hist(tag, when);
+}
+
+/* The observer histogram (TIMER_OBS_HIST): the parent's own state timeline for
+ * the tgid, split at the pid exchange, plus the wchan of the first 'D' in each
+ * phase.  Printed once per plant (at the zombie stage), after the observer is
+ * joined.  Times are microseconds relative to the gate-in stamp (t1), like the
+ * [stage] line. */
+static long long obs_rel_us(unsigned long long t, unsigned long long t1)
+{
+    if (!t)
+        return -1;
+    return t1 ? (long long)(t - t1) / 1000 : (long long)(t / 1000);
+}
+
+static void log_obs_hist(int tag, const char *when)
+{
+    struct plant_stage *pg = g_stage_page;
+    unsigned long long t1, tfirst, tlast, gap, fd[2], ld[2];
+    unsigned cnt[2][6], n, ntr, ovf;
+    char tr[512];
+    int off = 0, ok[2];
+
+    if (!pg || !atomic_load(&pg->obs_hist))
+        return;
+    t1 = atomic_load(&pg->t[1]);
+    n = atomic_load(&pg->obs_n);
+    gap = atomic_load(&pg->obs_max_gap);
+    tfirst = atomic_load(&pg->obs_t_first);
+    tlast = atomic_load(&pg->obs_t_last);
+    ntr = atomic_load(&pg->obs_ntr);
+    ovf = atomic_load(&pg->obs_tr_overflow);
+    for (int p = 0; p < 2; p++)
+    {
+        for (int b = 0; b < 6; b++)
+            cnt[p][b] = atomic_load(&pg->obs_cnt[p][b]);
+        fd[p] = atomic_load(&pg->obs_first_d[p]);
+        ld[p] = atomic_load(&pg->obs_last_d[p]);
+        ok[p] = atomic_load(&pg->obs_wchan_ok[p]);
+    }
+    {
+        static const char lg[6] = {'R', 'S', 'D', 'Z', '0', '?'};
+
+        tr[0] = 0;
+        for (unsigned i = 0; i < ntr && off < (int)sizeof(tr) - 16; i++)
+            off += snprintf(tr + off, sizeof(tr) - (size_t)off, "%s%c@%lld",
+                            i ? "," : "", lg[pg->obs_tr[i].c & 7],
+                            obs_rel_us(pg->obs_tr[i].t, t1));
+        if (ovf)
+            snprintf(tr + off, sizeof(tr) - (size_t)off, "%s..",
+                     ntr ? "," : "");
+        if (!tr[0])
+            snprintf(tr, sizeof tr, "-");
+    }
+    logf("[obs] plant%d %s n=%u gap=%lluus first=%lld last=%lld "
+         "pre R/S/D/Z/0/x=%u/%u/%u/%u/%u/%u "
+         "post R/S/D/Z/0/x=%u/%u/%u/%u/%u/%u "
+         "firstD=%lld lastD=%lld postD=%lld tr=%s wpre=%s wpost=%s\n",
+         tag, when, n, gap / 1000, obs_rel_us(tfirst, t1),
+         obs_rel_us(tlast, t1), cnt[0][0], cnt[0][1], cnt[0][2], cnt[0][3],
+         cnt[0][4], cnt[0][5], cnt[1][0], cnt[1][1], cnt[1][2], cnt[1][3],
+         cnt[1][4], cnt[1][5], obs_rel_us(fd[0], t1), obs_rel_us(ld[0], t1),
+         obs_rel_us(fd[1], t1), tr, ok[0] ? pg->obs_wchan[0] : "-",
+         ok[1] ? pg->obs_wchan[1] : "-");
 }
 
 static void run_plant(unsigned long long target, int tag, int mode,
@@ -3968,6 +4181,13 @@ static void run_plant(unsigned long long target, int tag, int mode,
     {
         obs.target = (int)T;
         obs.crasher = ids.crasher;
+        {
+            const char *e = getenv("TIMER_OBS_HIST");
+
+            obs.hist = e && atoi(e) != 0;
+            e = getenv("TIMER_OBS_SPIN");
+            obs.spin = e && atoi(e) != 0;
+        }
         atomic_store(&g_obs_stop, 0);
         if (!pthread_create(&obs_th, NULL, leader_observer, &obs))
             obs_started = 1;
@@ -4857,6 +5077,28 @@ static int probe_main(const char *profile_path)
     return 0;
 }
 
+/* A lab marker file, looked up beside the run (GHOSTLOCK_HOME), on the shared
+ * storage and in the shell-writable temp dir.  Readable by the app uid in the
+ * home and by the shell uid on the Shizuku path, so either launch route can
+ * enable a diagnostic with one pushed file. */
+static int main_marker(const char *name, char *out, size_t n)
+{
+    static const char *const dirs[] = { NULL, "/sdcard", "/data/local/tmp" };
+    const char *home = getenv("GHOSTLOCK_HOME");
+
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++)
+    {
+        const char *d = i ? dirs[i] : home;
+
+        if (!d)
+            continue;
+        snprintf(out, n, "%s/%s", d, name);
+        if (access(out, R_OK) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     unsigned char *raw;
@@ -4874,6 +5116,23 @@ int main(int argc, char **argv)
     /* A broken pipe (the arm timeout path, a closed spray socket) must not
      * kill a helper thread. */
     signal(SIGPIPE, SIG_IGN);
+    /* Lab markers: the observer histogram can be enabled without an app-side
+     * contract.  A marker file in the run's home, /sdcard or /data/local/tmp
+     * sets the diagnostic environment before any plant.  The timer runs as the
+     * shell uid on the Shizuku path, so an `adb push` to /sdcard is enough for
+     * a user series; on a rooted rig the same file can go in the home or
+     * /data/local/tmp.  See
+     * docs/analysis/timer-arm-observer-histogram-rationale.md. */
+    {
+        char mp[272];
+
+        if (!getenv("TIMER_OBS_HIST") &&
+            main_marker("timer.obs_hist", mp, sizeof mp))
+            setenv("TIMER_OBS_HIST", "1", 1);
+        if (!getenv("TIMER_OBS_SPIN") &&
+            main_marker("timer.obs_spin", mp, sizeof mp))
+            setenv("TIMER_OBS_SPIN", "1", 1);
+    }
 
     while (argi < argc)
     {
