@@ -1,7 +1,7 @@
-/* Host test for the ordered release's arm verdict
- * (docs/analysis/timer-h1-arm-plan.md): the TIMER_ARM parser, the explicit
- * verb/noun names, and the pure next-arm selector.  No device, no timer.c
- * dependency. */
+/* Host test for the ordered release's arm verdict and the d arm's phase gate
+ * (docs/analysis/timer-h1-arm-plan.md, timer-d-arm-phase-check-plan.md): the
+ * TIMER_ARM parser, the explicit verb/noun names, the pure next-arm selector
+ * and the phase probe/arm gate.  No device, no timer.c dependency. */
 #include "arm_mode.h"
 
 #include <cstdio>
@@ -117,6 +117,30 @@ int main()
                             TIMER_D_PHASE_PRE),
              TIMER_ARM_H1),
           "h1: retry-other keeps h1");
+
+    /* Phase probe: PRE only from a clean exchange latch and a readable
+     * non-yexec comm; every failure/ambiguity is POST (fail-closed)
+     * (timer-d-arm-phase-check-plan.md). */
+    check(is(timer_d_phase_probe(0, 0), TIMER_D_PHASE_PRE),
+          "probe: clean + non-yexec -> pre");
+    check(is(timer_d_phase_probe(0, 1), TIMER_D_PHASE_POST),
+          "probe: yexec -> post");
+    check(is(timer_d_phase_probe(0, -1), TIMER_D_PHASE_POST),
+          "probe: comm read failed -> post");
+    check(is(timer_d_phase_probe(1, 0), TIMER_D_PHASE_POST),
+          "probe: exchange latched -> post");
+
+    /* Arm gate: only the d arm on a proven pre-exchange D. */
+    check(timer_d_arm_ok(TIMER_ARM_D, TIMER_D_PHASE_PRE) == 1,
+          "arm ok: d + pre");
+    check(timer_d_arm_ok(TIMER_ARM_D, TIMER_D_PHASE_POST) == 0,
+          "arm ok: d + post refuses");
+    check(timer_d_arm_ok(TIMER_ARM_D, TIMER_D_PHASE_NONE) == 0,
+          "arm ok: d + none refuses");
+    check(timer_d_arm_ok(TIMER_ARM_H1, TIMER_D_PHASE_PRE) == 0,
+          "arm ok: h1 never arms the d hold");
+    check(timer_d_arm_ok(TIMER_ARM_H1, TIMER_D_PHASE_POST) == 0,
+          "arm ok: h1 + post refuses");
 
     if (failures != 0) {
         std::fprintf(stderr, "%d timer arm failures\n", failures);

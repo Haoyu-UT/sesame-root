@@ -129,6 +129,23 @@ static inline int timer_arm_parse(const char *s, int *out)
     return -1;
 }
 
+/* The d arm may fire only on a proven pre-exchange 'D'
+ * (docs/analysis/timer-d-arm-phase-check-plan.md).  The probe returns PRE
+ * only when the observer has not latched the pid exchange (its own
+ * "yexec" observation) and this sample's fresh comm read succeeded and is
+ * not the takeover's; a failed read (-1) is POST (fail-closed).  Actually
+ * arming is the killable slice's rule; core_state keeps its old arming. */
+static inline int timer_d_phase_probe(int exchange_latched, int comm_yexec)
+{
+    return (!exchange_latched && comm_yexec == 0) ? TIMER_D_PHASE_PRE
+                                                  : TIMER_D_PHASE_POST;
+}
+
+static inline int timer_d_arm_ok(int arm_mode, int d_phase)
+{
+    return arm_mode == TIMER_ARM_D && d_phase == TIMER_D_PHASE_PRE;
+}
+
 /* The next arm for a retry, from the plant's explicit verdict:
  *
  *   d -> h1   the d arm failed and the plant did not observe a pre-exchange

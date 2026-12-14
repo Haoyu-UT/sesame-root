@@ -411,6 +411,11 @@ static int g_arm_env_loaded;
  * 'D', so the d arm fails exactly as a no-queue kernel's would and the h1
  * escalation can be exercised on a rig where D exists.  Never app-set. */
 static int g_obs_no_d;
+/* TIMER_OBS_POST (diagnostic): the observer treats every first 'D' as
+ * post-exchange, so the killable d arm refuses to arm (h2_go stays clear)
+ * and the plant fails closed and escalates to h1.  Exercises the phase
+ * refusal on a rig whose real first 'D' is pre-exchange.  Never app-set. */
+static int g_obs_post;
 /* B: the minimum margin the second hold must leave after the leader is gone
  * (a checker threshold; the release itself is the mprotect return).  There is
  * no A: the crash is released as soon as the second hold is armed, and the
@@ -2804,14 +2809,20 @@ static void *leader_observer(void *x)
                      * takeover's "yexec" comm means the pid exchange already
                      * happened (the death exit_mm); only an explicit
                      * non-yexec comm is a pre-exchange D.  A failed read is
-                     * not evidence of pre (conservative: post). */
-                    int y = task_comm_yexec(T);
+                     * not evidence of pre (conservative: post).  The exchange
+                     * latch (seen_gone) is consulted too so a comm that
+                     * changed away from "yexec" after a successful exec cannot
+                     * turn a post-exchange D into pre. */
+                    int y = g_obs_post ? 1 : task_comm_yexec(T);
+                    int phase = timer_d_phase_probe(seen_gone, y);
 
                     atomic_store(&g_stage_page->t_leader_d, now_ns());
-                    atomic_store(&g_stage_page->d_phase,
-                                 y == 0 ? TIMER_D_PHASE_PRE
-                                        : TIMER_D_PHASE_POST);
-                    if (g_arm_mode == TIMER_ARM_D)
+                    atomic_store(&g_stage_page->d_phase, phase);
+                    /* The killable d arm fires only on a proven pre-exchange
+                     * D (timer-d-arm-phase-check-plan.md); the core_state
+                     * trigger keeps its old arming until its own slice. */
+                    if (TRIGGER != TRIGGER_CORE_STATE &&
+                        timer_d_arm_ok(g_arm_mode, phase))
                         atomic_store(&g_stage_page->h2_go, 1);
                 }
                 /* Gate the crash on the second gate's stamp (t_h2_arm,
@@ -3781,6 +3792,7 @@ static void plant_env_init(void)
         g_arm_env_loaded = 1;
     }
     g_obs_no_d = getenv("TIMER_OBS_NO_D") != NULL;
+    g_obs_post = getenv("TIMER_OBS_POST") != NULL;
     /* h1 needs the killable trigger and the ordered gate.  The core_state
      * crash is an mm writer whose release stays on the D arm. */
     if (g_arm_mode == TIMER_ARM_H1 &&
@@ -4040,9 +4052,11 @@ static void run_plant(unsigned long long target, int tag, int mode,
     res->outcome = TIMER_PLANT_TERMINAL;
     res->d_phase = TIMER_D_PHASE_NONE;
     res->kill_reason = TIMER_KILL_NONE;
-    res->arm = g_arm_mode;
     memset(&g_tax, 0, sizeof(g_tax)); /* V3B: per-attempt classification */
     plant_env_init();
+    /* Captured after plant_env_init(): the first plant's TIMER_ARM/marker
+     * parse happens there, so an env-selected arm must be reflected here. */
+    res->arm = g_arm_mode;
     if (plan_plant_cpus() < 0)
     {
         logf("[-] plant%d: layout lost\n", tag);
@@ -5438,6 +5452,9 @@ int main(int argc, char **argv)
         if (!getenv("TIMER_OBS_NO_D") &&
             main_marker("timer.obs_no_d", mp, sizeof mp))
             setenv("TIMER_OBS_NO_D", "1", 1);
+        if (!getenv("TIMER_OBS_POST") &&
+            main_marker("timer.obs_post", mp, sizeof mp))
+            setenv("TIMER_OBS_POST", "1", 1);
         if (!getenv("TIMER_ARM") &&
             main_marker("timer.arm_d", mp, sizeof mp))
             setenv("TIMER_ARM", "d", 1);
