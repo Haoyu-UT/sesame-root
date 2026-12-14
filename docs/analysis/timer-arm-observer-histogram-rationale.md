@@ -43,8 +43,10 @@ carrier; none of its reads is in the critical window) into a state recorder:
 - the thread's **CPU-tick delta** across each phase, so an `R`-only timeline separates "ran in
   the window" (the read was granted and the exit progressed) from "merely runnable"
   (starved — a flat delta);
-- the `/proc/<T>/wchan` string of the first `D` in each phase (the observer is the parent, so
-  it has ptrace access);
+- the `/proc/<T>/wchan` string of the first `D` in each phase, **and of the first `D` of
+  the second post-exchange streak** (`post2D`/`wpost2`): the arm fires on the first post
+  streak, so the second one is the `ed` candidate — its `wchan` is what says whether the
+  exec read is actually queued. (The observer is the parent, so it has ptrace access.);
 - `TIMER_OBS_SPIN=1` drops the 200 µs sleep from the exec's `t4` (entering `execve`) to the
   exchange, so the sampler runs at ~µs cadence through exactly the window in question. This
   burns one CPU; it is a diagnostic, never a default.
@@ -64,6 +66,9 @@ stage log, as a `[obs] ...` line.
 | large `gap` spanning the window | the observer itself was descheduled; the series cannot distinguish S1 from S2 until the sampler is made uninterruptible (tight poll, or a pinned observer) |
 | `postD` with `wchan=exec_mmap` | the takeover's exec read — it really queued behind a granted writer |
 | `postD` with any other `wchan` | the arm is firing on a non-read wait (release_task internals, a mutex, an LSM hook); the `ed >= 0` reading of the series is invalid and the checker must not treat it as "the read queued" |
+| `post2D` present with `wpost2=exec_mmap` | the **second** post-exchange `D` is the exec read: the abort state exists, and the store miss is downstream of the lock |
+| `post2D` present with another `wpost2` | a second non-read wait; the read never queued and the arm's hold did not meet it |
+| `post2D` absent | the takeover had one `D` streak only; if `wpost` is not `exec_mmap`, the read was never observed queued |
 | `tr` shows `D` only after the exchange | the arm's first `D` is the takeover's, as suspected; a pre-exchange `D` never existed in view |
 
 The `wchan` mapping comes from the 2026-12-14 QEMU `de_thread` probe: there the leader's

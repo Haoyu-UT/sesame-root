@@ -360,6 +360,14 @@ struct plant_stage
     struct { unsigned long long t; unsigned char c; } obs_tr[32];
     _Atomic int obs_wchan_ok[2];     /* [phase]: a wchan string was stored */
     char obs_wchan[2][24];
+    /* The second post-exchange D streak.  The arm fires on the first post
+     * streak, so this one is the candidate exec read (ed): its wchan decides
+     * whether the read is really queued (exec_mmap) or the arm fired on some
+     * other wait. */
+    _Atomic unsigned long long obs_post2_d;
+    _Atomic unsigned obs_post_streaks;
+    _Atomic int obs_post2_wchan_ok;
+    char obs_post2_wchan[24];
     _Atomic int h2_go;     /* parent -> gate: the leader was seen blocked */
     _Atomic int sched_err; /* ordered-release failure code (0 = none) */
     /* The exit-work lever's prep, done by the old main thread before the
@@ -2571,6 +2579,7 @@ static void *leader_observer(void *x)
     int hist = o->hist, spin = o->spin;
     int hist_gone = 0;   /* the histogram's own pid-exchange read */
     int last_bucket = -1; /* the last letter recorded in obs_tr */
+    int last_ph = -1;    /* the phase of the last sample (streak detection) */
     int cpu_seen[2] = {0, 0};
     unsigned long long last_ts = 0;
 
@@ -2643,7 +2652,26 @@ static void *leader_observer(void *x)
                         atomic_store(&pg->obs_wchan_ok[ph], 1);
                     }
                 }
+                if (ph == 1 && (last_bucket != 2 || last_ph != 1))
+                {
+                    unsigned ns = atomic_fetch_add(&pg->obs_post_streaks, 1) + 1;
+
+                    if (ns == 2 && !atomic_load(&pg->obs_post2_d))
+                        atomic_store(&pg->obs_post2_d, ts);
+                    if (ns == 2 && !atomic_load(&pg->obs_post2_wchan_ok))
+                    {
+                        char w2[24];
+
+                        if (obs_wchan(T, w2, sizeof w2))
+                        {
+                            memcpy(pg->obs_post2_wchan, w2,
+                                   sizeof w2);
+                            atomic_store(&pg->obs_post2_wchan_ok, 1);
+                        }
+                    }
+                }
             }
+            last_ph = (int)ph;
             if (b != last_bucket)
             {
                 unsigned ntr = atomic_load(&pg->obs_ntr);
@@ -3835,13 +3863,16 @@ static void log_obs_hist(int tag, const char *when)
     logf("[obs] plant%d %s n=%u gap=%lluus first=%lld last=%lld "
          "pre R/S/D/Z/0/x=%u/%u/%u/%u/%u/%u "
          "post R/S/D/Z/0/x=%u/%u/%u/%u/%u/%u "
-         "firstD=%lld lastD=%lld postD=%lld cpu=%lld/%lld tr=%s wpre=%s wpost=%s\n",
+         "firstD=%lld lastD=%lld postD=%lld post2D=%lld "
+         "cpu=%lld/%lld tr=%s wpre=%s wpost=%s wpost2=%s\n",
          tag, when, n, gap / 1000, obs_rel_us(tfirst, t1),
          obs_rel_us(tlast, t1), cnt[0][0], cnt[0][1], cnt[0][2], cnt[0][3],
          cnt[0][4], cnt[0][5], cnt[1][0], cnt[1][1], cnt[1][2], cnt[1][3],
          cnt[1][4], cnt[1][5], obs_rel_us(fd[0], t1), obs_rel_us(ld[0], t1),
-         obs_rel_us(fd[1], t1), cpu_d[0], cpu_d[1], tr,
-         ok[0] ? pg->obs_wchan[0] : "-", ok[1] ? pg->obs_wchan[1] : "-");
+         obs_rel_us(fd[1], t1),
+         obs_rel_us(atomic_load(&pg->obs_post2_d), t1), cpu_d[0], cpu_d[1], tr,
+         ok[0] ? pg->obs_wchan[0] : "-", ok[1] ? pg->obs_wchan[1] : "-",
+         atomic_load(&pg->obs_post2_wchan_ok) ? pg->obs_post2_wchan : "-");
 }
 
 static void run_plant(unsigned long long target, int tag, int mode,
