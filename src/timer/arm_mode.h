@@ -164,6 +164,65 @@ static inline int timer_core_state_outcome(int arm_stamped, int crash_released)
     return TIMER_PLANT_EXEC_SUCCEEDED_CRASH;
 }
 
+/* The post-plant ordering invariants over the recorded timeline stamps
+ * (timer-core-state-d-hardening-plan.md §13): pure, host-tested, no
+ * syscalls.  Times are CLOCK_MONOTONIC ns, 0 = not recorded.  The returned
+ * bitmask is 0 on a plant that followed the scheduled order; the plan's
+ * "model-failed" class otherwise. */
+enum timer_order_violation
+{
+    TIMER_ORDER_ARM_ON_POST = 1u << 0,       /* d arm without a pre D */
+    TIMER_ORDER_NO_D = 1u << 1,              /* d arm with no D stamp */
+    TIMER_ORDER_D_AFTER_H1 = 1u << 2,        /* first D at/after the release */
+    TIMER_ORDER_ARM_AFTER_H1 = 1u << 3,      /* d arm requested after h1 */
+    TIMER_ORDER_H1_ARM_BEFORE_H1 = 1u << 4,  /* h1 arm requested before h1 */
+    TIMER_ORDER_QUEUE_ORDER = 1u << 5,       /* queue entry not after the arm */
+    TIMER_ORDER_CRASH_BEFORE_QUEUE = 1u << 6, /* crash released before queue */
+    TIMER_ORDER_EXCHANGE_BEFORE_H1 = 1u << 7, /* exchange before the release */
+    TIMER_ORDER_H2_BEFORE_ARM = 1u << 8,     /* second hold returned before arm */
+    TIMER_ORDER_HOLD_SHORT = 1u << 9         /* h2e before gone + B */
+};
+
+static inline unsigned timer_order_violations(int arm_mode, int d_phase,
+                                              unsigned long long d,
+                                              unsigned long long h1,
+                                              unsigned long long h2a,
+                                              unsigned long long h2q,
+                                              unsigned long long cf,
+                                              unsigned long long gone,
+                                              unsigned long long h2e,
+                                              unsigned long long b)
+{
+    unsigned v = 0;
+
+    if (h2a && arm_mode == TIMER_ARM_D)
+    {
+        if (d_phase != TIMER_D_PHASE_PRE)
+            v |= TIMER_ORDER_ARM_ON_POST;
+        if (!d)
+            v |= TIMER_ORDER_NO_D;
+        if (d && h1 && d >= h1)
+            v |= TIMER_ORDER_D_AFTER_H1;
+        if (h1 && h2a >= h1)
+            v |= TIMER_ORDER_ARM_AFTER_H1;
+        if (h2q && h2q <= h2a)
+            v |= TIMER_ORDER_QUEUE_ORDER;
+        if (cf && (!h2q || h2q <= h2a))
+            v |= TIMER_ORDER_QUEUE_ORDER;
+    }
+    if (h2a && arm_mode == TIMER_ARM_H1 && h1 && h2a < h1)
+        v |= TIMER_ORDER_H1_ARM_BEFORE_H1;
+    if (cf && h2q && cf <= h2q)
+        v |= TIMER_ORDER_CRASH_BEFORE_QUEUE;
+    if (gone && h1 && gone < h1)
+        v |= TIMER_ORDER_EXCHANGE_BEFORE_H1;
+    if (h2e && h2a && h2e < h2a)
+        v |= TIMER_ORDER_H2_BEFORE_ARM;
+    if (h2e && gone && h2e < gone + b)
+        v |= TIMER_ORDER_HOLD_SHORT;
+    return v;
+}
+
 /* The next arm for a retry, from the plant's explicit verdict:
  *
  *   d -> h1   the d arm failed and the plant did not observe a pre-exchange

@@ -2152,18 +2152,52 @@ static int killer_fn(void *x)
         }
         /* d mode: the second hold's request must have been issued while the
          * first hold still owned the lock (timer-core-state-d-hardening-plan
-         * §4).  A request stamped after the first hold returned is a cover
-         * miss; fail closed, no kill. */
+         * §4), and the observer must have proven the slot-0 writer queued
+         * behind the leader's read (§13).  The first-hold return stamp is
+         * written by the gate thread after its mprotect returns, so wait for
+         * it (bounded) rather than accepting a pending store, and require the
+         * observer's queue-entry record (or fail closed). */
         if (g_arm_mode == TIMER_ARM_D && g_stage_page)
         {
             unsigned long long arm = atomic_load(&g_stage_page->t_h2_arm);
             unsigned long long h1 = atomic_load(&g_stage_page->t_h1_end);
+            unsigned long long q = 0;
+            unsigned long long t1;
 
-            if (h1 && h1 < arm)
+            t1 = now_ns();
+            while (!h1 && now_ns() - t1 < ARM_WAIT_NS)
             {
-                logf("[-] killer: second hold after the first hold returned; "
-                     "no kill\n");
-                atomic_store(&g_stage_page->kill_reason, TIMER_KILL_NO_ARM);
+                if (!plant_gen_ok(my_gen))
+                    _exit(0);
+                h1 = atomic_load(&g_stage_page->t_h1_end);
+            }
+            if (!h1 || h1 < arm)
+            {
+                logf("[-] killer: d arm late or unstamped (arm=%llu h1=%llu); "
+                     "no kill\n", arm, h1);
+                if (plant_gen_ok(my_gen))
+                    atomic_store(&g_stage_page->kill_reason,
+                                 TIMER_KILL_NO_ARM);
+                atomic_store(&g_stop, 1); /* stop the plant's helpers */
+                _exit(0);
+            }
+            t1 = now_ns();
+            while (!(q = atomic_load(&g_stage_page->t_h2_queued)) &&
+                   !atomic_load(&g_stage_page->sched_err) &&
+                   now_ns() - t1 < ARM_WAIT_NS)
+            {
+                if (!plant_gen_ok(my_gen))
+                    _exit(0);
+                sched_yield();
+            }
+            if (!q || atomic_load(&g_stage_page->sched_err))
+            {
+                logf("[-] killer: second hold not proven queued "
+                     "(q=%llu serr=%d); no kill\n", q,
+                     atomic_load(&g_stage_page->sched_err));
+                if (plant_gen_ok(my_gen))
+                    atomic_store(&g_stage_page->kill_reason,
+                                 TIMER_KILL_NO_ARM);
                 atomic_store(&g_stop, 1); /* stop the plant's helpers */
                 _exit(0);
             }
@@ -2810,19 +2844,23 @@ static int pick_observer_cpu(void)
     return -1;
 }
 
-/* Release the crasher on the observed second-hold queue entry
- * (timer-core-state-d-hardening-plan §4): after the arm stamp appears, require
- * the stamp before the first hold's return (the timing precondition) and the
- * slot-0 helper in state 'D' (its writer waiter is in the rwsem wait list
- * behind the leader's read).  Every failure fails closed: SCHED_ERR_* is
- * recorded and no crash is sent. */
-static void observer_release_crash(struct leader_obs *o)
+/* The second-hold queue-entry sequence, shared by both triggers' d arm
+ * (timer-core-state-d-hardening-plan §4 + §13): after the arm stamp appears,
+ * require the stamp before the first hold's return (the timing precondition),
+ * then wait for the slot-0 helper in state 'D' (its writer waiter is in the
+ * rwsem wait list behind the leader's read) while the first hold has not
+ * returned and the leader is still blocked (state D, non-yexec — a kernel
+ * state proof that the leader's read was not granted; it closes the window
+ * where the gate thread's t_h1_end store lags the actual release).  Records
+ * t_h2_queued.  Every failure fails closed: SCHED_ERR_* is recorded and 0 is
+ * returned. */
+static int observer_queue_entry(struct leader_obs *o)
 {
     struct plant_stage *pg = g_stage_page;
     unsigned long long t0, arm = 0, h1;
 
     if (!pg)
-        return;
+        return 0;
     t0 = now_ns();
     while (now_ns() - t0 < ARM_WAIT_NS)
     {
@@ -2833,39 +2871,63 @@ static void observer_release_crash(struct leader_obs *o)
     if (!arm)
     {
         atomic_store(&pg->sched_err, SCHED_ERR_NO_H2);
-        return;
+        return 0;
     }
     h1 = atomic_load(&pg->t_h1_end);
     if (h1 && h1 < arm)
     {
         atomic_store(&pg->sched_err, SCHED_ERR_LATE_ARM);
-        return;
+        return 0;
     }
     if (o->locker0 <= 0)
     {
         atomic_store(&pg->sched_err, SCHED_ERR_H2_NOT_QUEUED);
-        return;
+        return 0;
     }
     {
         unsigned long long t1 = now_ns();
-        int queued = 0;
+        char comm[32];
 
-        while (now_ns() - t1 < ARM_WAIT_NS)
+        for (;;)
         {
             int s = task_state(o->locker0);
 
             if (s == 'D')
             {
-                queued = 1;
+                int lst;
+
+                /* Fail fast if the hold released inside the wait, then prove
+                 * the leader is still blocked on the first hold (state D,
+                 * not yet exchanged) at the queue observation. */
+                if (atomic_load(&pg->t_h1_end))
+                {
+                    atomic_store(&pg->sched_err, SCHED_ERR_LATE_ARM);
+                    return 0;
+                }
+                lst = task_state_comm(o->target, comm, sizeof comm);
+                if (lst != 'D' || strcmp(comm, "yexec") == 0)
+                {
+                    atomic_store(&pg->sched_err, SCHED_ERR_LATE_ARM);
+                    return 0;
+                }
                 break;
             }
             if (!s)
-                break; /* the helper vanished: fail closed */
-        }
-        if (!queued)
-        {
-            atomic_store(&pg->sched_err, SCHED_ERR_H2_NOT_QUEUED);
-            return;
+            {
+                /* the helper vanished: fail closed */
+                atomic_store(&pg->sched_err, SCHED_ERR_H2_NOT_QUEUED);
+                return 0;
+            }
+            if (atomic_load(&pg->t_h1_end))
+            {
+                atomic_store(&pg->sched_err, SCHED_ERR_LATE_ARM);
+                return 0;
+            }
+            if (now_ns() - t1 >= ARM_WAIT_NS)
+            {
+                atomic_store(&pg->sched_err, SCHED_ERR_H2_NOT_QUEUED);
+                return 0;
+            }
         }
         atomic_store(&pg->t_h2_queued, now_ns());
     }
@@ -2878,7 +2940,15 @@ static void observer_release_crash(struct leader_obs *o)
             atomic_store(&pg->h2_queued_wchan_ok, 1);
         }
     }
-    atomic_store(&pg->t_crash_flag, now_ns());
+    return 1;
+}
+
+/* Release the crasher only on the proven queue entry (core_state). */
+static void observer_release_crash(struct leader_obs *o)
+{
+    if (!observer_queue_entry(o))
+        return;
+    atomic_store(&g_stage_page->t_crash_flag, now_ns());
     (void)kill(o->crasher, SIGSEGV);
 }
 
@@ -3023,8 +3093,13 @@ static void *leader_observer(void *x)
                         armed = 1;
                     }
                 }
-                if (armed && o->crasher > 0)
-                    observer_release_crash(o);
+                if (armed)
+                {
+                    if (o->crasher > 0)
+                        observer_release_crash(o);
+                    else
+                        (void)observer_queue_entry(o);
+                }
             }
         }
         else if (!seen_run)
@@ -3975,6 +4050,7 @@ static void log_plant_stage(int tag, const char *when)
     long long r2, r3, r4, r5, rcf, rcx, rk, kd, kz;
     long long rh1, rh2a, rh2q, rh2e, rld, rrun, rlgo, red;
     int krc, kerr;
+    unsigned mv;
 
     if (!g_stage_page)
         return;
@@ -4052,6 +4128,12 @@ static void log_plant_stage(int tag, const char *when)
     }
     else if (krc >= 0)
         kerr = 0;
+    /* The post-plant ordering invariants (timer-core-state-d-hardening-plan
+     * §13): pure comparison of the recorded stamps; mv = 0 on a plant that
+     * followed the scheduled order. */
+    mv = timer_order_violations(
+        g_arm_mode, atomic_load(&g_stage_page->d_phase), tld, th1, th2a,
+        th2q, cf, tlgo, th2e, g_order_wait_b_ns);
     /* Ordered release (core_state, gate on): h1/h2a/h2e/h2h are the two holds
      * (h2a is the second hold's request), d/run/gone the parent's observations
      * of the old main thread (run is where the crash is released), serr the
@@ -4061,7 +4143,7 @@ static void log_plant_stage(int tag, const char *when)
          "t1=%lld t2=%lld t3=%lld t4=%lld t5=%lld "
          "cf=%lld cx=%lld kill=%lld kd=%lld kz=%lld krc=%d kerr=%d "
          "h1=%lld h2a=%lld h2q=%lld h2e=%lld h2h=%llu d=%lld run=%lld gone=%lld "
-         "ed=%lld serr=%u ord=%d files=%d un=%d us(%s) arm=%s dph=%s krsn=%s wq=%s\n",
+         "ed=%lld serr=%u ord=%d files=%d un=%d us(%s) arm=%s dph=%s krsn=%s wq=%s mv=%u\n",
          tag, when, atomic_load(&g_stage_page->stage),
          atomic_load(&g_stage_page->err), atomic_load(&g_stage_page->timeout),
          atomic_load(&g_stage_page->gate_hold_us),
@@ -4076,7 +4158,14 @@ static void log_plant_stage(int tag, const char *when)
          timer_kill_reason_name(atomic_load(&g_stage_page->kill_reason)),
          atomic_load(&g_stage_page->h2_queued_wchan_ok)
              ? g_stage_page->h2_queued_wchan
-             : "-");
+             : "-",
+         mv);
+    if (mv && strcmp(when, "zombie") == 0)
+        logf("[!] order model-failed plant%d: mviol=%#x (arm=%s dph=%s "
+             "h1=%lld h2a=%lld h2q=%lld cf=%lld gone=%lld h2e=%lld)\n",
+             tag, mv, timer_arm_name(g_arm_mode),
+             timer_d_phase_name(atomic_load(&g_stage_page->d_phase)),
+             rh1, rh2a, rh2q, rcf, rlgo, rh2e);
     /*
      * The killable lockers' coverage at the kill.  L<i> is slot i's last
      * hold: in/out (us, relative to t1) and the hold count; held=1 means the

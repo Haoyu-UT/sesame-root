@@ -195,6 +195,70 @@ int main()
               "stat: null refuses");
     }
 
+    /* Post-plant ordering invariants (plan §13): clean d and h1 plants, then
+     * each violation bit. */
+    {
+        unsigned long long B = 20;
+
+        check(timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                     5000, 120, 200, 250, 6000, 9000, B) == 0,
+              "order: clean d plant");
+        check(timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 0, 5000,
+                                     0, 0, 0, 6000, 0, B) == 0,
+              "order: unarmed plant ignores arm checks");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_POST, 100,
+                                      5000, 120, 200, 250, 6000, 9000,
+                                      B) &
+               TIMER_ORDER_ARM_ON_POST) != 0,
+              "order: arm on post D flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 0,
+                                      5000, 120, 0, 0, 6000, 0, B) &
+               TIMER_ORDER_NO_D) != 0,
+              "order: arm without D flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 5000,
+                                      5000, 120, 0, 0, 6000, 0, B) &
+               TIMER_ORDER_D_AFTER_H1) != 0,
+              "order: D after h1 flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                      5000, 5000, 0, 0, 6000, 0, B) &
+               TIMER_ORDER_ARM_AFTER_H1) != 0,
+              "order: d arm after h1 flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                      5000, 120, 100, 0, 6000, 0, B) &
+               TIMER_ORDER_QUEUE_ORDER) != 0,
+              "order: queue entry before arm flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                      5000, 120, 0, 250, 6000, 9000, B) &
+               TIMER_ORDER_QUEUE_ORDER) != 0,
+              "order: crash without queue entry flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                      5000, 120, 200, 200, 6000, 9000, B) &
+               TIMER_ORDER_CRASH_BEFORE_QUEUE) != 0,
+              "order: crash before queue entry flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                      5000, 120, 200, 250, 4000, 9000, B) &
+               TIMER_ORDER_EXCHANGE_BEFORE_H1) != 0,
+              "order: exchange before h1 flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                      5000, 120, 200, 250, 6000, 100, B) &
+               TIMER_ORDER_H2_BEFORE_ARM) != 0,
+              "order: second hold end before arm flags");
+        check((timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                      5000, 120, 200, 250, 6000, 6010, B) &
+               TIMER_ORDER_HOLD_SHORT) != 0,
+              "order: hold ending before gone + B flags");
+        check(timer_order_violations(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100,
+                                     5000, 120, 200, 250, 6000, 6020, B) == 0,
+              "order: hold ending at gone + B is clean");
+        check(timer_order_violations(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 100,
+                                     5000, 5010, 0, 0, 6000, 9000, B) == 0,
+              "order: clean h1 plant");
+        check((timer_order_violations(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 100,
+                                      5000, 4000, 0, 0, 6000, 9000, B) &
+               TIMER_ORDER_H1_ARM_BEFORE_H1) != 0,
+              "order: h1 arm before h1 flags");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d timer arm failures\n", failures);
         return 1;

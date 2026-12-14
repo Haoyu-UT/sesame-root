@@ -430,6 +430,42 @@ state + phase are the gate, not wchan. Observer pinned: spare CPU `cpu5` (runs 1
   `timer.arm_d` completed (same).
 - Not run: QEMU 5.15.194 (`scripts/qemu-timer-run.sh` covers probe/ids/leak/fake only).
 
+## 13. Follow-up hardening (2026-12-15, after the §12 gate)
+
+The §12 gate left four unconditional hardening points; all four are implemented and
+device-tested (`external/port/timer-order-guards-2026-12-15/`, APK 1110 md5
+`271b0d131c209322064a8614c3545478`):
+
+1. **Leader-still-`D` proof at the queue entry.** `observer_queue_entry()` (the shared sequence
+   `observer_release_crash()` now calls) re-reads the target's `/proc/<T>/stat` after the slot-0
+   helper shows `D` and requires state `D` and comm != `yexec`; a non-`D` state or the exchange
+   means the leader's read was granted (the first hold released, even if the gate thread's
+   `t_h1_end` store is still pending) → `SCHED_ERR_LATE_ARM`, no crash. Closes the stamp-lag
+   race in the late-arm guard and the case where the hold expires during the queue wait.
+2. **Killable `d` arm: strict `h1` wait + queue-entry requirement.** The observer now runs the
+   same `observer_queue_entry()` sequence in `d` mode even without a crasher (records
+   `t_h2_queued`, no SIGSEGV); the killer waits (≤ `ARM_WAIT_MS`) for `t_h1_end` to appear,
+   requires `t_h2_arm < t_h1_end`, and requires `t_h2_queued != 0` with `sched_err == 0`; any
+   failure records `kill_reason=no-arm`, sets `g_stop` and sends no kill. The h1 default is
+   untouched.
+3. **Post-plant ordering invariants.** `timer_order_violations()` in `arm_mode.h` (pure,
+   host-tested) compares the recorded stamps: d-arm `d_phase == pre`, `d` present, `d < h1`,
+   `h2a < h1`, `h2q > h2a`, crash only after `h2q`; h1-arm `h2a >= h1`; both `gone > h1`,
+   `h2e > h2a`; and `h2e >= gone + B` when the second hold's end was recorded. `log_plant_stage`
+   adds `mv=%u` to `[stage]` and logs `[!] order model-failed plantN: mviol=…` once at zombie
+   when non-zero.
+4. **Fail-fast on the queue wait.** `observer_queue_entry()` checks `t_h1_end` on every poll
+   iteration and fails closed (`SCHED_ERR_LATE_ARM`) as soon as the first hold returns, instead
+   of waiting out the 50 ms bound.
+
+Device results (1110): diting core_state 2/2 runs completed (3 plants each: `arm=d dph=pre
+serr=0 mv=0`, all `h2a < h2q < cf < h1 < gone`, no `model-failed`); forced post 8/8 refused
+(`mv=0`, no crash, no helper left); 13T and POCO killable `d` and `h1` runs completed
+(`serr=0 mv=0`; `d` runs record `h2q` 29–164 µs (13T) and 1.5–12 ms (POCO) after `h2a`, all
+`h2q < h1`; `wq=__arm64_sys_mprotect` on 6.6). One POCO trial hit the app-side `another
+GhostLock process is already running` (duplicate UserService connection) and completed on a
+fresh-boot retry.
+
 ## Glossary
 
 - **core_state trigger** — the 5.4/5.10/5.15 timer path: the crash's coredump sets
