@@ -139,7 +139,7 @@ DFPROBE_SRC := core/probe/dfprobe.c
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
 TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
-TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h timer/profile_fields.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h timer/profile_fields.h timer/arm_mode.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product
@@ -214,7 +214,7 @@ NATIVE_HOST_TESTS := \
   kernelsnitch_scan_bounds_test route_controller_test pi_race_test \
   tcp_zerocopy_route_test select_stack_route_test sigreturn_route_test \
   target_constants_test native_resource_test \
-  json_test timer_profile_test futex_hash_test scan_grid_test stride_verify_test slab_order_test \
+  json_test timer_profile_test timer_arm_test futex_hash_test scan_grid_test stride_verify_test slab_order_test \
   number_parse_test runtime_paths_test runtime_config_test handoff_probe_test victim_context_test \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
@@ -374,6 +374,10 @@ $(HOST_BUILD_DIR)/timer_profile_test: core/tests/timer_profile_test.cpp timer/pr
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/timer_test_json.o
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c timer/profile_fields.c -o $(HOST_BUILD_DIR)/timer_test_fields.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/timer_profile_test.cpp $(HOST_BUILD_DIR)/timer_test_fields.o $(HOST_BUILD_DIR)/timer_test_json.o -o $@
+
+$(HOST_BUILD_DIR)/timer_arm_test: core/tests/timer_arm_test.cpp timer/arm_mode.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Itimer core/tests/timer_arm_test.cpp -o $@
 
 $(HOST_BUILD_DIR)/payload_builder_test: core/tests/payload_builder_test.cpp core/memory/payload_builder.cpp core/memory/payload_builder.h
 	@mkdir -p $(HOST_BUILD_DIR)

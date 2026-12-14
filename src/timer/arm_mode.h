@@ -1,0 +1,166 @@
+#ifndef TIMER_ARM_MODE_H
+#define TIMER_ARM_MODE_H
+
+/* The ordered release's arm event and the plant verdict.
+ *
+ *   TIMER_ARM_D   the parent observes the old main thread blocked ('D')
+ *                 inside the first hold; the second hold's request queues
+ *                 behind the leader's read.
+ *   TIMER_ARM_H1  the second hold is requested when the first hold returns
+ *                 (the gate thread issues it itself); it is granted at or
+ *                 after the leader's read release, and its own walk must
+ *                 still hold when the exec read arrives.
+ *
+ * TIMER_ARM=d|h1 selects the initial mode (environment, diagnostic).  The
+ * per-plant verdict is explicit: the actors record the facts (the observer
+ * the 'D' phase, the killer its reason, the second hold its stamp), the
+ * plant maps them to an outcome, and timer_arm_next() returns the next arm.
+ * No decision compares timestamps.  See docs/analysis/timer-h1-arm-plan.md. */
+
+enum timer_arm_mode
+{
+    TIMER_ARM_D = 0,
+    TIMER_ARM_H1 = 1
+};
+
+/* The phase of the first observed 'D', classified by the observer from the
+ * pid exchange (the takeover's "yexec" comm) at the sample: PRE is the old
+ * leader blocked on its read; POST is the takeover's death exit_mm. */
+enum timer_d_phase
+{
+    TIMER_D_PHASE_NONE = 0,
+    TIMER_D_PHASE_PRE = 1,
+    TIMER_D_PHASE_POST = 2
+};
+
+/* The killer's outcome, recorded in every branch of killer_fn. */
+enum timer_kill_reason
+{
+    TIMER_KILL_NONE = 0,
+    TIMER_KILLED = 1,            /* the group SIGKILL was sent */
+    TIMER_KILL_NO_ARM = 2,       /* the second hold was never stamped */
+    TIMER_KILL_T4_AFTER_H1 = 3,  /* h1 mode: the exec entered after the hold */
+    TIMER_KILL_TID_TIMEOUT = 4,  /* the exec tid never appeared */
+    TIMER_KILL_TID_NEVER_VANISHED = 5
+};
+
+/* The plant's verdict, filled by run_plant from the recorded facts. */
+enum timer_plant_outcome
+{
+    TIMER_PLANT_OK = 0,                       /* the store landed */
+    TIMER_PLANT_EXEC_SUCCEEDED_KILLED = 1,    /* kill sent, the read still acquired (cover) */
+    TIMER_PLANT_ARM_NOT_STAMPED = 2,          /* arm-side: no second hold */
+    TIMER_PLANT_T4_AFTER_H1 = 3,              /* h1: the exec entered after the hold */
+    TIMER_PLANT_KILLER_MISSING = 4,           /* the killer never decided */
+    TIMER_PLANT_RETRY_OTHER = 5,              /* a retryable non-arm miss (burst) */
+    TIMER_PLANT_TERMINAL = 6                  /* not retryable (capture miss, held) */
+};
+
+static inline const char *timer_arm_name(int mode)
+{
+    return mode == TIMER_ARM_H1 ? "h1" : "d";
+}
+
+static inline const char *timer_d_phase_name(int phase)
+{
+    return phase == TIMER_D_PHASE_PRE    ? "pre"
+           : phase == TIMER_D_PHASE_POST ? "post"
+                                         : "none";
+}
+
+static inline const char *timer_kill_reason_name(int reason)
+{
+    switch (reason)
+    {
+    case TIMER_KILLED:
+        return "killed";
+    case TIMER_KILL_NO_ARM:
+        return "no-arm";
+    case TIMER_KILL_T4_AFTER_H1:
+        return "t4-after-h1";
+    case TIMER_KILL_TID_TIMEOUT:
+        return "tid-timeout";
+    case TIMER_KILL_TID_NEVER_VANISHED:
+        return "tid-never-vanished";
+    default:
+        return "none";
+    }
+}
+
+static inline const char *timer_outcome_name(int outcome)
+{
+    switch (outcome)
+    {
+    case TIMER_PLANT_OK:
+        return "ok";
+    case TIMER_PLANT_EXEC_SUCCEEDED_KILLED:
+        return "exec-succeeded-killed";
+    case TIMER_PLANT_ARM_NOT_STAMPED:
+        return "arm-not-stamped";
+    case TIMER_PLANT_T4_AFTER_H1:
+        return "t4-after-h1";
+    case TIMER_PLANT_KILLER_MISSING:
+        return "killer-missing";
+    case TIMER_PLANT_RETRY_OTHER:
+        return "retry-other";
+    default:
+        return "terminal";
+    }
+}
+
+/* Parse "d" or "h1" (case-insensitive).  Returns 0 and stores the mode, or
+ * -1 for anything else. */
+static inline int timer_arm_parse(const char *s, int *out)
+{
+    if (s == 0 || out == 0)
+        return -1;
+    if (s[0] == 'd' || s[0] == 'D')
+    {
+        if (s[1] != 0)
+            return -1;
+        *out = TIMER_ARM_D;
+        return 0;
+    }
+    if ((s[0] == 'h' || s[0] == 'H') && s[1] == '1' && s[2] == 0)
+    {
+        *out = TIMER_ARM_H1;
+        return 0;
+    }
+    return -1;
+}
+
+/* The next arm for a retry, from the plant's explicit verdict:
+ *
+ *   d -> h1   the d arm failed and the plant did not observe a pre-exchange
+ *             'D': its premise (the reader queues) is absent on this device.
+ *   d -> d    the pre-exchange 'D' was observed; retry the arm whose request
+ *             is queued behind the read.
+ *   h1 -> d   only on the arm-side class (the second hold was never stamped)
+ *             with a pre-exchange 'D' observed: the d arm's earlier queue
+ *             placement can rescue; a cover or t4 failure is shared, so the
+ *             retry stays h1.
+ *   otherwise the arm is unchanged.
+ *
+ * Pure, so the state machine is host-tested without the tool. */
+static inline int timer_arm_next(int cur, int outcome, int d_phase)
+{
+    if (cur == TIMER_ARM_D)
+    {
+        if (outcome == TIMER_PLANT_OK || outcome == TIMER_PLANT_RETRY_OTHER ||
+            outcome == TIMER_PLANT_TERMINAL)
+            return cur;
+        if (d_phase != TIMER_D_PHASE_PRE)
+            return TIMER_ARM_H1;
+        return cur;
+    }
+    if (cur == TIMER_ARM_H1)
+    {
+        if (outcome == TIMER_PLANT_ARM_NOT_STAMPED &&
+            d_phase == TIMER_D_PHASE_PRE)
+            return TIMER_ARM_D;
+        return cur;
+    }
+    return cur;
+}
+
+#endif /* TIMER_ARM_MODE_H */
