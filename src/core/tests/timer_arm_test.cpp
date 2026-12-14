@@ -1,8 +1,11 @@
-/* Host test for the ordered release's arm verdict and the d arm's phase gate
- * (docs/analysis/timer-h1-arm-plan.md, timer-d-arm-phase-check-plan.md): the
- * TIMER_ARM parser, the explicit verb/noun names, the pure next-arm selector
- * and the phase probe/arm gate.  No device, no timer.c dependency. */
+/* Host test for the ordered release's arm verdict, the d arm's phase gate and
+ * the core_state hardening helpers (docs/analysis/timer-h1-arm-plan.md,
+ * timer-d-arm-phase-check-plan.md, timer-core-state-d-hardening-plan.md): the
+ * TIMER_ARM parser, the explicit verb/noun names, the pure next-arm selector,
+ * the phase probe/arm gate, the stat-line parser and the core_state verdict.
+ * No device, no timer.c dependency. */
 #include "arm_mode.h"
+#include "stat_line.h"
 
 #include <cstdio>
 #include <cstring>
@@ -141,6 +144,56 @@ int main()
           "arm ok: h1 never arms the d hold");
     check(timer_d_arm_ok(TIMER_ARM_H1, TIMER_D_PHASE_POST) == 0,
           "arm ok: h1 + post refuses");
+
+    /* Core_state verdict and its names (timer-core-state-d-hardening-plan
+     * §6). */
+    check(is(timer_core_state_outcome(0, 0), TIMER_PLANT_ARM_NOT_STAMPED),
+          "core: no arm -> arm-not-stamped");
+    check(is(timer_core_state_outcome(0, 1), TIMER_PLANT_ARM_NOT_STAMPED),
+          "core: no arm, crash flag irrelevant -> arm-not-stamped");
+    check(is(timer_core_state_outcome(1, 0), TIMER_PLANT_CRASH_NOT_RELEASED),
+          "core: arm, no crash -> crash-not-released");
+    check(is(timer_core_state_outcome(1, 1), TIMER_PLANT_EXEC_SUCCEEDED_CRASH),
+          "core: arm + crash -> exec-succeeded-crash");
+    check(std::strcmp(timer_outcome_name(TIMER_PLANT_CRASH_NOT_RELEASED),
+                      "crash-not-released") == 0,
+          "outcome crash-not-released");
+    check(std::strcmp(timer_outcome_name(TIMER_PLANT_EXEC_SUCCEEDED_CRASH),
+                      "exec-succeeded-crash") == 0,
+          "outcome exec-succeeded-crash");
+
+    /* The stat-line parser: state and comm from one buffer (RC4). */
+    {
+        char st = 0, comm[32] = {0};
+
+        check(timer_stat_parse("1234 (timer) D 1 2345 6789 0 -1", &st, comm,
+                               sizeof comm) == 1 &&
+                  st == 'D' && std::strcmp(comm, "timer") == 0,
+              "stat: plain line");
+        check(timer_stat_parse("12 (yexec) R 1 2", &st, comm, sizeof comm) ==
+                      1 &&
+                  st == 'R' && std::strcmp(comm, "yexec") == 0,
+              "stat: yexec");
+        check(timer_stat_parse("12 (my comm) S 1", &st, comm, sizeof comm) ==
+                      1 &&
+                  st == 'S' && std::strcmp(comm, "my comm") == 0,
+              "stat: comm with space");
+        check(timer_stat_parse("12 (a)b(c)) D 1", &st, comm, sizeof comm) ==
+                      1 &&
+                  st == 'D' && std::strcmp(comm, "a)b(c)") == 0,
+              "stat: comm with parentheses");
+        check(timer_stat_parse("12 (abcdefghijklmnopqrstuvwxyz) Z 1", &st,
+                               comm, 8) == 1 &&
+                  st == 'Z' && std::strcmp(comm, "abcdefg") == 0,
+              "stat: long comm truncated");
+        check(timer_stat_parse("12 yexec D 1", &st, comm, sizeof comm) == 0 &&
+                  st == 0,
+              "stat: missing parens refuses");
+        check(timer_stat_parse("12 (timer) ", &st, comm, sizeof comm) == 0,
+              "stat: missing state refuses");
+        check(timer_stat_parse(nullptr, &st, comm, sizeof comm) == 0,
+              "stat: null refuses");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "%d timer arm failures\n", failures);

@@ -139,7 +139,7 @@ DFPROBE_SRC := core/probe/dfprobe.c
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
 TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
-TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h timer/profile_fields.h timer/arm_mode.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h timer/profile_fields.h timer/arm_mode.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product
@@ -375,7 +375,7 @@ $(HOST_BUILD_DIR)/timer_profile_test: core/tests/timer_profile_test.cpp timer/pr
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c timer/profile_fields.c -o $(HOST_BUILD_DIR)/timer_test_fields.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/timer_profile_test.cpp $(HOST_BUILD_DIR)/timer_test_fields.o $(HOST_BUILD_DIR)/timer_test_json.o -o $@
 
-$(HOST_BUILD_DIR)/timer_arm_test: core/tests/timer_arm_test.cpp timer/arm_mode.h
+$(HOST_BUILD_DIR)/timer_arm_test: core/tests/timer_arm_test.cpp timer/arm_mode.h timer/stat_line.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Itimer core/tests/timer_arm_test.cpp -o $@
 

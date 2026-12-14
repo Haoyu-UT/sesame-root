@@ -53,7 +53,9 @@ enum timer_plant_outcome
     TIMER_PLANT_T4_AFTER_H1 = 3,              /* h1: the exec entered after the hold */
     TIMER_PLANT_KILLER_MISSING = 4,           /* the killer never decided */
     TIMER_PLANT_RETRY_OTHER = 5,              /* a retryable non-arm miss (burst) */
-    TIMER_PLANT_TERMINAL = 6                  /* not retryable (capture miss, held) */
+    TIMER_PLANT_TERMINAL = 6,                 /* not retryable (capture miss, held) */
+    TIMER_PLANT_CRASH_NOT_RELEASED = 7,       /* core_state: arm stamped, crash refused */
+    TIMER_PLANT_EXEC_SUCCEEDED_CRASH = 8      /* core_state: crash released, exec still won */
 };
 
 static inline const char *timer_arm_name(int mode)
@@ -103,6 +105,10 @@ static inline const char *timer_outcome_name(int outcome)
         return "killer-missing";
     case TIMER_PLANT_RETRY_OTHER:
         return "retry-other";
+    case TIMER_PLANT_CRASH_NOT_RELEASED:
+        return "crash-not-released";
+    case TIMER_PLANT_EXEC_SUCCEEDED_CRASH:
+        return "exec-succeeded-crash";
     default:
         return "terminal";
     }
@@ -144,6 +150,18 @@ static inline int timer_d_phase_probe(int exchange_latched, int comm_yexec)
 static inline int timer_d_arm_ok(int arm_mode, int d_phase)
 {
     return arm_mode == TIMER_ARM_D && d_phase == TIMER_D_PHASE_PRE;
+}
+
+/* The core_state trigger's verdict on the exec-succeeded path
+ * (timer-core-state-d-hardening-plan.md §6): the arm stamp and the crash
+ * release are the two facts the observer records. */
+static inline int timer_core_state_outcome(int arm_stamped, int crash_released)
+{
+    if (arm_stamped == 0)
+        return TIMER_PLANT_ARM_NOT_STAMPED;
+    if (crash_released == 0)
+        return TIMER_PLANT_CRASH_NOT_RELEASED;
+    return TIMER_PLANT_EXEC_SUCCEEDED_CRASH;
 }
 
 /* The next arm for a retry, from the plant's explicit verdict:
