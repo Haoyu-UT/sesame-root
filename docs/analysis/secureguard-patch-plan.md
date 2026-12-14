@@ -637,10 +637,12 @@ the stage when a manager is visible but SELinux was not restored (never "KernelS
 early line), which drives the app's reboot prompt. Device check (diting, forced failure): restore
 before=0 wrote=1, stage FAIL enforce=1, store failed, prompt posted. Its memory side is also
 instrumented: the fixup logs `/proc/meminfo` + `/proc/buddyinfo` and runs
-`sync; echo 3 > drop_caches; echo 1 > compact_memory` before each `load_policy` — measured
+`sync; echo 3 > drop_caches; echo 1 > compact_memory` before a **retried** `load_policy` — the
+first attempt is bare since 2026-12-13 (the prep before every attempt cost 11–30 s on the tcp
+route and crossed the handoff probe's budget in 3/10 runs; a 10-run tcp device series measured
+9/10 with `dd→policyload` 0.41–0.62 s) — measured
 2026-11-29, the route leaves availability flat while the failure tracks zero order-4 blocks, and
-prep raised the supply 3–5×. Record:
-[`external/port/fixup-memory-2026-11-29/`](../../../../external/port/fixup-memory-2026-11-29/README.md).
+prep raised the supply 3–5×. The 2026-11-29 record keeps those measurements.
 The `oplus_sepolicy_reload` type-13 audit is report-only (§16) and is not in either patch scope.
 
 Status: **implemented 2026-11-29** (build 974, working tree) — slices 1–4 and 6, for the W1,
