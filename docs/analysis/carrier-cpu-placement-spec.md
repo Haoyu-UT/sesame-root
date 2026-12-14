@@ -90,6 +90,18 @@ task the carrier does not plan:
 - **Facts**: `core/support/cpu_facts.{c,h}` — one `sched_getaffinity`, cpufreq, the vendor
   `core_ctl` sysfs, and the **16-round × 10 ms exact-pin census** (~160 ms). `verified` =
   `allowed && probe_ok && probes > 0`; the gather restores the caller's mask.
+- **Facts order — the class is the post-census sample (2026-12-13).** The gather runs the
+  census first, then reads `core_ctl`: the census's own 160 ms of exact pins is the first load
+  the process applies, so the class describes the vendor controller's state after it has been
+  exercised, not its idle state. The read is repeated until **two consecutive samples agree**
+  (up to `CPU_FACTS_CTL_SAMPLES` = 3, `CPU_FACTS_CTL_GAP_US` = 10 ms apart); the final sample is
+  the class, and `ctl_samples`/`ctl_changed` on each `cpu_fact` record how many samples were
+  taken and whether any ctl field moved (logged by all three callers). This closes the 13T
+  failure class: the pre-census snapshot caught a cluster resize in progress
+  (`active=5, need=4`, S2) that the post-census state, and the two-sample rule, settle to S1.
+  The census availability is unchanged (`allowed`/`probes`/`refusals`); a refusal is still S3
+  and a round-0 refusal is still a sticky `allowed=0`. The S0/S1 rule is untouched, and the
+  exact role pins remain the runtime backstop for a controller that moves after the sample.
 - **Allowed modes**: `CPU_FACTS_ALLOWED_MASK` (unpinned caller — the timer) and
   `CPU_FACTS_ALLOWED_PROBE` (a pre-pinned caller: round 0's exact single-CPU probe decides
   `allowed`; from a 32-bit task it also filters CPUs without AArch32 EL0). **Both carriers use
@@ -343,7 +355,8 @@ timer's normative description remains
 ## 9. Non-goals
 
 - No re-census per stage or per consumer call; the attempt (compat) or process (native) is the
-  replan unit.
+  replan unit. The one gather's `core_ctl` sample is post-census and stability-checked (§3); that
+  is not a re-census.
 - No ranked fallback, and no sharing of the waiter; the driver-on-consumer degradation (§4.4) is
   uniform and is the only share.
 - No change to the timer's role policy or to the DirtyFrag route.

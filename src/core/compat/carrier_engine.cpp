@@ -794,11 +794,12 @@ namespace ghostlock::compat {
                 const int written = snprintf(
                     line, sizeof(line),
                     "compat-engine: cpu%d %s freq=%lu cls=S%d probes=%d refusals=%d "
-                    "ctl=%d/%d/%d/%d/%d/%d%s",
+                    "ctl=%d/%d/%d/%d/%d/%d samples=%d changed=%d%s",
                     f->cpu, f->allowed ? "allowed" : "denied", f->freq,
                     cpu_alloc_class(f), f->probes, f->refusals, f->ctl_present,
                     f->ctl_enable, f->ctl_min, f->ctl_max, f->ctl_active,
-                    f->ctl_need, f->ctl_paused ? " paused" : "");
+                    f->ctl_need, f->ctl_samples, f->ctl_changed,
+                    f->ctl_paused ? " paused" : "");
                 if (written > 0) log_line(line);
             }
             struct cpu_carrier_plan cplan;

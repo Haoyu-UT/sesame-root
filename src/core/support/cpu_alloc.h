@@ -63,6 +63,11 @@ struct cpu_fact {
     int ctl_not_preferred;
     int probes;
     int refusals;
+    /* The post-census core_ctl sample (2026-12-13): how many samples the
+     * gather took for the stability pair, and whether any ctl field moved
+     * between them. Diagnostics only; the allocator never reads these. */
+    int ctl_samples;
+    int ctl_changed;
 };
 
 /* The factful CPU status: the census, one entry per CPU, read-only. */

@@ -163,6 +163,27 @@ static void census_facts(struct cpu_fact *facts, int n, int allowed_mode,
         (void) sched_setaffinity(0, sizeof(saved), &saved);
 }
 
+/* A fingerprint over the ctl fields the class reads, for the stability pair.
+ * active/need are included, so a resize in either direction is detected. */
+static unsigned long ctl_fingerprint(const struct cpu_fact *facts, int n)
+{
+    unsigned long h = 1469598103934665603UL;
+    int i, j;
+
+    for (i = 0; i < n; i++)
+    {
+        const struct cpu_fact *f = &facts[i];
+        const int v[7] = {
+            f->ctl_present, f->ctl_enable, f->ctl_min, f->ctl_max,
+            f->ctl_active, f->ctl_need, f->ctl_paused,
+        };
+
+        for (j = 0; j < 7; j++)
+            h = (h ^ (unsigned long)(v[j] & 0xff)) * 1099511628211UL;
+    }
+    return h;
+}
+
 int cpu_facts_gather(struct cpu_fact *facts, int max_cpus, int allowed_mode,
                      int census_rounds, int census_gap_us)
 {
@@ -184,7 +205,38 @@ int cpu_facts_gather(struct cpu_fact *facts, int max_cpus, int allowed_mode,
     for (int c = 0; c < max_cpus; c++)
         if (allowed_mode == CPU_FACTS_ALLOWED_PROBE || facts[c].allowed)
             facts[c].freq = (unsigned long)cpu_pin_max_khz(c);
-    read_core_ctl(facts, max_cpus);
+
+    /* The census is the first load this process applies; the class is the
+     * controller's state after it, not the idle snapshot before it. */
     census_facts(facts, max_cpus, allowed_mode, census_rounds, census_gap_us);
+    read_core_ctl(facts, max_cpus);
+
+    /* A resize in progress is not a fact to plan on: require two consecutive
+     * agreeing samples (up to CPU_FACTS_CTL_SAMPLES, 10 ms apart). The last
+     * sample is the class; ctl_changed records that the controller moved. */
+    {
+        unsigned long prev = ctl_fingerprint(facts, max_cpus);
+        int samples = 1;
+        int changed = 0;
+
+        for (int s = 1; s < CPU_FACTS_CTL_SAMPLES; s++)
+        {
+            unsigned long cur;
+
+            usleep((useconds_t)CPU_FACTS_CTL_GAP_US);
+            read_core_ctl(facts, max_cpus);
+            samples++;
+            cur = ctl_fingerprint(facts, max_cpus);
+            if (cur == prev)
+                break;
+            changed = 1;
+            prev = cur;
+        }
+        for (int c = 0; c < max_cpus; c++)
+        {
+            facts[c].ctl_samples = samples;
+            facts[c].ctl_changed = changed;
+        }
+    }
     return max_cpus;
 }

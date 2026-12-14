@@ -2223,11 +2223,12 @@ namespace ghostlock::session::backend {
             for (int i = 0; i < CPU_ALLOC_MAX_CPUS; i++) {
                 const struct cpu_fact *f = &facts[i];
                 pr_info("carrier layout: cpu%d %s freq=%lu cls=S%d probes=%d "
-                        "refusals=%d ctl=%d/%d/%d/%d/%d/%d%s\n",
+                        "refusals=%d ctl=%d/%d/%d/%d/%d/%d samples=%d changed=%d%s\n",
                         f->cpu, f->allowed ? "allowed" : "denied", f->freq,
                         cpu_alloc_class(f), f->probes, f->refusals, f->ctl_present,
                         f->ctl_enable, f->ctl_min, f->ctl_max, f->ctl_active,
-                        f->ctl_need, f->ctl_paused ? " paused" : "");
+                        f->ctl_need, f->ctl_samples, f->ctl_changed,
+                        f->ctl_paused ? " paused" : "");
             }
             const int32_t layout_rc = cpu_alloc_carrier(facts, CPU_ALLOC_MAX_CPUS, &layout);
             if (layout_rc != CPU_ALLOC_OK) {

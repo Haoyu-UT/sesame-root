@@ -27,7 +27,8 @@ The allocator consumes one `struct cpu_fact` per CPU (0..TRACE_CPUS-1) and a tri
 | `allowed` | `sched_getaffinity(0)` | the process may use this CPU |
 | `probe_ok` | `cpu_pin_exact(cpu)` | an exact single-CPU pin succeeded |
 | `freq` | `cpu_max_freq(cpu)` | kHz, 0 unknown |
-| `ctl_present`, `ctl_cluster`, `ctl_enable`, `ctl_min`, `ctl_max`, `ctl_active`, `ctl_need`, `ctl_paused`, `ctl_busy`, `ctl_not_preferred` | `/sys/devices/system/cpu/cpuN/core_ctl/*` (best-effort) | the vendor controller's own state |
+| `ctl_present`, `ctl_cluster`, `ctl_enable`, `ctl_min`, `ctl_max`, `ctl_active`, `ctl_need`, `ctl_paused`, `ctl_busy`, `ctl_not_preferred` | `/sys/devices/system/cpu/cpuN/core_ctl/*` (best-effort; sampled **after** the census, 2026-12-13 — see the carrier spec §3) | the vendor controller's own state |
+| `ctl_samples`, `ctl_changed` | the post-census `core_ctl` stability read | how many samples, and whether the controller moved |
 | `probes`, `refusals` | the availability census (N exact pins over ~160 ms) | measured availability |
 
 A CPU is **verified** when `allowed && probe_ok && probes > 0`.
@@ -178,7 +179,10 @@ The apply layer logs every landing (`[cpu] gate landed cpuN`, `[cpu] crasher lan
   and the parent's copy is a pre-fork snapshot — the actuals come back through the run log.
 - **One census, no reload.** `gather_facts()` runs once at startup; every stage planner
   (`plan_leak_cpus`, `plan_plant_cpus`) reuses that same status. There is no re-gather and no
-  re-plan from newer facts. The only fresh evidence is each pin's exact readback
+  re-plan from newer facts. The one gather now takes its `core_ctl` class sample **after** the
+  census (two consecutive agreeing samples, up to three) so the class reflects the controller
+  under the census's load; the census counts themselves are unchanged
+  (`carrier-cpu-placement-spec.md` §3). The only fresh evidence is each pin's exact readback
   (`cpu_pin_exact`) and each role's reported actual CPU; a changed layout is handled at pin time
   by `pinning_fallback` over the startup snapshot, and a pin that cannot be replaced is the
   request's failure (exit 4).

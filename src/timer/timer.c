@@ -737,11 +737,12 @@ static int derive_cpus(void)
         const struct cpu_fact *f = &g_facts[i];
 
         logf("[layout] cpu%d %s freq=%lu cls=S%d probes=%d refusals=%d "
-             "ctl=%d/%d/%d/%d/%d/%d%s\n",
+             "ctl=%d/%d/%d/%d/%d/%d samples=%d changed=%d%s\n",
              f->cpu, f->allowed ? "allowed" : "denied", f->freq,
              cpu_alloc_class(f), f->probes, f->refusals, f->ctl_present,
              f->ctl_enable, f->ctl_min, f->ctl_max, f->ctl_active,
-             f->ctl_need, f->ctl_paused ? " paused" : "");
+             f->ctl_need, f->ctl_samples, f->ctl_changed,
+             f->ctl_paused ? " paused" : "");
     }
     if (g_victim_pref >= 0)
         logf("[cpu] the cpu-preference argument is not applied by the allocator\n");
