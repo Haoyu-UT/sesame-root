@@ -30,10 +30,11 @@ object ProfileResolver {
 
     val TopKeys = setOf("schema_version", "release", "devices", "kernel", "ghostlock", "timer")
 
-    /* `umh` is the KDP-safe stage's fact block; a document that carries it is
-     * accepted, and the block travels to the native (which ignores it until
-     * the stage is enabled). Optional: documents without it are unchanged. */
-    private val OptionalTopKeys = setOf("umh")
+    /* `umh` is the KDP-safe stage's fact block. It is GhostLock-stage state,
+     * so it lives inside `ghostlock` (2026-12-13), not at the document's top
+     * level; documents without it are unchanged, and the timer parser never
+     * descends into the ghostlock block. */
+    private val OptionalGhostlockKeys = setOf("umh")
 
     private val SymbolKeys = listOf(
         "init_task", "init_cred", "root_task_group", "empty_zero_page",
@@ -169,7 +170,7 @@ object ProfileResolver {
 
     private fun validateTop(document: Map<String, Any?>, errors: MutableList<ConfigError>) {
         for (key in document.keys) {
-            if (key !in TopKeys && key !in OptionalTopKeys) {
+            if (key !in TopKeys) {
                 errors += ConfigError(key, "unknown top-level key")
             }
         }
@@ -221,7 +222,8 @@ object ProfileResolver {
              * validates the pair against live facts and fails closed. */
             val nodes = entry["umh_carrier_nodes"]
             if (nodes != null) {
-                if (document["umh"] == null) {
+                val umh = (document[GhostlockKey] as? Map<*, *>)?.get("umh")
+                if (umh == null) {
                     errors += ConfigError(
                         "devices.$name.umh_carrier_nodes",
                         "requires the umh block",
@@ -434,9 +436,13 @@ object ProfileResolver {
         release: String?,
         errors: MutableList<ConfigError>,
     ) {
-        checkKeys(ghostlock, GhostlockKeys, GhostlockKey, errors)
+        checkKeys(ghostlock, GhostlockKeys + OptionalGhostlockKeys, GhostlockKey, errors)
         for (key in GhostlockKeys) {
             if (!ghostlock.containsKey(key)) errors += ConfigError("ghostlock.$key", "missing")
+        }
+        val umh = ghostlock["umh"]
+        if (umh != null && umh !is Map<*, *>) {
+            errors += ConfigError("ghostlock.umh", "not an object")
         }
         val syscall = ghostlock["syscall"]
         if (syscall != null && (syscall !is String || syscall !in Syscalls)) {
@@ -899,7 +905,8 @@ object ProfileResolver {
      * `umh` is unaffected.
      */
     fun umhStageComplete(document: Map<String, Any?>): Boolean {
-        val umh = document["umh"] as? Map<*, *> ?: return false
+        val umh = (document[GhostlockKey] as? Map<*, *>)?.get("umh") as? Map<*, *>
+            ?: return false
         val sub = umh["subprocess_info"] as? Map<*, *> ?: return false
         val comp = umh["completion"] as? Map<*, *> ?: return false
         val carrier = umh["carrier"] as? Map<*, *> ?: return false

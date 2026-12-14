@@ -124,7 +124,8 @@ object CarrierNodes {
      * left unchanged (no carrier, no UMH in the profile).
      */
     fun overlayDocument(document: ValueMap, paths: List<String>?): ValueMap {
-        if (document["umh"] == null) return document
+        val ghostlock = document["ghostlock"] as? Map<*, *> ?: return document
+        if (ghostlock["umh"] == null) return document
         val devices = document["devices"] as? Map<*, *> ?: return document
         if (devices.size != 1) return document
         val entry = devices.values.firstOrNull() as? ValueMap ?: return document

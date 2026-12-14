@@ -314,7 +314,7 @@ data class ProfileConfig(
     val kdp: Boolean = false,
     /**
      * The resolved profile carries the KDP-safe stage facts
-     * (`umh.exec_work`). Only then may a KDP profile run.
+     * (`ghostlock.umh.exec_work`). Only then may a KDP profile run.
      */
     val umhStage: Boolean = false,
 ) {

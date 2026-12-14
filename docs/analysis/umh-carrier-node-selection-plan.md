@@ -107,7 +107,9 @@ devices {
 ```
 
 Wire JSON: `devices.<codename>.umh_carrier_nodes = [string, string]` (schema 3, additive). The native
-reads it for the current device and applies the §3.2 validation. `GHOSTLOCK_LAB_CARRIER_NODES`
+reads it for the current device and applies the §3.2 validation. The stage facts themselves
+(`exec_work`, `delivery`, the layouts) live inside `ghostlock.umh` — GhostLock-stage state, moved
+there from the document's top level on 2026-12-13, so a timer-only document never carries it. `GHOSTLOCK_LAB_CARRIER_NODES`
 keeps priority for lab runs; there is no compiled default.
 
 The overlay is **shape-only** (two absolute paths) and does not `stat` the pair: it runs before

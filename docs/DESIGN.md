@@ -41,7 +41,8 @@ daemon (module-free); KernelSU is optional. This is the second way for Samsung p
 credential writes, but there is nothing to reject when the credential is init's own.
 
 The pipeline ladder is **derived from the profile document** (`kernel.dirtyfrag`,
-`kernel.kdp`, `ghostlock.module`, `timer`), highest precedence first — there is no `pipeline` key.
+`kernel.kdp`, `ghostlock.module`, `ghostlock.umh`, `timer`), highest precedence first — there is
+no `pipeline` key.
 The app resolves it before W1: the static verdict from the image, the ROM
 preflight (libc++ hook and cave, policy/service), the stage-2 primitive probe (`libdfprobe`,
 recorded in the measured DB) and the live state. The first viable entry runs; there is no fallback

@@ -472,6 +472,10 @@ class ProfileResolverTest {
         },
     )
 
+    private fun ValueMap.withUmh(block: ValueMap): ValueMap = apply {
+        (this["ghostlock"] as ValueMap)["umh"] = block
+    }
+
     private fun ValueMap.withCarrierNodes(vararg paths: String): ValueMap = apply {
         val devices = this["devices"] as ValueMap
         val entry = devices["duchamp"] as ValueMap
@@ -482,7 +486,7 @@ class ProfileResolverTest {
     fun `a kdp document with the complete stage offers both deliveries`() {
         val complete = document().apply {
             (this["kernel"] as ValueMap)["kdp"] = true
-            put("umh", umhBlock(withDelivery = true))
+            withUmh(umhBlock(withDelivery = true))
             withCarrierNodes("/dev/metis", "/dev/migt")
         }
         assertTrue(errorsOf(complete).isEmpty())
@@ -499,7 +503,7 @@ class ProfileResolverTest {
          * user selects on the device. */
         val noPair = document().apply {
             (this["kernel"] as ValueMap)["kdp"] = true
-            put("umh", umhBlock(withDelivery = true))
+            withUmh(umhBlock(withDelivery = true))
         }
         assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(noPair))
         /* DirtyFrag is a preference, not a gate: with the pair and an
@@ -508,7 +512,7 @@ class ProfileResolverTest {
             val kernel = this["kernel"] as ValueMap
             kernel["kdp"] = true
             kernel["dirtyfrag"] = "infeasible"
-            put("umh", umhBlock(withDelivery = true))
+            withUmh(umhBlock(withDelivery = true))
             withCarrierNodes("/dev/metis", "/dev/migt")
         }
         assertEquals(
@@ -520,14 +524,14 @@ class ProfileResolverTest {
             val kernel = this["kernel"] as ValueMap
             kernel["kdp"] = true
             kernel["dirtyfrag"] = "infeasible"
-            put("umh", umhBlock(withDelivery = true))
+            withUmh(umhBlock(withDelivery = true))
         }
         assertEquals(emptyList<String>(), ProfileResolver.pipelineOrder(none))
         /* The delivery probe is mandatory inside the umh block: a hollow
          * stage keeps the KDP refusal even with a pair. */
         val hollow = document().apply {
             (this["kernel"] as ValueMap)["kdp"] = true
-            put("umh", umhBlock(withDelivery = false))
+            withUmh(umhBlock(withDelivery = false))
             withCarrierNodes("/dev/metis", "/dev/migt")
         }
         assertFalse(ProfileResolver.umhStageComplete(hollow))
@@ -537,12 +541,12 @@ class ProfileResolverTest {
     @Test
     fun `the carrier pair is two absolute paths and needs the umh block`() {
         val one = document().apply {
-            put("umh", umhBlock(withDelivery = true))
+            withUmh(umhBlock(withDelivery = true))
             withCarrierNodes("/dev/metis")
         }
         assertTrue(errorsOf(one).any { it.toString().contains("exactly two node paths") })
         val relative = document().apply {
-            put("umh", umhBlock(withDelivery = true))
+            withUmh(umhBlock(withDelivery = true))
             withCarrierNodes("dev/metis", "/dev/migt")
         }
         assertTrue(errorsOf(relative).any {

@@ -11,8 +11,13 @@ class CarrierNodesTest {
         val device = valueMapOf(
             "phys" to valueMapOf("load" to "0x40000000", "offset" to null),
         )
-        val doc = valueMapOf("devices" to valueMapOf("duchamp" to device))
-        if (withUmh) doc["umh"] = valueMapOf("text_base_delta" to 0L)
+        val doc = valueMapOf(
+            "devices" to valueMapOf("duchamp" to device),
+            "ghostlock" to valueMapOf(),
+        )
+        if (withUmh) {
+            (doc["ghostlock"] as ValueMap)["umh"] = valueMapOf("text_base_delta" to 0L)
+        }
         return doc
     }
 

@@ -412,8 +412,10 @@ int32_t main(void) {
 )UMH";
 
         std::string with_umh(kDocument);
-        if (!replace_all(&with_umh, "\"timer\": null",
-                         std::string("\"timer\": null,\n") + kUmh)) {
+        /* The block is GhostLock-stage state: insert it inside the ghostlock
+         * object, not at the document's top level (2026-12-13). */
+        if (!replace_all(&with_umh, "\"module\": null,",
+                         std::string("\"module\": null,\n") + kUmh + ",")) {
             std::fprintf(stderr, "the umh insertion did not apply\n");
             return 1;
         }

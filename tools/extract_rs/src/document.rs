@@ -217,11 +217,6 @@ pub fn build(input: &DocumentInput<'_>) -> Node {
         ),
         ("timer", Node::Null),
     ];
-    /* The KDP-safe stage facts. Kept out of the tree entirely when absent so
-     * every non-KDP profile stays byte-identical. */
-    if let Some(umh) = input.facts.umh {
-        entries.push(("umh", umh_node(umh)));
-    }
     entries.shrink_to_fit();
     Node::Obj(entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect())
 }
@@ -603,7 +598,7 @@ fn ghostlock(input: &DocumentInput<'_>) -> Node {
             None => syscalls.push((name, Node::Null)),
         }
     }
-    obj(vec![
+    let mut entries = vec![
         (
             "syscall",
             selected
@@ -626,7 +621,14 @@ fn ghostlock(input: &DocumentInput<'_>) -> Node {
         ("syscalls", obj(syscalls)),
         ("module", Node::Null),
         ("execution", Node::Null),
-    ])
+    ];
+    /* The KDP-safe stage facts are GhostLock-stage state, so they live inside
+     * `ghostlock` (2026-12-13). Absent for every non-KDP image, so those
+     * documents stay byte-identical. */
+    if let Some(umh) = input.facts.umh {
+        entries.push(("umh", umh_node(umh)));
+    }
+    obj(entries)
 }
 
 /// One carrier's branch body. `name` selects the block's keys, exactly as the

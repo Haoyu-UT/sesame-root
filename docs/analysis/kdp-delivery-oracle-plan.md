@@ -239,15 +239,17 @@ exist on arm64.
 Add an optional `delivery` block inside the existing `umh` block (document schema 3, additive):
 
 ```hocon
-umh {
-  delivery {
-    entry_data = 0x...   # image offset of &kern_table[i].data (the write target)
-    value      = 0x...   # image offset of sysctl_poolsize (the validated original)
+ghostlock {
+  umh {
+    delivery {
+      entry_data = 0x...   # image offset of &kern_table[i].data (the write target)
+      value      = 0x...   # image offset of sysctl_poolsize (the validated original)
+    }
   }
 }
 ```
 
-Wire JSON: `umh.delivery = { "entry_data": <int>, "value": <int> }`.
+Wire JSON: `ghostlock.umh.delivery = { "entry_data": <int>, "value": <int> }`.
 
 ### 5.2 Extractor derivation (fail closed)
 
@@ -262,9 +264,10 @@ stride inconsistency) omits `delivery` — it never guesses.
 `UmhFacts`, decode it in `profile/json_profile.cpp` (and the HOCON reader), and extend
 `has_umh()`/`has_carrier()` to require the block. **A document that declares the umh stage must
 carry the delivery block; a document without `umh` is unchanged.** The mandatory rule is scoped to
-the umh block, not to the profile: `umh` is an optional top-level key in both validators
-(`ProfileResolver.OptionalTopKeys` in `profile-core`, `kTopKeys` in `json_profile.cpp`), so a
-DirtyFrag-only, timer-only, module or preview document stays valid. This invalidates the existing
+the umh block, not to the profile: `umh` is an optional key inside `ghostlock` in both validators
+(`ProfileResolver.OptionalGhostlockKeys` in `profile-core`, `kGhostlockKeys` in
+`json_profile.cpp`; 2026-12-13, moved from the document's top level), so a DirtyFrag-only,
+timer-only, module or preview document stays valid and the timer parser never descends into it. This invalidates the existing
 rig test documents until they are regenerated with the new extractor; the bundled assets carry no
 `umh` block today, so no shipped profile is affected.
 
