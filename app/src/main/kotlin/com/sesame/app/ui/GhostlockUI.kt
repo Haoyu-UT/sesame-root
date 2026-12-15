@@ -403,58 +403,68 @@ private fun GhostlockDialog(
                     val items = dialog.items.ifEmpty { dialog.itemResIds.map { stringResource(it) } }
                     val leading = dialog.leadingResId
                     val offset = if (leading != null) 1 else 0
-                    if (leading != null) {
-                        TextButton(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 12.dp),
-                            text = stringResource(leading),
-                            onClick = { actions.onDialogItemSelected(0) },
-                        )
-                    }
-                    items.forEachIndexed { index, item ->
-                        val grade = dialog.grades.getOrNull(index)
-                        val label = if (index == dialog.currentIndex) {
-                            stringResource(R.string.export_current_marker, item)
-                        } else {
-                            item
-                        }
-                        if (grade == null) {
-                            /* No chip (image sources, phys choices): keep the
-                             * miuix TextButton's centred label and container. */
+                    /* A candidate list can be longer than the dialog: cap the
+                     * row area and scroll it so ten or more candidates never
+                     * push the dialog past the window or squeeze Cancel out. */
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        if (leading != null) {
                             TextButton(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(bottom = 12.dp),
-                                text = label,
-                                onClick = { actions.onDialogItemSelected(index + offset) },
+                                text = stringResource(leading),
+                                onClick = { actions.onDialogItemSelected(0) },
                             )
-                        } else {
-                            val chipColors = ButtonDefaults.textButtonColors()
-                            Row(
-                                /* A chip row: the same TextButton container,
-                                 * with the label left-aligned so the chip sits
-                                 * right after it. The miuix ButtonDefaults
-                                 * values (corner 16.dp, inside margin 16x13.dp)
-                                 * are not exposed to app code; they are read
-                                 * from the library's constants. */
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 12.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(chipColors.color)
-                                    .clickable { actions.onDialogItemSelected(index + offset) }
-                                    .padding(horizontal = 16.dp, vertical = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
+                        }
+                        items.forEachIndexed { index, item ->
+                            val grade = dialog.grades.getOrNull(index)
+                            val label = if (index == dialog.currentIndex) {
+                                stringResource(R.string.export_current_marker, item)
+                            } else {
+                                item
+                            }
+                            if (grade == null) {
+                                /* No chip (image sources, phys choices): keep the
+                                 * miuix TextButton's centred label and container. */
+                                TextButton(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 12.dp),
                                     text = label,
-                                    color = chipColors.textColor,
-                                    /* The text fills the row so the chip is
-                                     * always right-aligned inside the box. */
-                                    modifier = Modifier.weight(1f),
+                                    onClick = { actions.onDialogItemSelected(index + offset) },
                                 )
-                                DialogBadge(grade)
+                            } else {
+                                val chipColors = ButtonDefaults.textButtonColors()
+                                Row(
+                                    /* A chip row: the same TextButton container,
+                                     * with the label left-aligned so the chip sits
+                                     * right after it. The miuix ButtonDefaults
+                                     * values (corner 16.dp, inside margin 16x13.dp)
+                                     * are not exposed to app code; they are read
+                                     * from the library's constants. */
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 12.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(chipColors.color)
+                                        .clickable { actions.onDialogItemSelected(index + offset) }
+                                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = chipColors.textColor,
+                                        /* The text fills the row so the chip is
+                                         * always right-aligned inside the box. */
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    DialogBadge(grade)
+                                }
                             }
                         }
                     }
