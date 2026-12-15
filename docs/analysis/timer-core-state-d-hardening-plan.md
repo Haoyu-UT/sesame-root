@@ -475,10 +475,12 @@ fresh-boot retry.
 ## 14. RC5 — the S2 cause and the exec pre-fault fix (2026-12-16)
 
 **Status: implemented on branch `feat/timer-corestate-exec-prefault` (stacked on
-`feat/timer-corestate-d-arm` @ `2ecdbb61`) and QEMU-gated on the exact 5.15.194 Image; the HONOR
-400 device gate is still open.** Record: `external/port/honor-s2-prefault-2026-12-16/` (private
-repo). Host gates pass (`make -C src timer`, `make -C src ghostlock` zero warnings,
-`make -C src lint-tidy`, `make -C src native-host-tests`).
+`feat/timer-corestate-d-arm` @ `2ecdbb61`), QEMU-gated on the exact 5.15.194 Image, and
+non-regression-gated on the diting and the 13T/POCO killable rigs (2026-12-16); the HONOR 400
+device gate is still open.** Records: `external/port/honor-s2-prefault-2026-12-16/` and
+`external/port/timer-corestate-prefault-device-2026-12-16/` (private repo). Host gates pass
+(`make -C src timer`, `make -C src ghostlock` zero warnings, `make -C src lint-tidy`,
+`make -C src native-host-tests`).
 
 ### What S2 is, localized
 
@@ -549,11 +551,22 @@ The window's `close` / `execve` calls become `syscall(SYS_close, ...)` /
 `write` was used before the gate by the ready/tid handshakes. No syscall is added to the
 critical window and every pre-fault is plain user-memory access before `g_gate_go`.
 
-### Gates still open
+### Gates
 
-Device gate on the HONOR 400 DNY-NX9 5.15.194 (fresh-boot series with the reporter's build) and
-a diting 5.10.236 core_state non-regression run; then the branch merges after
-`feat/timer-corestate-d-arm`.
+Non-regression passed 2026-12-16 on the connected phones (APK build 1112, md5 `996b4760…`,
+installed `libtimer.so` md5 `53a647f0…`; record
+`external/port/timer-corestate-prefault-device-2026-12-16/`):
+- diting 5.10.236 core_state `arm=d`: 2 fresh-boot runs, 3 plants each, all `dph=pre serr=0
+  mv=0`, `d` 289–6998 µs, `worker uid=0`, `handoff=ok`.
+- 13T 6.6.66 killable `h1` (4 plants) and `d` (3 plants): `dph=pre krsn=killed serr=0 mv=0`,
+  `handoff=ok`.
+- POCO 6.1.138 killable `d` (3 plants) and `h1` clean repeat (3 plants): `dph=pre krsn=killed
+  serr=0 mv=0`, `handoff=ok`. One earlier POCO `h1` attempt hit the known missed-burst retry
+  and a `mv=512` hold-short model warning on a retry plant while landing its write; kept in the
+  record.
+
+Still open: the device gate on the HONOR 400 DNY-NX9 5.15.194 (fresh-boot series with the
+reporter's build); then the branch merges after `feat/timer-corestate-d-arm`.
 
 ## Glossary
 
