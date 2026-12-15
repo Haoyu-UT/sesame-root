@@ -1,0 +1,43 @@
+name: Stale awaiting-response issues
+
+on:
+  schedule:
+    # Daily 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: stale-awaiting-response
+  cancel-in-progress: false
+
+jobs:
+  stale:
+    name: Close unanswered awaiting-response issues
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark and close stale issues
+        uses: actions/stale@v11
+        with:
+          # Only issues a maintainer has put in "awaiting-response" are touched;
+          # pull requests are never stale-closed by this workflow.
+          only-issue-labels: awaiting-response
+          stale-issue-label: stale
+          exempt-all-assignees: true
+          days-before-issue-stale: 7
+          days-before-issue-close: 7
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          remove-stale-when-updated: true
+          operations-per-run: 100
+          close-issue-reason: not_planned
+          stale-issue-message: |
+            This issue is waiting for a response. It will be closed in 7 days unless there is new activity.
+
+            此 issue 正在等待回复；若 7 天内没有新的进展，将被自动关闭。
+          close-issue-message: |
+            Closing for no response. If the problem still reproduces, comment or open a new issue with a fresh exported report.
+
+            因长时间未回复，自动关闭。若问题仍然存在，请评论或携带新的导出报告重新提交 issue。
