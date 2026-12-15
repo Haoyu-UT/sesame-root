@@ -5,6 +5,11 @@
 it merges after that slice is in `document`) and the host + device gates passed** — see §12.
 Scope: the **core_state** trigger (5.4/5.10/5.15 family, 21 shipped profiles). The killable
 trigger's phase check is already done; this plan reuses its helpers.
+**2026-12-16 addendum (§14):** the RC5 S2 classification was run in QEMU on the exact HONOR
+5.15.194 Image; the cause is an old-mm user fault in the takeover after the gate owns the lock,
+and the fix (pre-fault the takeover's post-gate user pages before the gate is armed) is
+implemented on branch `feat/timer-corestate-exec-prefault` and QEMU-gated; the HONOR-phone device
+gate is still open.
 
 This plan answers the five root causes (RC1–RC4 are code in this slice; RC5 is a bounded
 research gate with no unproven schedule shipped). It is written in plain words; the glossary at
@@ -282,7 +287,8 @@ pre-exchange `D`.
    ordering proof with its own QEMU and device gate). Candidate S2 directions are listed for
    the discussion only — the `h1`-after-return shape is refuted, a second-hold request made
    before the leader's read would head the wait list, and a reader-probe helper needs its own
-   proof; none is approved here.
+   proof; none is approved here. **Done 2026-12-16:** S2 reproduced in QEMU on the exact
+   5.15.194 Image; the cause and the pre-fault fix are §14.
 
 ## 8. What stays the same
 
@@ -465,6 +471,89 @@ serr=0 mv=0`, all `h2a < h2q < cf < h1 < gone`, no `model-failed`); forced post 
 `h2q < h1`; `wq=__arm64_sys_mprotect` on 6.6). One POCO trial hit the app-side `another
 GhostLock process is already running` (duplicate UserService connection) and completed on a
 fresh-boot retry.
+
+## 14. RC5 — the S2 cause and the exec pre-fault fix (2026-12-16)
+
+**Status: implemented on branch `feat/timer-corestate-exec-prefault` (stacked on
+`feat/timer-corestate-d-arm` @ `2ecdbb61`) and QEMU-gated on the exact 5.15.194 Image; the HONOR
+400 device gate is still open.** Record: `external/port/honor-s2-prefault-2026-12-16/` (private
+repo). Host gates pass (`make -C src timer`, `make -C src ghostlock` zero warnings,
+`make -C src lint-tidy`, `make -C src native-host-tests`).
+
+### What S2 is, localized
+
+The HONOR 400 1105 series is S2 (`pre D=0` 23/23), and its stage stamps say where the takeover
+waits: `t4 = 0` — the takeover does `stage_mark(1)` and `stage_mark(4)` at once and then blocks
+inside `execve` **before `de_thread()`**. The old leader therefore stays `R` with CPU ticks (it
+sits in the `sched_yield()` loop after the exit-lever prep), is killed only after `h1`, and the
+crash's `D` and the takeover's exchange all fall after the hold releases (`gone > h1`); the exec
+succeeds. On the diting the same plant shows `pre D = 143–244` samples, `d = 279–364 µs`.
+
+The block is a **user-memory fault in the old mm while the gate's `mprotect` owns
+`mmap_write_lock`**. In 5.15 the speculative fault path is gated by the per-mm `mm->mmap_seq`:
+`mmap_write_lock_killable()` makes it odd for the whole write-lock hold
+(`include/linux/mmap_lock.h`, `__mmap_seq_write_lock()`), and `do_page_fault()`
+(`arch/arm64/mm/fault.c:616`) aborts SPF on an odd seq. A user fault in the mm — even on a VMA
+the gate's walk never touches — then fails `mmap_read_trylock()` (the writer holds) and sleeps
+in `mmap_read_lock()` until `h1`. A fault taken by a kernel-mode user copy (`getname` /
+`copy_strings` reading the pathname and argument strings from the old mm) never attempts SPF
+(SPF requires `FAULT_FLAG_USER`) and takes `mmap_read_lock()` directly, so it blocks the same
+way. The takeover parked in the fault never reaches `de_thread()`, the old leader is never
+killed, and the arm never sees a pre-exchange `D`.
+
+In 5.10 the SPF validity unit is the per-VMA `vm_sequence`
+(`mm/memory.c:___handle_speculative_fault`), so a user fault on an unrelated VMA can complete
+while the gate holds the write lock, and the diting's victim role runs on CPU7 (3.19 GHz) where
+the relevant pages are resident. The schedule must not rely on either accident.
+
+### QEMU reproduction and the fix
+
+QEMU on the exact Image with the reporter 1105 profile (sha256 `47d4d750…`), `timer.arm=d`,
+`timer.obs_hist=1` and the `timer.fault` / `timer.rwsem` / `timer.order` probes:
+
+- **Before (pre-fix timer, `cortex-a57`, `exit_files=6000` hitting the TCG prep timeout,
+  `files=0`):** `pre D=0`, `t4=414258 ≈ h1=414561`, `dph=none`, `exec succeeded`. The rwsem
+  trace shows `yexec` in `rwsem_down_read_slowpath` from `do_page_fault` (25.928924) returning at
+  the gate's release (26.342511); the fault is the `stage_mark(1)` store to `t[1]`
+  (`addr=stage+0x18`, flags `0x255`). The leader had not yet written the stage page (prep timed
+  out), so the takeover's store hit a clean PTE and, without hardware dirty-bit management, took
+  a write fault.
+- **After (`exec_prefault()`, same `exit_files=6000`/`files=0`/`cortex-a57`):** 3/3 plants
+  `arm=d dph=pre serr=0 mv=0`, `d` 3.3–21.7 ms, `t4` 1–439 µs, and the full fake chain completes
+  (three writes, child `uid=0 euid=-128`, worker exit `0x7f00`, `enforce=0`).
+- **After, normal (`exit_files=1500`; `cortex-a57` and `-cpu max`):** 3/3 `dph=pre`, `mv=0`, full
+  chain. The rwsem trace shows the intended order: the old leader's `exit_mm` read queues 12 ms
+  after the gate entered (matching `d`), is granted at `h1`, and the takeover's `exec_mmap` read
+  queues behind the second hold and is granted at `h2e`.
+- Caveat: QEMU's initramfs rootfs keeps the binary's file pages in page cache, so fault-around
+  maps its 64 KB rodata window on the child's first string-page fault; the pre-fix build also
+  passes `-cpu max` and `exit_files=1500`. The phone's `t4=0` says its stage store is clean, so
+  its block is inside `execve`'s old-mm user copies (pathname / `argv[0]` pages). The pre-fault
+  maps the exact bytes `execve` passes and covers that class as well; the phone remains the
+  device gate.
+
+### Implementation (`src/timer/timer.c`)
+
+`exec_prefault()` runs in the takeover after the helper liveness spin and before `g_gate_go`
+releases the gate:
+
+1. reads the first and last bytes of the static pathname and the `argv[0]` byte (`g_exec_path`,
+   `g_exec_arg0` — the same addresses passed to `execve`), mapping the pages the kernel's
+   `getname` / `copy_strings` copy from;
+2. writes one zero to `g_stage_page->err`, giving `stage_mark`'s stores a writable PTE (the
+   `files=0` QEMU run above depends on this);
+3. calls `now_ns()`, warming the `clock_gettime`/vDSO pages `stage_mark` uses.
+
+The window's `close` / `execve` calls become `syscall(SYS_close, ...)` /
+`syscall(SYS_execve, ...)` whose wrapper was already used for `SYS_gettid` before the gate;
+`write` was used before the gate by the ready/tid handshakes. No syscall is added to the
+critical window and every pre-fault is plain user-memory access before `g_gate_go`.
+
+### Gates still open
+
+Device gate on the HONOR 400 DNY-NX9 5.15.194 (fresh-boot series with the reporter's build) and
+a diting 5.10.236 core_state non-regression run; then the branch merges after
+`feat/timer-corestate-d-arm`.
 
 ## Glossary
 
