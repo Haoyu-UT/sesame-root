@@ -57,7 +57,7 @@ the private root repo (`external/port/…`); the A16 image facts are from
 | POCO full engine on a matched run | passed once behind the gate (delivered attempt → insert/fds/promotion/oracle, 2026-12-13); repeat + miss-retry series running | §5.2.3 |
 | 5.10 regression with the 12/11 anchors | passed 2026-12-12/13: 25/25 first-probe deliveries across the E1 (20) and E5 (5) series on the 12/11 lab anchors | §5.4 |
 | A16 `6.12.23` | unmeasured (image-derived only) | §7 |
-| Product path (UMH trigger/restore/cold nodes/app-uid) | the device-block pair reaches a delivered insert + oracle on all three rigs (2026-12-13); the app picker/storage/overlay work and are UI-verified under permissive; pre-W1 selection under Enforcing is the open blocker (SELinux denies the /dev read and node getattr); an app-uid UMH run needs a KDP document, i.e. E6 | §5.4, `umh-carrier-node-selection-plan.md` |
+| Product path (UMH trigger/restore/cold nodes/app-uid) | the pair reaches a delivered insert + oracle on all three rigs (2026-12-13); **2026-12-16:** selection moved to exploit time (post-W1) and the pre-W1 picker removed — `carrier_nodes::select_runtime`; an app-uid UMH run needs a KDP document, i.e. E6 | §5.4, `umh-carrier-node-selection-plan.md` §8 |
 | Ship gates (profiles, assets, APK, tests, device gate) | native build 0 warnings, lint-tidy 0, host tests and app/profile-core unit tests pass on the merged tree; APK shipped to the NAS; the non-KDP assets correctly carry no `umh.delivery`, so no UMH order ships for them | §8 |
 
 **Product shape.** One profile per image (symbols, struct facts, heap stride + scan collisions,
@@ -968,8 +968,9 @@ system-wide hot probe on the exploit run (known to reset the box).
   permissive. Under `setenforce 1` `untrusted_app` is denied `read` on the `/dev` directory and
   `getattr` on the nodes (`permissive=0`), so the app can neither enumerate nor stat these
   candidates before W1; `Os.access` is checked by the same hook. The engine's opens (post-W1,
-  permissive) are the only genuine app-uid access, which is when the stage runs. The pre-W1
-  picker source is the open design question in `umh-carrier-node-selection-plan.md` §3.1.
+  permissive) are the only genuine app-uid access, which is when the stage runs. **Superseded
+  2026-12-16:** the engine now selects the pair at exploit time (post-W1) and the pre-W1 picker is
+  removed; see `umh-carrier-node-selection-plan.md` §8.
 - **The A16 `6.12.23`** delivery and carrier facts remain image-derived and unmeasured.
 
 ## 6. Stage pipeline (as implemented)

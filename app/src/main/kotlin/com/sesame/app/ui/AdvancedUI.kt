@@ -201,15 +201,6 @@ internal fun AdvancedScreen(
                     )
                 }
             }
-            item(key = "carrierNodes") {
-                Card {
-                    ArrowPreference(
-                        title = stringResource(R.string.carrier_nodes_title),
-                        summary = stringResource(R.string.carrier_nodes_summary),
-                        onClick = actions::openCarrierNodes,
-                    )
-                }
-            }
             item(key = "export") {
                 Card {
                     Column {

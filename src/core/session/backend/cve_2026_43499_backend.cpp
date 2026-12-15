@@ -24,6 +24,7 @@
 #include "route/route_api.hpp"
 #include "route/route_middleware.hpp"
 #include "route/route_policy.hpp"
+#include "session/carrier_nodes.h"
 #include "session/handoff_probe.hpp"
 #include "session/victim_process.hpp"
 #include "support/cpu_affinity.hpp"
@@ -428,95 +429,142 @@ namespace ghostlock::session::backend {
             return true;
         }
 
-        /* Two major-10 nodes the app can open, with distinct minors. The
+        /* Two major-10 nodes the engine can open, with distinct minors. The
          * carrier needs them because misc_open returns the first minor match:
          * two opens of one node both bind C, so fd_d must be opened on a
-         * second node that D shadows. The pair is the user's per-device choice
-         * (devices.<id>.umh_carrier_nodes) or the explicit lab env; there is
-         * no compiled fallback. A missing, non-major-10, unopenable or
-         * duplicate pair refuses the stage (fail closed). Known-hot nodes
-         * (ashmem, metis on some ROMs, ...) are hidden in the app's picker
-         * because an ambient open of the fake minor panics; see
-         * docs/analysis/umh-carrier-node-selection-plan.md. */
+         * second node that D shadows.
+         *
+         * Selection source, in order:
+         *  1. GHOSTLOCK_LAB_CARRIER_NODES (lab only; strict, fail closed);
+         *  2. the optional devices.<id>.umh_carrier_nodes override (tried
+         *     first; an unusable override falls back to selection);
+         *  3. exploit-time selection: enumerate /dev post-W1 (SELinux is
+         *     permissive then), hide the known-hot names and their minors,
+         *     skip DAC-unopenable nodes, and probe candidates until two
+         *     distinct-minor nodes open. The pair is a runtime fact (minors
+         *     change across boots), so this is the normal path. */
+        void log_pair_error(carrier_nodes::PairError error, const char *first,
+                            const char *second, const char *bad_path,
+                            int error_number, uint32_t shared_minor,
+                            bool refusing) {
+            const char *suffix = refusing ? "; refusing the stage" : "";
+            switch (error) {
+            case carrier_nodes::PairError::NotAbsolute:
+                pr_error("umh stage: carrier-node pair must be two absolute "
+                         "paths%s\n", suffix);
+                break;
+            case carrier_nodes::PairError::NotMajor10:
+                pr_error("umh stage: carrier node %s is not a major-10 char "
+                         "device%s\n", bad_path != nullptr ? bad_path : "?",
+                         suffix);
+                break;
+            case carrier_nodes::PairError::NotOpenable:
+                pr_error("umh stage: carrier node %s not openable errno=%d%s\n",
+                         bad_path != nullptr ? bad_path : "?", error_number,
+                         suffix);
+                break;
+            case carrier_nodes::PairError::SameMinor:
+                pr_error("umh stage: carrier nodes %s and %s share minor %u%s\n",
+                         first != nullptr ? first : "?",
+                         second != nullptr ? second : "?", shared_minor,
+                         suffix);
+                break;
+            case carrier_nodes::PairError::None:
+                break;
+            }
+        }
+
         bool probe_carrier_nodes(const char **path, uint32_t *minor_out,
                                  const char **path2, uint32_t *minor2_out) {
-            /* static: the returned lab paths outlive this call */
-            static char lab_nodes_buf[128];
-            memset(lab_nodes_buf, 0, sizeof(lab_nodes_buf));
-            const char *pair[2] = {nullptr, nullptr};
+            static char selected_paths[2][256];
+            memset(selected_paths, 0, sizeof(selected_paths));
             const char *lab_nodes = getenv("GHOSTLOCK_LAB_CARRIER_NODES");
             if (lab_nodes != nullptr && lab_nodes[0] != 0) {
-                if (strlen(lab_nodes) >= sizeof(lab_nodes_buf)) {
+                if (strlen(lab_nodes) >= sizeof(selected_paths[0])) {
                     pr_error("umh stage: GHOSTLOCK_LAB_CARRIER_NODES is too "
                              "long; refusing the stage\n");
                     return false;
                 }
-                memcpy(lab_nodes_buf, lab_nodes, strlen(lab_nodes) + 1);
-                char *sep = strchr(lab_nodes_buf, ':');
-                if (sep == nullptr || sep == lab_nodes_buf || sep[1] == 0) {
+                memcpy(selected_paths[0], lab_nodes, strlen(lab_nodes) + 1);
+                char *sep = strchr(selected_paths[0], ':');
+                if (sep == nullptr || sep == selected_paths[0] || sep[1] == 0) {
                     pr_error("umh stage: GHOSTLOCK_LAB_CARRIER_NODES must be "
                              "p1:p2; refusing the stage\n");
                     return false;
                 }
                 *sep = 0;
-                pair[0] = lab_nodes_buf;
-                pair[1] = sep + 1;
-            } else {
-                const auto &nodes = g_exploit_session.profile.umh_carrier_nodes();
-                if (nodes.size() == 2) {
-                    pair[0] = nodes[0].c_str();
-                    pair[1] = nodes[1].c_str();
+                if (strlen(sep + 1) >= sizeof(selected_paths[1])) {
+                    pr_error("umh stage: GHOSTLOCK_LAB_CARRIER_NODES second "
+                             "path is too long; refusing the stage\n");
+                    return false;
                 }
+                memcpy(selected_paths[1], sep + 1, strlen(sep + 1) + 1);
+                uint32_t first_minor = 0;
+                uint32_t second_minor = 0;
+                const char *bad_path = nullptr;
+                int error_number = 0;
+                const auto error = carrier_nodes::validate_pair(
+                        selected_paths[0], selected_paths[1], &first_minor,
+                        &second_minor, &bad_path, &error_number);
+                if (error != carrier_nodes::PairError::None) {
+                    log_pair_error(error, selected_paths[0], selected_paths[1],
+                                   bad_path, error_number, first_minor, true);
+                    return false;
+                }
+                *path = selected_paths[0];
+                *minor_out = first_minor;
+                *path2 = selected_paths[1];
+                *minor2_out = second_minor;
+                return true;
             }
-            if (pair[0] == nullptr || pair[1] == nullptr ||
-                pair[0][0] != '/' || pair[1][0] != '/') {
-                pr_error("umh stage: no carrier-node pair "
-                         "(devices.<id>.umh_carrier_nodes or "
-                         "GHOSTLOCK_LAB_CARRIER_NODES); refusing the stage\n");
+            const auto &nodes = g_exploit_session.profile.umh_carrier_nodes();
+            if (nodes.size() == 2 &&
+                nodes[0].size() < sizeof(selected_paths[0]) &&
+                nodes[1].size() < sizeof(selected_paths[1])) {
+                memcpy(selected_paths[0], nodes[0].c_str(), nodes[0].size() + 1);
+                memcpy(selected_paths[1], nodes[1].c_str(), nodes[1].size() + 1);
+                uint32_t first_minor = 0;
+                uint32_t second_minor = 0;
+                const char *bad_path = nullptr;
+                int error_number = 0;
+                const auto error = carrier_nodes::validate_pair(
+                        selected_paths[0], selected_paths[1], &first_minor,
+                        &second_minor, &bad_path, &error_number);
+                if (error == carrier_nodes::PairError::None) {
+                    *path = selected_paths[0];
+                    *minor_out = first_minor;
+                    *path2 = selected_paths[1];
+                    *minor2_out = second_minor;
+                    pr_info("umh stage: carrier nodes from profile override\n");
+                    return true;
+                }
+                pr_warning("umh stage: profile carrier-node override unusable "
+                           "(error=%d); selecting at run time\n",
+                           static_cast<int32_t>(error));
+                memset(selected_paths, 0, sizeof(selected_paths));
+            }
+            carrier_nodes::Selection selection;
+            if (!carrier_nodes::select_runtime("/dev", &selection) ||
+                selection.first.size() >= sizeof(selected_paths[0]) ||
+                selection.second.size() >= sizeof(selected_paths[1])) {
+                pr_error("umh stage: need two app-openable major-10 misc nodes "
+                         "with distinct minors; candidates=%zu usable=%zu "
+                         "tried=%d; refusing the stage\n",
+                         selection.candidates, selection.usable,
+                         selection.tried);
                 return false;
             }
-            for (int32_t i = 0; i < 2; i++) {
-                struct stat st {};
-                if (stat(pair[i], &st) != 0 || !S_ISCHR(st.st_mode) ||
-                    major(st.st_rdev) != 10) {
-                    pr_error("umh stage: carrier node %s is not a major-10 "
-                             "char device; refusing the stage\n", pair[i]);
-                    return false;
-                }
-                const uint32_t node_minor =
-                        static_cast<uint32_t>(minor(st.st_rdev));
-                if (i == 1 && node_minor == *minor_out) {
-                    pr_error("umh stage: carrier nodes %s and %s share minor "
-                             "%u; refusing the stage\n", pair[0], pair[1],
-                             node_minor);
-                    return false;
-                }
-                /* A missed insert leaves both carrier fds on this real device,
-                 * and the oracle reads through them: the node must return
-                 * promptly rather than block. O_NONBLOCK rides every later
-                 * open of this path for the same reason. */
-                support::UniqueFd probe(open(pair[i],
-                                             O_RDWR | O_NONBLOCK | O_CLOEXEC));
-                if (!probe.valid()) {
-                    pr_error("umh stage: carrier node %s not openable errno=%d; "
-                             "refusing the stage\n", pair[i], errno);
-                    return false;
-                }
-                char sink[8];
-                const ssize_t probed = read(probe.get(), sink, sizeof(sink));
-                if (probed > 0) {
-                    pr_info("umh stage: carrier node %s reads %zd bytes\n",
-                            pair[i], probed);
-                }
-                probe.reset();
-                if (i == 0) {
-                    *path = pair[0];
-                    *minor_out = node_minor;
-                } else {
-                    *path2 = pair[1];
-                    *minor2_out = node_minor;
-                }
-            }
+            memcpy(selected_paths[0], selection.first.c_str(),
+                   selection.first.size() + 1);
+            memcpy(selected_paths[1], selection.second.c_str(),
+                   selection.second.size() + 1);
+            *path = selected_paths[0];
+            *minor_out = selection.first_minor;
+            *path2 = selected_paths[1];
+            *minor2_out = selection.second_minor;
+            pr_info("umh stage: selected carrier nodes at run time "
+                    "(major-10 candidates=%zu, usable=%zu, tried=%d)\n",
+                    selection.candidates, selection.usable, selection.tried);
             return true;
         }
 

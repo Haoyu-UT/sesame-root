@@ -707,30 +707,23 @@ namespace ghostlock::json_profile {
                     return false;
                 }
             }
-            /* The user's carrier pair for this device: exactly two absolute
-             * node paths. The stage validates them at run time (major 10,
-             * openable, distinct minors) and fails closed; this parser only
-             * enforces the shape. */
+            /* The optional carrier-node override for this device. The engine
+             * selects the pair at exploit time (post-W1); this key is only a
+             * convenience override and is never validated: a two-path array
+             * of absolute paths is read, anything else is ignored. */
             const gl_json_value *nodes = member(device, "umh_carrier_nodes");
-            if (null_or_absent(nodes)) return true;
-            if (nodes->type != GL_JSON_ARRAY) {
-                return fail(c, "devices.<id>.umh_carrier_nodes is not an array");
-            }
+            if (null_or_absent(nodes) || nodes->type != GL_JSON_ARRAY) return true;
             int32_t count = 0;
+            bool absolute = true;
             for (const gl_json_member *m = nodes->members; m != nullptr; m = m->next) {
                 if (m->value == nullptr || m->value->type != GL_JSON_STRING ||
                     m->value->string == nullptr || m->value->string[0] != '/') {
-                    return fail(c,
-                                "devices.<id>.umh_carrier_nodes entries are not "
-                                "absolute node paths");
+                    absolute = false;
+                    break;
                 }
                 count++;
             }
-            if (count != 2) {
-                return fail(c,
-                            "devices.<id>.umh_carrier_nodes must carry exactly "
-                            "two paths");
-            }
+            if (!absolute || count != 2) return true;
             out->misc.umh_carrier_nodes.clear();
             for (const gl_json_member *m = nodes->members; m != nullptr; m = m->next) {
                 out->misc.umh_carrier_nodes.emplace_back(m->value->string);

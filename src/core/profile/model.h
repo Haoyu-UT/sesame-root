@@ -141,9 +141,9 @@ namespace ghostlock::profile {
         /* `sizeof(struct rt_mutex)` from BTF; the anchor's slot spacing must
          * not be smaller. Absent = the route's compiled minimum. */
         std::optional<uint32_t> rt_mutex_size;
-        /* devices.<id>.umh_carrier_nodes: the carrier pair the user selected on
-         * this device. Empty = unstated (the lab env can still supply one).
-         * The stage validates the pair at run time and fails closed. */
+        /* devices.<id>.umh_carrier_nodes: optional carrier-node override.
+         * Empty = unstated; the engine then selects a pair at exploit time
+         * (post-W1). The key is never validated. */
         std::vector<std::string> umh_carrier_nodes;
     };
 
@@ -665,8 +665,8 @@ namespace ghostlock::profile {
          * no stage: the caller must not substitute defaults. */
         [[nodiscard]] const UmhFacts &umh() const noexcept { return values_.umh; }
 
-        /* The per-device carrier pair (empty when unstated). The stage requires
-         * a pair from here or from the lab env and validates it at run time. */
+        /* The optional carrier-node override (empty when unstated). When it is
+         * absent or unusable the stage selects a pair at exploit time. */
         [[nodiscard]] const std::vector<std::string> &umh_carrier_nodes() const noexcept {
             return values_.misc.umh_carrier_nodes;
         }

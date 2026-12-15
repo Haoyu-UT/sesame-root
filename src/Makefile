@@ -45,6 +45,7 @@ CXX_SRCS := \
   core/session/exploit_session.cpp \
   core/session/root_child_frontend.cpp \
   core/session/dirtyfrag_stage.cpp \
+  core/session/carrier_nodes.cpp \
   core/session/backend/cve_2026_43499_backend.cpp \
   core/session/handoff_probe.cpp \
   core/session/umh_stage.cpp \
@@ -218,7 +219,8 @@ NATIVE_HOST_TESTS := \
   number_parse_test runtime_paths_test runtime_config_test handoff_probe_test victim_context_test \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
-  anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test
+  anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
+  carrier_nodes_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -246,6 +248,7 @@ HOST_ATTACK_DATAFLOW_SOURCES := \
   core/session/backend/cve_2026_43499_backend.cpp \
   core/session/root_child_frontend.cpp \
   core/session/dirtyfrag_stage.cpp \
+  core/session/carrier_nodes.cpp \
   core/session/exploit_session.cpp \
   core/session/runtime_config.cpp \
   core/session/cpu_select.cpp \
@@ -326,6 +329,10 @@ $(HOST_BUILD_DIR)/vrko_tag_test: core/tests/vrko_tag_test.cpp core/vrko/vrko_tag
 $(HOST_BUILD_DIR)/cpu_select_test: core/tests/cpu_select_test.cpp core/session/cpu_select.h core/session/cpu_select.cpp
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/cpu_select_test.cpp core/session/cpu_select.cpp core/support/native_resource.cpp -o $@
+
+$(HOST_BUILD_DIR)/carrier_nodes_test: core/tests/carrier_nodes_test.cpp core/session/carrier_nodes.cpp core/session/carrier_nodes.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/carrier_nodes_test.cpp core/session/carrier_nodes.cpp -o $@
 
 $(HOST_BUILD_DIR)/cpu_pin_test: core/tests/cpu_pin_test.cpp core/support/cpu_pin.h core/support/cpu_affinity.hpp
 	@mkdir -p $(HOST_BUILD_DIR)

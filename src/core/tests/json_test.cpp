@@ -483,8 +483,9 @@ int32_t main(void) {
             return 1;
         }
 
-        /* The per-device carrier pair decodes, and its shape is enforced:
-         * exactly two absolute node paths. */
+        /* The per-device carrier pair is an optional, unchecked override: a
+         * two-path array decodes, and any other shape is ignored without
+         * refusing the document. */
         std::string with_nodes(with_umh);
         if (!replace_all(&with_nodes,
                          "\"duchamp\": { \"phys\"",
@@ -509,8 +510,18 @@ int32_t main(void) {
         }
         std::string one_node(with_nodes);
         if (!replace_all(&one_node, "[\"/dev/metis\", \"/dev/migt\"]",
-                         "[\"/dev/metis\"]") ||
-            !expect_refusal(one_node, "exactly two paths")) {
+                         "[\"/dev/metis\"]")) {
+            return 1;
+        }
+        profile::kernel_offsets one_offsets = {};
+        char one_release[128] = {};
+        if (parse(one_node, &one_offsets, one_release,
+                  sizeof(one_release)) != 0) {
+            std::fprintf(stderr, "an optional malformed carrier pair was refused\n");
+            return 1;
+        }
+        if (profile::TargetProfile{one_offsets}.umh_carrier_nodes().size() != 0) {
+            std::fprintf(stderr, "a malformed carrier pair was not ignored\n");
             return 1;
         }
     }

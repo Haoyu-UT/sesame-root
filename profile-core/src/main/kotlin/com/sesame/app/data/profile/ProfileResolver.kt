@@ -143,10 +143,12 @@ object ProfileResolver {
         val kdp = (kernel?.get("kdp") as? Boolean) == true
         if (kdp) {
             val verdict = kernel?.get("dirtyfrag") as? String
-            if (verdict != "feasible" && verdict != "unknown") {
+            if (verdict != "feasible" && verdict != "unknown" &&
+                !umhStageComplete(document)
+            ) {
                 errors += ConfigError(
                     "kernel.dirtyfrag",
-                    "a KDP image requires the DirtyFrag ladder",
+                    "a KDP image requires the DirtyFrag ladder or a complete UMH stage",
                 )
             }
         }
@@ -217,41 +219,9 @@ object ProfileResolver {
                     }
                 }
             }
-            /* The per-device carrier pair: two absolute node paths, meaningful
-             * only for a document that states the umh stage. The engine
-             * validates the pair against live facts and fails closed. */
-            val nodes = entry["umh_carrier_nodes"]
-            if (nodes != null) {
-                val umh = (document[GhostlockKey] as? Map<*, *>)?.get("umh")
-                if (umh == null) {
-                    errors += ConfigError(
-                        "devices.$name.umh_carrier_nodes",
-                        "requires the umh block",
-                    )
-                }
-                val list = nodes as? List<*> ?: run {
-                    errors += ConfigError(
-                        "devices.$name.umh_carrier_nodes", "not a list",
-                    )
-                    continue
-                }
-                if (list.size != 2) {
-                    errors += ConfigError(
-                        "devices.$name.umh_carrier_nodes",
-                        "exactly two node paths",
-                    )
-                }
-                for (item in list) {
-                    val path = item as? String
-                    if (path == null || !path.startsWith("/")) {
-                        errors += ConfigError(
-                            "devices.$name.umh_carrier_nodes",
-                            "not an absolute node path",
-                        )
-                        break
-                    }
-                }
-            }
+            /* devices.<id>.umh_carrier_nodes is an optional override, not a
+             * required or validated fact: the engine selects the carrier pair
+             * at exploit time (post-W1), and the key is accepted as-is. */
         }
     }
 
@@ -872,14 +842,13 @@ object ProfileResolver {
          * with a hollow stage keeps today's DirtyFrag-only refusal, and a
          * complete one offers both deliveries (the superset rule). */
         if (kdp) {
-            /* No carrier, no UMH: the stage needs the device's
-             * umh_carrier_nodes pair (validated by the engine at run time).
-             * DirtyFrag is a preference when feasible, not a hard gate, so a
-             * complete stage with the pair and an infeasible DirtyFrag yields
-             * a ghostlock-only order. */
+            /* The KDP-safe UMH stage is available when its facts are
+             * complete; the carrier pair is selected by the engine at
+             * exploit time (post-W1), and the optional
+             * devices.<id>.umh_carrier_nodes override does not gate it.
+             * DirtyFrag is a preference when feasible, not a hard gate. */
             val dirty = kernel?.get("dirtyfrag") == "feasible"
-            val umhAvailable = umhStageComplete(document) &&
-                carrierNodes(document).size == 2
+            val umhAvailable = umhStageComplete(document)
             val order = mutableListOf<String>()
             if (dirty) order.add("dirtyfrag")
             if (umhAvailable) order.add("ghostlock")
@@ -889,12 +858,16 @@ object ProfileResolver {
         return if (verdict == "feasible") listOf("dirtyfrag", "ghostlock") else listOf("ghostlock")
     }
 
-    /** The resolved device's carrier pair (`devices.<id>.umh_carrier_nodes`), or empty. */
+    /** The optional carrier pair override (`devices.<id>.umh_carrier_nodes`), or empty. */
     fun carrierNodes(document: Map<String, Any?>): List<String> {
         val devices = document["devices"] as? Map<*, *> ?: return emptyList()
         val entry = devices.values.firstOrNull() as? Map<*, *> ?: return emptyList()
         val raw = entry["umh_carrier_nodes"] as? List<*> ?: return emptyList()
-        return raw.mapNotNull { it as? String }
+        if (raw.size != 2) return emptyList()
+        val first = raw[0] as? String ?: return emptyList()
+        val second = raw[1] as? String ?: return emptyList()
+        if (!first.startsWith("/") || !second.startsWith("/")) return emptyList()
+        return listOf(first, second)
     }
 
     /**

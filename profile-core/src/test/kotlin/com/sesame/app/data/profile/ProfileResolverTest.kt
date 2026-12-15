@@ -291,7 +291,7 @@ class ProfileResolverTest {
     }
 
     @Test
-    fun `a KDP image needs the DirtyFrag ladder`() {
+    fun `a KDP image needs the DirtyFrag ladder or a complete UMH stage`() {
         val kdp = document().apply {
             (this["kernel"] as ValueMap)["kdp"] = true
         }
@@ -302,6 +302,13 @@ class ProfileResolverTest {
             kernel["dirtyfrag"] = "infeasible"
         }
         assertTrue(pathErrors(wrong, "kernel.dirtyfrag").isNotEmpty())
+        val umhOnly = document().apply {
+            val kernel = this["kernel"] as ValueMap
+            kernel["kdp"] = true
+            kernel["dirtyfrag"] = "infeasible"
+            withUmh(umhBlock(withDelivery = true))
+        }
+        assertTrue(errorsOf(umhOnly).isEmpty())
     }
 
     @Test
@@ -491,6 +498,8 @@ class ProfileResolverTest {
         }
         assertTrue(errorsOf(complete).isEmpty())
         assertTrue(ProfileResolver.umhStageComplete(complete))
+        /* The pair is an optional override; the engine selects the carrier
+         * nodes at exploit time (post-W1), so its absence does not gate UMH. */
         assertEquals(
             listOf("/dev/metis", "/dev/migt"),
             ProfileResolver.carrierNodes(complete),
@@ -499,32 +508,33 @@ class ProfileResolverTest {
             listOf("dirtyfrag", "ghostlock"),
             ProfileResolver.pipelineOrder(complete),
         )
-        /* No carrier pair, no UMH: the stage cannot run without the pair the
-         * user selects on the device. */
         val noPair = document().apply {
             (this["kernel"] as ValueMap)["kdp"] = true
             withUmh(umhBlock(withDelivery = true))
         }
-        assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(noPair))
-        /* DirtyFrag is a preference, not a gate: with the pair and an
-         * infeasible DirtyFrag the order is GhostLock alone. */
+        assertTrue(errorsOf(noPair).isEmpty())
+        assertEquals(
+            listOf("dirtyfrag", "ghostlock"),
+            ProfileResolver.pipelineOrder(noPair),
+        )
+        /* DirtyFrag is a preference, not a gate: an infeasible DirtyFrag with
+         * a complete stage yields GhostLock alone. */
         val ghostlockOnly = document().apply {
             val kernel = this["kernel"] as ValueMap
             kernel["kdp"] = true
             kernel["dirtyfrag"] = "infeasible"
             withUmh(umhBlock(withDelivery = true))
-            withCarrierNodes("/dev/metis", "/dev/migt")
         }
+        assertTrue(errorsOf(ghostlockOnly).isEmpty())
         assertEquals(
             listOf("ghostlock"),
             ProfileResolver.pipelineOrder(ghostlockOnly),
         )
-        /* Neither feasible: nothing. */
+        /* Neither feasible: nothing (a hollow stage keeps the refusal). */
         val none = document().apply {
             val kernel = this["kernel"] as ValueMap
             kernel["kdp"] = true
             kernel["dirtyfrag"] = "infeasible"
-            withUmh(umhBlock(withDelivery = true))
         }
         assertEquals(emptyList<String>(), ProfileResolver.pipelineOrder(none))
         /* The delivery probe is mandatory inside the umh block: a hollow
@@ -539,21 +549,27 @@ class ProfileResolverTest {
     }
 
     @Test
-    fun `the carrier pair is two absolute paths and needs the umh block`() {
+    fun `umh_carrier_nodes is an optional unchecked override`() {
+        /* The key is retained for an explicit override, but no verifier
+         * checks it: any shape is accepted and only a two-path list is read. */
         val one = document().apply {
             withUmh(umhBlock(withDelivery = true))
             withCarrierNodes("/dev/metis")
         }
-        assertTrue(errorsOf(one).any { it.toString().contains("exactly two node paths") })
+        assertTrue(errorsOf(one).isEmpty())
+        assertEquals(emptyList<String>(), ProfileResolver.carrierNodes(one))
         val relative = document().apply {
             withUmh(umhBlock(withDelivery = true))
             withCarrierNodes("dev/metis", "/dev/migt")
         }
-        assertTrue(errorsOf(relative).any {
-            it.toString().contains("not an absolute node path")
-        })
+        assertTrue(errorsOf(relative).isEmpty())
+        val notAList = document().apply {
+            val entry = ((this["devices"] as ValueMap)["duchamp"] as ValueMap)
+            entry["umh_carrier_nodes"] = "not-a-list"
+        }
+        assertTrue(errorsOf(notAList).isEmpty())
         val noUmh = document().apply { withCarrierNodes("/dev/metis", "/dev/migt") }
-        assertTrue(errorsOf(noUmh).any { it.toString().contains("requires the umh block") })
+        assertTrue(errorsOf(noUmh).isEmpty())
     }
 
     @Test

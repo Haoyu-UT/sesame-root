@@ -258,3 +258,33 @@ not; GhostLock only for a document that carries a pair, never from image-only ex
 3. **The selection is keyed by device name**, like the profile's other per-device fields; only the
    paths are stored, and the engine validates the pair against run-time facts and fails closed. No
    fingerprint/hash/stale-selection machinery.
+
+## 8. Amendment (2026-12-16): exploit-time selection
+
+**Operator decision.** The carrier pair is selected by the engine **at exploit time, after W1**
+(while SELinux is permissive), not before W1 by a UI picker. This supersedes §2's "UMH availability
+requires the carrier pair" and §7 decision 1; the rest of this plan is kept as history.
+
+- **Profile key.** `devices.<id>.umh_carrier_nodes` is retained as an **optional, unchecked**
+  override (two absolute paths when present; any other shape is ignored). No verifier checks it:
+  profile-core accepts any value, the native parser ignores malformed values, and the extractor
+  does not gate its ghostlock verdict on a pair. KDP + a complete `ghostlock.umh` block + a W1
+  route is feasible from image facts alone. The stale "a KDP image requires the DirtyFrag ladder"
+  rule now also accepts a complete UMH stage.
+- **App.** The pre-W1 `/dev` enumerator, the picker dialog, its Advanced-settings entry, stored
+  preferences and overlay are removed. Under Enforcing the app cannot `read` `/dev` or `stat` the
+  nodes (§3.1), so they could never supply a pair before W1.
+- **Engine (`src/core/session/carrier_nodes.*`).** After W1 the stage selects the pair itself:
+  enumerate major-10 char devices under `/dev` (one subdirectory level), hide the known-hot names
+  (`ashmem`, `metis`, `ssc_screenshot_info`) and every node sharing their minor, drop paths the
+  engine's DAC cannot open (`access(R_OK|W_OK)`), sort by path, then probe with
+  `open(O_RDWR|O_NONBLOCK|O_CLOEXEC)` + one short read until two nodes with distinct minors open.
+  The selection is logged with candidate/usable/tried counts and fails closed when fewer than two
+  nodes qualify. The lab env (`GHOSTLOCK_LAB_CARRIER_NODES`) stays strict/fail-closed; an
+  unusable profile override logs a warning and falls back to runtime selection.
+- **Device probe (2026-12-16).** A standalone build of the selection module ran on the three lab
+  rigs: diting 5.10.236 (as app uid under `setenforce 0`: `/dev/migt` 122 + `/dev/uhid` 239; the
+  rest of the check as shell), duchamp 6.1.138 (as shell: `/dev/ashmem_ignore_unset_prot_exec` 122
+  + `/dev/ashmem_ignore_unset_prot_read` 123), OnePlus 13T 6.6.66 (as shell: `/dev/uhid` 239 +
+  `/dev/uinput` 223 — shell's supplementary groups admit nodes the app uid cannot open, so those
+  two rigs' app-uid post-permissive selection remains a device-run gate).
