@@ -743,12 +743,9 @@ internal class AndroidProfileConfigController(
         val routePresets = ProfileConfig.Routes
             .mapNotNull { route -> readExecutionRoute(route)?.let { route to it } }
             .toMap()
-        /* The per-device carrier pair: without it the profile has no UMH
-         * availability (the ladder then offers DirtyFrag only). */
-        val withCarrier = CarrierNodes.overlay(resolvedDocument, preferences)
         return ProfileMerger.resolveMerged(
             deviceRelease = release,
-            builtin = withCarrier,
+            builtin = resolvedDocument,
             imported = null,
             tuningExecution = tuningExecution,
             routePresets = routePresets,

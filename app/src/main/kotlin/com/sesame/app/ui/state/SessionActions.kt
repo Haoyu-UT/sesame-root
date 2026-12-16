@@ -38,7 +38,6 @@ interface AdvancedActions {
     fun openManagerPicker()
     fun openParameters()
     fun openMeasurements()
-    fun openCarrierNodes()
     fun debugKernelLogChanged(enabled: Boolean)
     fun showAbout()
 }
@@ -97,10 +96,6 @@ interface OverlayActions {
     )
     fun onStrideOptionSelected(value: Int)
     fun onStrideUse()
-    /* The UMH carrier-node picker (per-device, user-confirmed). */
-    fun onCarrierNodeToggle(path: String)
-    fun onCarrierNodesSave()
-    fun onCarrierNodesDismiss()
 }
 
 interface GenerationActions {
