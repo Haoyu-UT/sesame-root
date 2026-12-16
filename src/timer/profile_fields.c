@@ -137,6 +137,7 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
         "user", "user_ns", "ucounts", "group_info",
     };
     static const char *const ref_keys[] = {"offset", "image"};
+    static const char *const selinux_keys[] = {"enforcing", "initialized"};
 
     struct gl_json_document doc;
     const struct gl_json_value *root;
@@ -207,6 +208,18 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
         snprintf(out->release, sizeof(out->release), "%s", release->string);
         out->kb.release = out->release;
         out->version = 3;
+    }
+    {
+        unsigned maj = 0, min = 0;
+
+        if (sscanf(out->release, "%u.%u", &maj, &min) != 2)
+        {
+            maj = 0;
+            min = 0;
+        }
+        out->selinux_enforcing_off = (maj == 5 && min == 4) ? 1U : 0U;
+        out->selinux_initialized_off =
+            (maj > 6 || (maj == 6 && min >= 6)) ? 1U : 2U;
     }
 
     /* --- the timer block ------------------------------------------------ */
@@ -647,6 +660,48 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
                     goto done;
                 }
             }
+        }
+    }
+
+    /* selinux_state field bytes (optional; release defaults above). */
+    if (!is_null(fields) && !is_null(get(fields, "selinux_state")))
+    {
+        const struct gl_json_value *sel = NULL;
+
+        if (req_obj(fields, "selinux_state", "kernel.struct.selinux_state",
+                    &sel, err, errlen) != 0)
+            goto done;
+        if (check_keys(sel, selinux_keys,
+                       sizeof(selinux_keys) / sizeof(selinux_keys[0]),
+                       "kernel.struct.selinux_state", err, errlen) != 0)
+            goto done;
+        if (opt_u64(sel, "enforcing", "kernel.struct.selinux_state", &value,
+                    &present, err, errlen) != 0)
+            goto done;
+        if (present)
+        {
+            if (value >= 8)
+            {
+                fail(err, errlen,
+                     "profile: kernel.struct.selinux_state.enforcing is out of "
+                     "range");
+                goto done;
+            }
+            out->selinux_enforcing_off = (unsigned)value;
+        }
+        if (opt_u64(sel, "initialized", "kernel.struct.selinux_state", &value,
+                    &present, err, errlen) != 0)
+            goto done;
+        if (present)
+        {
+            if (value >= 8)
+            {
+                fail(err, errlen,
+                     "profile: kernel.struct.selinux_state.initialized is out "
+                     "of range");
+                goto done;
+            }
+            out->selinux_initialized_off = (unsigned)value;
         }
     }
 

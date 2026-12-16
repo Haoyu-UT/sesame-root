@@ -147,6 +147,48 @@ int32_t main(void) {
         std::fputs("trace/node layout wrong\n", stderr);
         return 1;
     }
+    if (profile.selinux_enforcing_off != 0 ||
+        profile.selinux_initialized_off != 2) {
+        std::fputs("selinux field defaults wrong\n", stderr);
+        return 1;
+    }
+    {
+        std::string doc(kDocument);
+
+        if (!replace_all(&doc, "\"ghostlock\": null",
+                         "\"ghostlock\": {\"anchor\": {\"scratch\": \"0x2a3a600\"}}") ||
+            !replace_all(&doc, "\"selinux_state\": null",
+                         "\"selinux_state\": {\"enforcing\": 0, \"initialized\": 2}")) {
+            std::fputs("selinux/anchor mutation did not apply\n", stderr);
+            return 1;
+        }
+        struct timer_profile stated;
+        if (parse(doc, &stated) != 0 ||
+            stated.selinux_enforcing_off != 0 ||
+            stated.selinux_initialized_off != 2) {
+            std::fputs("selinux block decode wrong\n", stderr);
+            return 1;
+        }
+        std::string rel66(kDocument);
+        std::string rel54(kDocument);
+        if (!replace_all(&rel66,
+                         "6.1.138-android14-11-g44bda9e8f6e9-ab13792638",
+                         "6.6.66-android15-8-g29d86c5fc9dd-abogki428889875-4k") ||
+            !replace_all(&rel54,
+                         "6.1.138-android14-11-g44bda9e8f6e9-ab13792638",
+                         "5.4.233-android12-9-g000000000000-ab00000000")) {
+            std::fputs("release mutation did not apply\n", stderr);
+            return 1;
+        }
+        struct timer_profile p66;
+        struct timer_profile p54;
+        if (parse(rel66, &p66) != 0 || p66.selinux_enforcing_off != 0 ||
+            p66.selinux_initialized_off != 1 || parse(rel54, &p54) != 0 ||
+            p54.selinux_enforcing_off != 1 || p54.selinux_initialized_off != 2) {
+            std::fputs("selinux release defaults wrong\n", stderr);
+            return 1;
+        }
+    }
 
     /* The real-only shape: no image_base and no symbols, so no fake group,
      * but the real path's facts stay. */
