@@ -982,7 +982,10 @@ system-wide hot probe on the exploit run (known to reset the box).
    same boot.) Refusal while enforcing is SELinux, cleared by W1; if the kernel paranoid check
    still refuses, one zero write to `sysctl_perf_event_paranoid` lowers it.
 3. **Strings** — three threads, `prctl(PR_SET_NAME)`, each learns its `task_struct` via
-   `perf_find_task()` and publishes `task + task.comm`. A pty supplies the script.
+   `perf_find_task()` and publishes `task + task.comm`. A pty supplies the wrapper: the helper
+   envp is empty, so the wrapper exports PATH/TMPDIR, writes the helper marker and
+   `exec /system/bin/sh <root_script_path>` (the script path is `$0`, so its `$0.conf` sidecar
+   resolves).
 4. **Carrier bring-up** (bounded retry, `GHOSTLOCK_LAB_CARRIER_ATTEMPTS`, default 3): prepare the
    page (leak + fill C/D/fops/fmt/mutex + the insert stamp), **free the anchors and drain the
    order-3 free lists with the adaptive sizing of §5.2.2 immediately before the leak close**, then
@@ -991,9 +994,19 @@ system-wide hot probe on the exploit run (known to reset the box).
    self-test.
 5. **Host writes** — zeros first (`envp`, `wait`, `init`, `cleanup`), the completion link,
    `path`/argv pointers, the argv array; read each back; `func` last; read it back.
-6. **Trigger** — the chosen host's trigger; wait for the script's first marker.
-7. **Script** — log redirect, payload staging, the DEFEX bind mount over a dormant whitelisted
-   system binary, `ksud late-load`, `KernelSU ready`, SELinux restore, terminal marker.
+6. **Trigger** — the chosen host's trigger; wait for the helper marker, restore the host tail and
+   `misc_list`, then run `handoff_probe_run()` with the profile's handoff poll policy and the
+   per-run `GHOSTLOCK_KSU_LOG`: require `ready()` and `enforce_ok`, log `KernelSU ready` / `root
+   manager ready` and `enforce=1 (enforcing)`, and only then return `Done`; otherwise log the
+   frontend's failure lines and return `Failed`. This is what lets `DiagnosticStop` mean the UMH
+   objective was actually met instead of skipping the handoff.
+7. **Script** — the real `.ghostlock_root.sh` written at setup (log redirect, payload staging, the
+   DEFEX bind mount over a dormant whitelisted system binary, `ksud late-load`, `KernelSU ready`,
+   SELinux restore); the helper runs it as root via the pty wrapper. QEMU gate (diting 5.10.236,
+   2026-12-16): helper → `/system/bin/sh -c '. /dev/pts/N'` (empty envp) → wrapper → real-shell
+   script with `$0.conf` sidecar → PATH/uid checks and `HANDOFF-SUMMARY handoff=ok`; the
+   production `handoff_probe_run()` reported `ready=1 enforce_ok=1 handoff_ok=1` (evidence:
+   `external/port/umh-handoff-wiring-qemu-2026-12-16/`).
 8. **Restore** — `misc_list.next` back to the real node **through the engine** (not a second
    route write), restore the host tail and `func`, close the carrier fds, keep the reclaim socket
    until then, leave the parked child.

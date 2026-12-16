@@ -47,6 +47,7 @@ CXX_SRCS := \
   core/session/dirtyfrag_stage.cpp \
   core/session/carrier_nodes.cpp \
   core/session/backend/cve_2026_43499_backend.cpp \
+  core/session/umh_handoff.cpp \
   core/session/handoff_probe.cpp \
   core/session/umh_stage.cpp \
   core/session/victim_process.cpp \
@@ -220,7 +221,7 @@ NATIVE_HOST_TESTS := \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
-  carrier_nodes_test
+  carrier_nodes_test umh_handoff_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -246,6 +247,7 @@ HOST_ATTACK_DATAFLOW_SOURCES := \
   core/tests/host/handoff_stub.cpp \
   core/tests/host/glue_stub.cpp \
   core/session/backend/cve_2026_43499_backend.cpp \
+  core/session/umh_handoff.cpp \
   core/session/root_child_frontend.cpp \
   core/session/dirtyfrag_stage.cpp \
   core/session/carrier_nodes.cpp \
@@ -329,6 +331,10 @@ $(HOST_BUILD_DIR)/vrko_tag_test: core/tests/vrko_tag_test.cpp core/vrko/vrko_tag
 $(HOST_BUILD_DIR)/cpu_select_test: core/tests/cpu_select_test.cpp core/session/cpu_select.h core/session/cpu_select.cpp
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/cpu_select_test.cpp core/session/cpu_select.cpp core/support/native_resource.cpp -o $@
+
+$(HOST_BUILD_DIR)/umh_handoff_test: core/tests/umh_handoff_test.cpp core/session/umh_handoff.cpp core/session/umh_handoff.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/umh_handoff_test.cpp core/session/umh_handoff.cpp -o $@
 
 $(HOST_BUILD_DIR)/carrier_nodes_test: core/tests/carrier_nodes_test.cpp core/session/carrier_nodes.cpp core/session/carrier_nodes.h
 	@mkdir -p $(HOST_BUILD_DIR)

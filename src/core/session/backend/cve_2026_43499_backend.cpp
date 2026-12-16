@@ -26,6 +26,7 @@
 #include "route/route_policy.hpp"
 #include "session/carrier_nodes.h"
 #include "session/handoff_probe.hpp"
+#include "session/umh_handoff.h"
 #include "session/victim_process.hpp"
 #include "support/cpu_affinity.hpp"
 #include "support/cpu_alloc.h"
@@ -848,6 +849,28 @@ namespace ghostlock::session::backend {
                 return StageResult::Failed;
             }
 
+            /* The real root script is written by write_root_script() at
+             * setup; its $0.conf sidecar carries LOG/TARGETS. The pty wrapper
+             * exports PATH (the helper envp is empty) and execs the script with
+             * its path as $0 so that sidecar resolves. */
+            const std::string &root_script =
+                    config::runtime_config_snapshot().root_script_path;
+            if (root_script.empty()) {
+                pr_warning("umh stage: runtime has no root-script path\n");
+                return StageResult::Failed;
+            }
+            {
+                support::UniqueFd check(
+                        open(root_script.c_str(), O_RDONLY | O_CLOEXEC));
+                if (!check.valid()) {
+                    pr_warning("umh stage: root script unreadable path=%s errno=%d\n",
+                               root_script.c_str(), errno);
+                    return StageResult::Failed;
+                }
+            }
+            const std::string marker = session.runtime.home_dir + "/.umh-stage-ok";
+            unlink(marker.c_str());
+
             /* The pty must exist before thread C's comm can name it. */
             support::UniqueFd master;
             char dot[32] = {};
@@ -871,16 +894,13 @@ namespace ghostlock::session::backend {
                 }
 
                 const std::string script =
-                        "echo ok > '" + session.runtime.home_dir +
-                        "/.umh-stage-ok'\nsetenforce 1\nexit 0\n";
+                        umh_handoff::pty_wrapper(root_script, marker);
                 if (write(master.get(), script.data(), script.size()) !=
                     static_cast<ssize_t>(script.size())) {
                     pr_warning("umh stage: pty script write failed errno=%d\n", errno);
                     return StageResult::Failed;
                 }
             }
-            const std::string marker = session.runtime.home_dir + "/.umh-stage-ok";
-            unlink(marker.c_str());
 
             /* Three comm carriers. Each finds its own task through perf; the
              * strings are the helper's path/argv (TASK_COMM_LEN 16). */
@@ -1767,13 +1787,59 @@ namespace ghostlock::session::backend {
             restore_host();
             (void) restore_list();
             stop_threads();
-            master.reset();
             if (!marker_seen) {
+                master.reset();
                 pr_warning("umh stage: no helper marker; host restored best-effort\n");
                 return StageResult::Failed;
             }
             pr_info("umh stage: helper ran as root; marker=%s\n", marker.c_str());
-            return StageResult::Done;
+            attack::timer_mark("umh helper ran");
+            /* The helper is running the real root script; wait for its handoff
+             * summary and enforcing restore exactly as the victim frontend
+             * does. The pty master stays open until the probe returns so a
+             * shell still reading the wrapper is not hung up. */
+            HandoffPollPolicy handoff_policy;
+            const auto or_default = [](uint32_t value, uint32_t fallback) {
+                return value == 0 ? fallback : value;
+            };
+            handoff_policy.module_poll_attempts =
+                    or_default(profile.handoff_module_poll_attempts(), 30);
+            handoff_policy.module_poll_interval_ms =
+                    or_default(profile.handoff_module_poll_interval_ms(), 100);
+            handoff_policy.enforce_poll_attempts =
+                    or_default(profile.handoff_enforce_poll_attempts(), 200);
+            handoff_policy.enforce_poll_interval_ms =
+                    or_default(profile.handoff_enforce_poll_interval_ms(), 100);
+            const HandoffProbeResult handoff_result = handoff_probe_run(
+                    handoff_policy,
+                    config::runtime_config_snapshot().ksu_log_path);
+            const bool kernelsu_ready =
+                    handoff_result.ready() && handoff_result.enforce_ok;
+            if (handoff_result.enforce_ok) {
+                pr_info("enforce=1 (enforcing)\n");
+            } else {
+                pr_warning("enforce=0 (still permissive)\n");
+            }
+            if (kernelsu_ready) {
+                if (handoff_result.ksu_log_loaded || handoff_result.module_visible)
+                    pr_success("KernelSU ready\n");
+                else
+                    pr_success("root manager ready\n");
+                master.reset();
+                attack::timer_mark("handoff complete");
+                return StageResult::Done;
+            }
+            if (handoff_result.handoff_failed)
+                pr_error("handoff: the root manager did not become ready\n");
+            else if (handoff_result.ksu_log_failed)
+                pr_error("handoff: KernelSU module load failed\n");
+            else if (!handoff_result.ready())
+                pr_error("handoff: no root manager became ready\n");
+            else
+                pr_error("SELinux not restored (fixup or handoff incomplete); reboot before retrying\n");
+            master.reset();
+            attack::timer_mark("handoff incomplete");
+            return StageResult::Failed;
         }
 
         /* W3 chain retry: park the previous rooted child on its command pipe so the
