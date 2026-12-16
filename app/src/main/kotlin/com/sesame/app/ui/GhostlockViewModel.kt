@@ -16,6 +16,7 @@ import androidx.lifecycle.viewModelScope
 import com.sesame.app.R
 import com.sesame.app.RunStatusService
 import com.sesame.app.data.BundledModule
+import com.sesame.app.data.CarrierNodes
 import com.sesame.app.data.ManagerScanner
 import com.sesame.app.data.MeasuredProfileStore
 import com.sesame.app.data.OptionDecision
@@ -63,6 +64,8 @@ import com.sesame.app.domain.usecase.RunExploitUseCase
 import com.sesame.app.ui.nav.NavController
 import com.sesame.app.ui.nav.Screen
 import com.sesame.app.ui.state.AdvancedActions
+import com.sesame.app.ui.state.CarrierNodeUi
+import com.sesame.app.ui.state.CarrierNodesUiState
 import com.sesame.app.ui.state.BuiltinActions
 import com.sesame.app.ui.state.BuiltinState
 import com.sesame.app.ui.state.GenerationActions
@@ -278,6 +281,7 @@ class GhostlockViewModel(
         override fun openManagerPicker() = onOpenManagerPicker()
         override fun openParameters() = onOpenParameters()
         override fun openMeasurements() = onOpenMeasurements()
+        override fun openCarrierNodes() = this@GhostlockViewModel.openCarrierNodes()
         override fun debugKernelLogChanged(enabled: Boolean) = onDebugKernelLogChanged(enabled)
         override fun showAbout() = onShowAbout()
     }
@@ -340,6 +344,11 @@ class GhostlockViewModel(
             this@GhostlockViewModel.onStrideOptionSelected(value)
 
         override fun onStrideUse() = this@GhostlockViewModel.onStrideUse()
+        override fun onCarrierNodeToggle(path: String) =
+            this@GhostlockViewModel.onCarrierNodeToggle(path)
+        override fun onCarrierNodesSave() = this@GhostlockViewModel.onCarrierNodesSave()
+        override fun onCarrierNodesDismiss() =
+            this@GhostlockViewModel.onCarrierNodesDismiss()
     }
 
     private val generationActionsImpl = object : GenerationActions {
@@ -2611,6 +2620,66 @@ class GhostlockViewModel(
             mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Idle)) }
         }
         dismissDialog()
+    }
+
+    /* ---- the UMH carrier-node picker ---- */
+
+    /** Enumerate the openable major-10 nodes and open the picker. */
+    fun openCarrierNodes() {
+        val device = mutableState.value.session.device.deviceName
+        val prefs = appListPrefs()
+        val saved = CarrierNodes.read(prefs, CarrierNodes.deviceKey())
+        val nodes = CarrierNodes.enumerate()
+            .filter { !it.hidden }
+            .map { node ->
+                CarrierNodeUi(
+                    path = node.path,
+                    minor = node.minor,
+                    mode = node.mode,
+                    openable = CarrierNodes.openable(node.path),
+                    selected = saved?.contains(node.path) == true,
+                )
+            }
+        mutableState.update { state ->
+            state.copy(
+                overlay = state.overlay.copy(
+                    carrierNodesPicker = CarrierNodesUiState(nodes = nodes, device = device),
+                ),
+            )
+        }
+    }
+
+    fun onCarrierNodeToggle(path: String) {
+        mutableState.update { state ->
+            val picker = state.overlay.carrierNodesPicker ?: return@update state
+            val target = picker.nodes.firstOrNull { it.path == path } ?: return@update state
+            if (!target.openable) return@update state
+            if (!target.selected && picker.nodes.count { it.selected } >= 2) {
+                return@update state
+            }
+            val nodes = picker.nodes.map { node ->
+                if (node.path == path) node.copy(selected = !node.selected) else node
+            }
+            state.copy(
+                overlay = state.overlay.copy(carrierNodesPicker = picker.copy(nodes = nodes)),
+            )
+        }
+    }
+
+    fun onCarrierNodesSave() {
+        val picker = mutableState.value.overlay.carrierNodesPicker ?: return
+        val selected = picker.nodes.filter { it.selected }.map { it.path }
+        if (selected.size != 2) return
+        CarrierNodes.write(appListPrefs(), CarrierNodes.deviceKey(), selected)
+        mutableState.update { state ->
+            state.copy(overlay = state.overlay.copy(carrierNodesPicker = null))
+        }
+    }
+
+    fun onCarrierNodesDismiss() {
+        mutableState.update { state ->
+            state.copy(overlay = state.overlay.copy(carrierNodesPicker = null))
+        }
     }
 
     /* ---- the slab-stride decision sheet ---- */

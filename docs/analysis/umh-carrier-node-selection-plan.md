@@ -271,9 +271,10 @@ requires the carrier pair" and §7 decision 1; the rest of this plan is kept as 
   does not gate its ghostlock verdict on a pair. KDP + a complete `ghostlock.umh` block + a W1
   route is feasible from image facts alone. The stale "a KDP image requires the DirtyFrag ladder"
   rule now also accepts a complete UMH stage.
-- **App.** The pre-W1 `/dev` enumerator, the picker dialog, its Advanced-settings entry, stored
-  preferences and overlay are removed. Under Enforcing the app cannot `read` `/dev` or `stat` the
-  nodes (§3.1), so they could never supply a pair before W1.
+- **App.** The pre-W1 `/dev` enumerator/picker stays as an optional override UI (Advanced →
+  carrier nodes): it saves two paths into preferences and overlays them into
+  `devices.<id>.umh_carrier_nodes`. It still cannot enumerate `/dev` under Enforcing (§3.1), so it
+  is not the selection source; exploit-time selection is the default.
 - **Engine (`src/core/session/carrier_nodes.*`).** After W1 the stage selects the pair itself:
   enumerate major-10 char devices under `/dev` (one subdirectory level), hide the known-hot names
   (`ashmem`, `metis`, `ssc_screenshot_info`) and every node sharing their minor, drop paths the

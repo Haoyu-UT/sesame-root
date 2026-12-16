@@ -248,6 +248,15 @@
     <string name="debug_kernel_log_summary">Save dmesg and pstore with the attack log</string>
     <string name="parameters">Parameter configuration</string>
     <string name="parameters_summary">Current profile, bundled sources and export</string>
+    <string name="carrier_nodes_title">Carrier nodes (UMH)</string>
+    <string name="carrier_nodes_summary">Choose two /dev nodes the UMH stage may use on this device</string>
+    <string name="carrier_nodes_subtitle">Device %1$s</string>
+    <string name="carrier_nodes_hidden_note">Nodes known to be in constant use are hidden: an open during the carrier window can reboot the phone.</string>
+    <string name="carrier_nodes_empty">No openable major-10 nodes were found.</string>
+    <string name="carrier_nodes_detail">minor %1$d, mode %2$o</string>
+    <string name="carrier_nodes_selected">%1$d of 2 selected</string>
+    <string name="carrier_nodes_selected_mark">Selected</string>
+    <string name="carrier_nodes_save">Save</string>
     <string name="measurements_title">Measured data</string>
     <string name="measurements_summary">Root-measured kernel facts, read-only</string>
     <string name="measurements_readonly">Facts from a root measurement; nothing applies automatically — use Review merge to export.</string>

@@ -2212,7 +2212,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
     /** Resolve a schema-v3 per-device pair for the running device, if present. */
     private fun resolvedForDevice(entry: ValueMap, candidates: List<String>): ValueMap =
         runCatching {
-            PerDevicePhys.resolveFor(entry, candidates).document
+            val resolved = PerDevicePhys.resolveFor(entry, candidates).document
+            CarrierNodes.overlay(
+                resolved,
+                appContext.getSharedPreferences("ghostlock_prefs", Context.MODE_PRIVATE),
+            )
         }.getOrDefault(entry)
 
     private fun missingSidecarFields(entries: List<ValueMap>): Set<String> =
