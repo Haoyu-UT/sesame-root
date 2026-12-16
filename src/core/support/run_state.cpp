@@ -1,5 +1,7 @@
 #include "support/run_state.hpp"
 
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <poll.h>
@@ -77,4 +79,100 @@ namespace ghostlock::support::run_state {
     void enter(const char *step) noexcept { transition(step, "in_progress"); }
 
     void complete(const char *step) noexcept { transition(step, "completed"); }
+
+    std::string format_carrier_request(std::string_view auto_first,
+                                       std::string_view auto_second) {
+        std::string line;
+        line.push_back(kMarker);
+        line.append("GLK_CARRIER_REQ ");
+        line.append(auto_first.data(), auto_first.size());
+        line.push_back(' ');
+        line.append(auto_second.data(), auto_second.size());
+        line.push_back('\n');
+        return line;
+    }
+
+    namespace {
+        bool valid_path_token(std::string_view token) {
+            if (token.empty() || token.size() >= 256 || token[0] != '/') {
+                return false;
+            }
+            for (const char c : token) {
+                if (c <= ' ' || c == '\x7f') return false;
+            }
+            return true;
+        }
+    }
+
+    CarrierReply parse_carrier_reply(std::string_view line) {
+        CarrierReply reply;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+            line.remove_suffix(1);
+        }
+        const std::string marker(1, kMarker);
+        if (line == marker + "GLK_CARRIER_AUTO") {
+            return reply;
+        }
+        const std::string prefix = marker + "GLK_CARRIER_PICK ";
+        if (line.size() <= prefix.size() ||
+            line.substr(0, prefix.size()) != prefix) {
+            return reply;
+        }
+        const std::string_view rest = line.substr(prefix.size());
+        const std::size_t sep = rest.find(' ');
+        if (sep == std::string_view::npos || rest.find(' ', sep + 1) != std::string_view::npos) {
+            return reply;
+        }
+        const std::string_view first = rest.substr(0, sep);
+        const std::string_view second = rest.substr(sep + 1);
+        if (!valid_path_token(first) || !valid_path_token(second)) {
+            return reply;
+        }
+        reply.pick = true;
+        reply.first.assign(first.data(), first.size());
+        reply.second.assign(second.data(), second.size());
+        return reply;
+    }
+
+    CarrierReply request_carrier_nodes(const std::string &auto_first,
+                                       const std::string &auto_second,
+                                       int timeout_ms) noexcept {
+        CarrierReply reply;
+        if (!g_enabled) return reply;
+        try {
+            const std::string request = format_carrier_request(
+                    auto_first.empty() ? "-" : auto_first,
+                    auto_second.empty() ? "-" : auto_second);
+            std::fwrite(request.data(), 1, request.size(), stdout);
+            std::fflush(stdout);
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(timeout_ms);
+            std::string line;
+            char c = '\0';
+            while (true) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return reply;
+                long long remaining =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - now).count();
+                if (remaining < 1) remaining = 1;
+                struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
+                const int ready = poll(&pfd, 1, static_cast<int>(remaining));
+                if (ready < 0) {
+                    if (errno == EINTR) continue;
+                    return reply;
+                }
+                if (ready == 0) return reply;
+                const ssize_t got = read(STDIN_FILENO, &c, 1);
+                if (got <= 0) return reply;
+                if (c == '\n') break;
+                if (c == '\r') continue;
+                if (line.size() >= 512) return reply;
+                line.push_back(c);
+            }
+            return parse_carrier_reply(line);
+        } catch (...) {
+            return reply;
+        }
+    }
 } // namespace ghostlock::support::run_state

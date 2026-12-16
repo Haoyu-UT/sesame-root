@@ -492,4 +492,14 @@
     <string name="field_timer_cred_alloc_size">定时器 cred 分配大小</string>
     <string name="field_timer_gfp_offset">gfp 偏移</string>
     <string name="field_timer_gfp_size">gfp 大小</string>
+    <string name="carrier_nodes_title">UMH 载体节点</string>
+    <string name="carrier_nodes_subtitle">设备 %1$s — 已在 W1 之后，请为 UMH 阶段选择两个 /dev 节点</string>
+    <string name="carrier_nodes_hidden_note">持续被系统使用的节点已隐藏：在载体窗口内被打开可能导致手机重启。</string>
+    <string name="carrier_nodes_empty">未找到可打开的主设备号为 10 的节点。</string>
+    <string name="carrier_nodes_detail">次设备号 %1$d，权限 %2$o</string>
+    <string name="carrier_nodes_selected">已选择 %1$d / 2</string>
+    <string name="carrier_nodes_selected_mark">已选择</string>
+    <string name="carrier_nodes_save">确认</string>
+    <string name="carrier_nodes_auto">使用自动选择</string>
+    <string name="carrier_nodes_auto_note">未选择将在 %1$d 秒后使用自动节点对。</string>
 </resources>

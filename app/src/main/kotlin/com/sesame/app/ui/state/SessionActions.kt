@@ -96,6 +96,10 @@ interface OverlayActions {
     )
     fun onStrideOptionSelected(value: Int)
     fun onStrideUse()
+    /* The post-W1 /dev carrier-node picker (shown while the UMH stage waits). */
+    fun onCarrierNodeToggle(path: String)
+    fun onCarrierNodesConfirm()
+    fun onCarrierNodesAuto()
 }
 
 interface GenerationActions {

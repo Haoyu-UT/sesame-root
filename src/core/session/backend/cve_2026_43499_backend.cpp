@@ -558,13 +558,61 @@ namespace ghostlock::session::backend {
                    selection.first.size() + 1);
             memcpy(selected_paths[1], selection.second.c_str(),
                    selection.second.size() + 1);
+            uint32_t chosen_first = selection.first_minor;
+            uint32_t chosen_second = selection.second_minor;
+            const char *source = "automatic";
+            /* Post-W1 interactive confirmation: after W1 SELinux is permissive,
+             * so the app can show the real /dev candidates. The automatic pair
+             * is the preselect hint and the fail-safe default: timeout, EOF, a
+             * malformed reply or an unusable pick all keep it. */
+            if (support::run_state::enabled()) {
+                const auto reply = support::run_state::request_carrier_nodes(
+                        selection.first, selection.second);
+                if (reply.pick) {
+                    uint32_t pick_first_minor = 0;
+                    uint32_t pick_second_minor = 0;
+                    const char *bad_path = nullptr;
+                    int error_number = 0;
+                    const auto error = carrier_nodes::validate_pair(
+                            reply.first.c_str(), reply.second.c_str(),
+                            &pick_first_minor, &pick_second_minor, &bad_path,
+                            &error_number);
+                    if (error != carrier_nodes::PairError::None) {
+                        pr_warning("umh stage: app carrier-node selection "
+                                   "unusable (error=%d); using automatic pair\n",
+                                   static_cast<int32_t>(error));
+                    } else if (carrier_nodes::is_hidden_choice(
+                                       reply.first.c_str(), pick_first_minor) ||
+                               carrier_nodes::is_hidden_choice(
+                                       reply.second.c_str(), pick_second_minor)) {
+                        pr_warning("umh stage: app carrier-node selection names "
+                                   "a known-hot node; using automatic pair\n");
+                    } else if (reply.first.size() >= sizeof(selected_paths[0]) ||
+                               reply.second.size() >= sizeof(selected_paths[1])) {
+                        pr_warning("umh stage: app carrier-node selection path "
+                                   "too long; using automatic pair\n");
+                    } else {
+                        memcpy(selected_paths[0], reply.first.c_str(),
+                               reply.first.size() + 1);
+                        memcpy(selected_paths[1], reply.second.c_str(),
+                               reply.second.size() + 1);
+                        chosen_first = pick_first_minor;
+                        chosen_second = pick_second_minor;
+                        source = "app selection";
+                    }
+                } else {
+                    pr_info("umh stage: carrier-node prompt answered auto or "
+                            "timed out; using automatic pair\n");
+                }
+            }
             *path = selected_paths[0];
-            *minor_out = selection.first_minor;
+            *minor_out = chosen_first;
             *path2 = selected_paths[1];
-            *minor2_out = selection.second_minor;
-            pr_info("umh stage: selected carrier nodes at run time "
+            *minor2_out = chosen_second;
+            pr_info("umh stage: carrier nodes from %s "
                     "(major-10 candidates=%zu, usable=%zu, tried=%d)\n",
-                    selection.candidates, selection.usable, selection.tried);
+                    source, selection.candidates, selection.usable,
+                    selection.tried);
             return true;
         }
 
@@ -786,6 +834,20 @@ namespace ghostlock::session::backend {
                 return v != nullptr && v[0] == '1';
             }();
 
+            /* Carrier-node selection runs right after W1 (SELinux permissive)
+             * and before any pty/perf/page/route state, so an interactive
+             * confirmation holds no live race state. */
+            const char *carrier_path = nullptr;
+            const char *carrier_path2 = nullptr;
+            uint32_t carrier_minor = 0;
+            uint32_t carrier_minor2 = 0;
+            if (!probe_carrier_nodes(&carrier_path, &carrier_minor,
+                                     &carrier_path2, &carrier_minor2)) {
+                pr_warning("umh stage: need two app-openable major-10 misc "
+                           "nodes with distinct minors\n");
+                return StageResult::Failed;
+            }
+
             /* The pty must exist before thread C's comm can name it. */
             support::UniqueFd master;
             char dot[32] = {};
@@ -973,17 +1035,6 @@ namespace ghostlock::session::backend {
              * collateral. The list is unlinked, walked back to its true head,
              * relinked, and restored exactly. */
             const profile::UmhCarrierFacts &cf = umh.carrier;
-            const char *carrier_path = nullptr;
-            const char *carrier_path2 = nullptr;
-            uint32_t carrier_minor = 0;
-            uint32_t carrier_minor2 = 0;
-            if (!probe_carrier_nodes(&carrier_path, &carrier_minor,
-                                     &carrier_path2, &carrier_minor2)) {
-                pr_warning("umh stage: need two app-openable major-10 misc "
-                           "nodes with distinct minors\n");
-                stop_threads();
-                return StageResult::Failed;
-            }
             const uintptr_t misc_target = data_alias(required(cf.misc_list));
             const uintptr_t misc_va = text_base + required(cf.misc_list);
             const uintptr_t uinput_list =

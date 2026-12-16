@@ -40,4 +40,8 @@ interface IGhostlockUserService {
      * reads from GHOSTLOCK_VRKO_TAG_CLEAR. */
     void runTimer(in String profileJson, in String mode, in String[] targets,
                   in String vrTagClear, IGhostlockCallback callback) = 7;
+
+    /* The post-W1 carrier-node selection answer; the service writes the
+     * protocol line into the running native process's stdin. */
+    void sendCarrierSelection(boolean auto, String first, String second) = 8;
 }

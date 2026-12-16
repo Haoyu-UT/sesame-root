@@ -271,9 +271,10 @@ requires the carrier pair" and §7 decision 1; the rest of this plan is kept as 
   does not gate its ghostlock verdict on a pair. KDP + a complete `ghostlock.umh` block + a W1
   route is feasible from image facts alone. The stale "a KDP image requires the DirtyFrag ladder"
   rule now also accepts a complete UMH stage.
-- **App.** The pre-W1 `/dev` enumerator, the picker dialog, its Advanced-settings entry, stored
-  preferences and overlay are removed. Under Enforcing the app cannot `read` `/dev` or `stat` the
-  nodes (§3.1), so they could never supply a pair before W1.
+- **App.** The pre-W1 `/dev` enumerator/picker, its Advanced-settings entry, stored preferences
+  and overlay are removed. Under Enforcing the app cannot `read` `/dev` or `stat` the nodes
+  (§3.1), so they could never supply a pair before W1. The picker now exists only as the
+  post-W1 confirmation described in §9.
 - **Engine (`src/core/session/carrier_nodes.*`).** After W1 the stage selects the pair itself:
   enumerate major-10 char devices under `/dev` (one subdirectory level), hide the known-hot names
   (`ashmem`, `metis`, `ssc_screenshot_info`) and every node sharing their minor, drop paths the
@@ -288,3 +289,43 @@ requires the carrier pair" and §7 decision 1; the rest of this plan is kept as 
   + `/dev/ashmem_ignore_unset_prot_read` 123), OnePlus 13T 6.6.66 (as shell: `/dev/uhid` 239 +
   `/dev/uinput` 223 — shell's supplementary groups admit nodes the app uid cannot open, so those
   two rigs' app-uid post-permissive selection remains a device-run gate).
+
+## 9. Post-W1 confirmation picker (implemented 2026-12-16)
+
+The safe form of the picker is a **bounded confirmation inside the exploit,
+after W1** — never a pre-W1 screen and never an abort path.
+
+- **Trigger.** `umh_stage()` runs after `w1<M>()`. Before it creates the pty,
+  comm threads, perf probe, page preparation or any route state, it calls
+  `probe_carrier_nodes()`. When no lab env and no valid profile override is
+  present, the engine runs its automatic selection first, then (only with the
+  status channel enabled) emits a request on stdout and waits on stdin:
+  - native → app: `\x1eGLK_CARRIER_REQ <auto1> <auto2>`
+  - app → native: `\x1eGLK_CARRIER_PICK <path1> <path2>` or `\x1eGLK_CARRIER_AUTO`
+  The automatic pair is both the preselect hint and the fail-safe default.
+  Timeout, EOF, malformed reply, an unopenable pair or a known-hot choice all
+  keep the automatic pair. The native-side timeout is **35 s**; the app answers
+  AUTO at **30 s** so it always beats the engine.
+- **App.** Direct path: the native log tailer intercepts the request line and
+  hands the auto pair to `CarrierSelectionHandler`; the picker is a modal
+  `OverlayDialog` over the run sheet (`CarrierPickerDialog`) with the live
+  `/dev` inventory enumerated after W1 (SELinux permissive), hidden names and
+  their minor aliases filtered, non-openable rows disabled, two distinct-minor
+  selections required, a visible per-second countdown, “Use automatic”, and
+  “Confirm”. The response is written to the native's stdin without blocking the
+  status-ACK tailer. Shizuku path: the same request/response travels through
+  `IGhostlockStatusCallback.onCarrierRequest` and
+  `IGhostlockUserService.sendCarrierSelection`.
+- **Native validation.** The chosen paths are re-validated (`validate_pair`:
+  major-10 char devices, openable with O_RDWR|O_NONBLOCK, distinct minors) and
+  rejected if they name a known-hot node or a hidden minor alias; any failure
+  logs a warning and falls back to the automatic pair.
+- **Device check (diting, 5.10.236, external test profile = bundled profile +
+  `umh.delivery`).** W1 ran, the picker appeared after W1 with the 22 major-10
+  candidates (hidden filtered) and the automatic pair preselected; the first
+  run timed out to AUTO (log: `prompt answered auto or timed out; using
+  automatic pair`); an immediate Confirm run logged `carrier nodes from app
+  selection` and used `/dev/migt` (122) + `/dev/uhid` (239). The later UMH
+  delivery probe failed on the diting test profile (`carrier did not come
+  up`), which is the stage's own delivery limitation, not the picker.
+

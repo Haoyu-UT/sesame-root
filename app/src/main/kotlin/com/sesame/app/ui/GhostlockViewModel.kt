@@ -16,6 +16,7 @@ import androidx.lifecycle.viewModelScope
 import com.sesame.app.R
 import com.sesame.app.RunStatusService
 import com.sesame.app.data.BundledModule
+import com.sesame.app.data.CarrierNodes
 import com.sesame.app.data.ManagerScanner
 import com.sesame.app.data.MeasuredProfileStore
 import com.sesame.app.data.OptionDecision
@@ -53,6 +54,7 @@ import com.sesame.app.shizuku.TimerVerdict
 import com.sesame.app.domain.model.StrideProbe
 import com.sesame.app.domain.model.StrideProbeOutcome
 import com.sesame.app.domain.model.VrKoMode
+import com.sesame.app.domain.repository.CarrierSelectionHandler
 import com.sesame.app.domain.repository.GhostlockRepository
 import com.sesame.app.domain.repository.ProfileConfigController
 import com.sesame.app.domain.usecase.FormatLogUseCase
@@ -65,6 +67,8 @@ import com.sesame.app.ui.nav.Screen
 import com.sesame.app.ui.state.AdvancedActions
 import com.sesame.app.ui.state.BuiltinActions
 import com.sesame.app.ui.state.BuiltinState
+import com.sesame.app.ui.state.CarrierNodeUi
+import com.sesame.app.ui.state.CarrierPickerUiState
 import com.sesame.app.ui.state.GenerationActions
 import com.sesame.app.ui.state.GenerationState
 import com.sesame.app.ui.state.HomeActions
@@ -134,6 +138,10 @@ sealed interface GhostlockEffect {
 
 /** How often the report sheet re-reads the Shizuku verdict while it is open. */
 private const val CrashVerdictPollMs = 1_500L
+
+/** Bounded wait for the post-W1 carrier-node picker; shorter than the native's
+ * 35 s timeout so the app always answers AUTO before the engine gives up. */
+private const val CarrierPromptTimeoutMs = 30_000L
 
 /** How many times the app-list permission dialog has been requested (prefs). */
 private const val APP_LIST_ASKS_KEY = "app_list_permission_asks"
@@ -340,6 +348,11 @@ class GhostlockViewModel(
             this@GhostlockViewModel.onStrideOptionSelected(value)
 
         override fun onStrideUse() = this@GhostlockViewModel.onStrideUse()
+        override fun onCarrierNodeToggle(path: String) =
+            this@GhostlockViewModel.onCarrierNodeToggle(path)
+        override fun onCarrierNodesConfirm() =
+            this@GhostlockViewModel.onCarrierNodesConfirm()
+        override fun onCarrierNodesAuto() = this@GhostlockViewModel.onCarrierNodesAuto()
     }
 
     private val generationActionsImpl = object : GenerationActions {
@@ -394,6 +407,13 @@ class GhostlockViewModel(
     private var pendingParse: ParseRequest? = null
     /** The resolution every consumer uses: the UI facts and the run itself. */
     private var resolvedProfile: ProfileConfig? = null
+    /* Post-W1 carrier-node prompt: one active request at a time; the responder
+     * writes the choice to the waiting native process. */
+    private val carrierPromptLock = Any()
+    private var carrierPromptToken = 0
+    private var carrierPromptActiveToken = -1
+    private var carrierResponder: ((List<String>?) -> Unit)? = null
+    private var carrierPromptJob: Job? = null
     /** The generated document waiting on the generation screen's save step. */
     private var pendingGeneratedProfile: PendingGeneratedProfile? = null
     /** The platform's recommended images already offered this session. */
@@ -1778,9 +1798,14 @@ class GhostlockViewModel(
                 application.getString(R.string.run_notif_running_text),
             )
             appendLog("==== start ${if (useShizuku) "Shizuku/V20" else "base"} ====")
+            val carrierHandler = CarrierSelectionHandler { auto, respond ->
+                onCarrierSelectionRequest(auto, respond)
+            }
             withContext(Dispatchers.IO) {
                 try {
-                    val code = runExploitUseCase(config, useShizuku, plan, ::appendLog)
+                    val code = runExploitUseCase(
+                        config, useShizuku, plan, ::appendLog, carrierHandler,
+                    )
                     appendLog(
                         when {
                             code == 0 -> "result: exploit completed"
@@ -1799,12 +1824,117 @@ class GhostlockViewModel(
                                    R.string.run_layout_lost_message)
                     }
                 } finally {
+                    dismissCarrierPrompt()
                     if (mutableState.value.session.run.status == RunStatus.Running) finishRunStatus(-1)
                     endOperation()
                     send(GhostlockEffect.KeepScreenAwake(false))
                 }
             }
         }
+    }
+
+    /* ---- post-W1 carrier-node confirmation ---- */
+
+    private fun onCarrierSelectionRequest(auto: List<String>, respond: (List<String>?) -> Unit) {
+        val token: Int
+        synchronized(carrierPromptLock) {
+            carrierPromptToken += 1
+            token = carrierPromptToken
+            carrierPromptActiveToken = token
+            carrierResponder = respond
+        }
+        val expiresAtMs = android.os.SystemClock.elapsedRealtime() + CarrierPromptTimeoutMs
+        carrierPromptJob?.cancel()
+        carrierPromptJob = viewModelScope.launch {
+            delay(CarrierPromptTimeoutMs)
+            finishCarrierPrompt(token, null)
+        }
+        viewModelScope.launch {
+            val nodes = withContext(Dispatchers.IO) {
+                CarrierNodes.enumerate()
+                    .filter { !it.hidden }
+                    .map { node ->
+                        CarrierNodeUi(
+                            path = node.path,
+                            minor = node.minor,
+                            mode = node.mode,
+                            openable = CarrierNodes.openable(node.path),
+                            selected = auto.contains(node.path),
+                        )
+                    }
+            }
+            val active = synchronized(carrierPromptLock) {
+                carrierPromptActiveToken == token
+            }
+            if (!active) return@launch
+            val device = mutableState.value.session.device.deviceName
+            mutableState.update { state ->
+                state.copy(
+                    overlay = state.overlay.copy(
+                        carrierPicker = CarrierPickerUiState(
+                            nodes = nodes,
+                            device = device,
+                            expiresAtMs = expiresAtMs,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun finishCarrierPrompt(token: Int, paths: List<String>?) {
+        val responder = synchronized(carrierPromptLock) {
+            if (carrierPromptActiveToken != token) return
+            carrierPromptActiveToken = -1
+            carrierResponder.also { carrierResponder = null }
+        }
+        carrierPromptJob?.cancel()
+        carrierPromptJob = null
+        if (responder != null) {
+            viewModelScope.launch(Dispatchers.IO) { responder.invoke(paths) }
+        }
+        mutableState.update { state ->
+            state.copy(overlay = state.overlay.copy(carrierPicker = null))
+        }
+    }
+
+    private fun dismissCarrierPrompt() {
+        val token = synchronized(carrierPromptLock) { carrierPromptActiveToken }
+        if (token >= 0) finishCarrierPrompt(token, null)
+    }
+
+    fun onCarrierNodeToggle(path: String) {
+        mutableState.update { state ->
+            val picker = state.overlay.carrierPicker ?: return@update state
+            val target = picker.nodes.firstOrNull { it.path == path } ?: return@update state
+            if (!target.openable) return@update state
+            val selected = picker.nodes.filter { it.selected }
+            val nodes = when {
+                target.selected -> picker.nodes.map {
+                    if (it.path == path) it.copy(selected = false) else it
+                }
+
+                selected.size >= 2 -> return@update state
+                selected.any { it.minor == target.minor } -> return@update state
+                else -> picker.nodes.map {
+                    if (it.path == path) it.copy(selected = true) else it
+                }
+            }
+            state.copy(overlay = state.overlay.copy(carrierPicker = picker.copy(nodes = nodes)))
+        }
+    }
+
+    fun onCarrierNodesConfirm() {
+        val picker = mutableState.value.overlay.carrierPicker ?: return
+        val selected = picker.nodes.filter { it.selected }
+        if (selected.size != 2 || selected[0].minor == selected[1].minor) return
+        val token = synchronized(carrierPromptLock) { carrierPromptActiveToken }
+        finishCarrierPrompt(token, selected.map { it.path })
+    }
+
+    fun onCarrierNodesAuto() {
+        val token = synchronized(carrierPromptLock) { carrierPromptActiveToken }
+        finishCarrierPrompt(token, null)
     }
 
     /** Terminal run status for the sheet footer and the result notification. */

@@ -1,5 +1,6 @@
 package com.sesame.app.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -219,6 +220,7 @@ internal fun GhostlockApp(
                 GhostlockDialog(state = session, overlay = overlay, actions = overlayActions)
                 RunLogPickerDialog(report = report, actions = reportActions)
                 StridePickerDialog(overlay = overlay, actions = overlayActions)
+                CarrierPickerDialog(overlay = overlay, actions = overlayActions)
                 GhostlockExecutionSheet(state = session, report = report, actions = reportActions)
             }
         }
@@ -1289,6 +1291,123 @@ private fun StridePickerDialog(
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+            }
+        },
+    )
+}
+
+@Composable
+private fun CarrierPickerDialog(overlay: OverlayState, actions: OverlayActions) {
+    val picker = overlay.carrierPicker ?: return
+    val selected = picker.nodes.count { it.selected }
+    var remainingSeconds by remember(picker.expiresAtMs) {
+        mutableStateOf(
+            ((picker.expiresAtMs - SystemClock.elapsedRealtime() + 999) / 1000)
+                .toInt().coerceAtLeast(0),
+        )
+    }
+    LaunchedEffect(picker.expiresAtMs) {
+        while (true) {
+            val left = ((picker.expiresAtMs - SystemClock.elapsedRealtime() + 999) / 1000)
+                .toInt().coerceAtLeast(0)
+            remainingSeconds = left
+            if (left <= 0) break
+            delay(250)
+        }
+    }
+    OverlayDialog(
+        show = true,
+        title = stringResource(R.string.carrier_nodes_title),
+        summary = stringResource(R.string.carrier_nodes_subtitle, picker.device),
+        onDismissRequest = actions::onCarrierNodesAuto,
+        content = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = stringResource(R.string.carrier_nodes_hidden_note),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Text(
+                    text = stringResource(R.string.carrier_nodes_auto_note, remainingSeconds),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                if (picker.nodes.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.carrier_nodes_empty),
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        picker.nodes.forEach { node ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = node.openable) {
+                                        actions.onCarrierNodeToggle(node.path)
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = node.path,
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = if (node.openable) {
+                                            MiuixTheme.colorScheme.onSurface
+                                        } else {
+                                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        },
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            R.string.carrier_nodes_detail,
+                                            node.minor,
+                                            node.mode,
+                                        ),
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                }
+                                if (node.selected) {
+                                    Text(
+                                        text = stringResource(R.string.carrier_nodes_selected_mark),
+                                        color = MiuixTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.carrier_nodes_selected, selected),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                    TextButton(
+                        modifier = Modifier.weight(1f),
+                        text = stringResource(R.string.carrier_nodes_auto),
+                        onClick = actions::onCarrierNodesAuto,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    TextButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = selected == 2,
+                        text = stringResource(R.string.carrier_nodes_save),
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                        onClick = actions::onCarrierNodesConfirm,
+                    )
+                }
             }
         },
     )

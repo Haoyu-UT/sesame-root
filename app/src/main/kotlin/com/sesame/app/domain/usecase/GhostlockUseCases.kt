@@ -2,6 +2,7 @@ package com.sesame.app.domain.usecase
 
 import com.sesame.app.domain.model.HandoffResolution
 import com.sesame.app.domain.model.ProfileConfig
+import com.sesame.app.domain.repository.CarrierSelectionHandler
 import com.sesame.app.domain.repository.GhostlockRepository
 
 class LoadKernelSnapshotUseCase(private val repository: GhostlockRepository) {
@@ -28,10 +29,11 @@ class RunExploitUseCase(private val repository: GhostlockRepository) {
         useShizuku: Boolean,
         plan: HandoffResolution,
         onLog: (String) -> Unit,
+        onCarrierRequest: CarrierSelectionHandler? = null,
     ) = if (useShizuku) {
-        repository.runExploitWithShizuku(config, plan, onLog)
+        repository.runExploitWithShizuku(config, plan, onLog, onCarrierRequest)
     } else {
-        repository.runExploit(config, plan, onLog)
+        repository.runExploit(config, plan, onLog, onCarrierRequest)
     }
 }
 

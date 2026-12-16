@@ -166,6 +166,19 @@ namespace ghostlock::session::carrier_nodes {
         return PairError::None;
     }
 
+    bool is_hidden_choice(const char *path, uint32_t minor) {
+        if (path == nullptr) return true;
+        const char *base = std::strrchr(path, '/');
+        base = base == nullptr ? path : base + 1;
+        if (is_hidden_name(base)) return true;
+        std::vector<Candidate> all;
+        collect("/dev", &all);
+        for (const Candidate &candidate : all) {
+            if (candidate.hidden && candidate.minor == minor) return true;
+        }
+        return false;
+    }
+
     bool select_runtime(const char *root, Selection *out) {
         if (out == nullptr) {
             return false;

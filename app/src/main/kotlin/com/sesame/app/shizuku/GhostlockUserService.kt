@@ -9,6 +9,7 @@ import android.system.OsConstants
 import androidx.annotation.Keep
 import com.sesame.app.BuildConfig
 import com.sesame.app.data.BugreportzOutput
+import com.sesame.app.data.CarrierSelectionProtocol
 import com.sesame.app.data.CrashEvidenceStore
 import com.sesame.app.data.DropboxKmsg
 import com.sesame.app.data.HandoffWire
@@ -18,6 +19,7 @@ import com.sesame.app.data.SgpatchAssets
 import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.RootManager
 import java.io.File
+import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
@@ -27,6 +29,9 @@ import java.util.concurrent.atomic.AtomicInteger
 @Keep
 class GhostlockUserService(private val context: Context) : IGhostlockUserService.Stub() {
     private val running = AtomicBoolean(false)
+    private val stdinLock = Any()
+    @Volatile
+    private var activeStdin: OutputStream? = null
 
     private companion object {
         const val StatusMarker = "\u001eGLK_STATUS"
@@ -132,6 +137,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                     .start()
                     .let { process ->
                         val stdinOut = process.outputStream
+                        activeStdin = stdinOut
                         /* Length-prefixed document; stdin stays open for the ACK. */
                         runCatching {
                             val length = effectiveBlob.size
@@ -158,6 +164,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                             start()
                         }
                         val exitCode = process.waitFor()
+                        activeStdin = null
                         callback.onLog("<b> native exited code=$exitCode")
                         Thread.sleep(200)
                         tailer.interrupt()
@@ -176,6 +183,22 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             running.set(false)
             runCatching { callback.onComplete(exitCode) }
         }, "ghostlock-shizuku-runner").start()
+    }
+
+    override fun sendCarrierSelection(auto: Boolean, first: String, second: String) {
+        val out = activeStdin ?: return
+        val line = if (auto) {
+            CarrierSelectionProtocol.AutoLine
+        } else {
+            CarrierSelectionProtocol.pickLine(listOf(first, second))
+                ?: CarrierSelectionProtocol.AutoLine
+        }
+        synchronized(stdinLock) {
+            runCatching {
+                out.write(line.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+        }
     }
 
     /**
@@ -514,6 +537,18 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         statusCallback: IGhostlockStatusCallback,
         stdinOut: java.io.OutputStream,
     ): Boolean {
+        if (CarrierSelectionProtocol.isRequest(line)) {
+            val auto = CarrierSelectionProtocol.autoPaths(
+                CarrierSelectionProtocol.parseRequest(line),
+            )
+            runCatching {
+                statusCallback.onCarrierRequest(
+                    auto.getOrNull(0) ?: "",
+                    auto.getOrNull(1) ?: "",
+                )
+            }
+            return true
+        }
         if (!line.startsWith(StatusMarker)) return false
         if (line.contains(StatusDisabled)) {
             runCatching { statusCallback.onStatus("", "disabled") }
@@ -523,8 +558,10 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         if (parts.size >= 2) {
             runCatching { statusCallback.onStatus(parts[0], parts[1]) }
             runCatching {
-                stdinOut.write(StatusAck.toByteArray(Charsets.UTF_8))
-                stdinOut.flush()
+                synchronized(stdinLock) {
+                    stdinOut.write(StatusAck.toByteArray(Charsets.UTF_8))
+                    stdinOut.flush()
+                }
             }
         }
         return true

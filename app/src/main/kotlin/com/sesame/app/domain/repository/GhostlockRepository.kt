@@ -19,6 +19,17 @@ import com.sesame.app.domain.model.ShizukuStatus
 import com.sesame.app.domain.model.StrideProbeOutcome
 import com.sesame.app.domain.model.VrKoMode
 
+/**
+ * The native UMH stage's post-W1 carrier-node request. The engine has already
+ * enumerated /dev (SELinux is permissive then) and passes its automatic pair
+ * as the preselect hint; [respond] takes the two chosen paths, or null to keep
+ * the automatic pair. It may be called from a background thread and must
+ * return immediately (the response arrives asynchronously).
+ */
+fun interface CarrierSelectionHandler {
+    fun onRequest(auto: List<String>, respond: (List<String>?) -> Unit)
+}
+
 interface GhostlockRepository {
     suspend fun snapshot(): KernelSnapshot
 
@@ -297,12 +308,14 @@ interface GhostlockRepository {
         config: ProfileConfig,
         plan: HandoffResolution,
         onLog: (String) -> Unit,
+        onCarrierRequest: CarrierSelectionHandler? = null,
     ): Int
 
     suspend fun runExploitWithShizuku(
         config: ProfileConfig,
         plan: HandoffResolution,
         onLog: (String) -> Unit,
+        onCarrierRequest: CarrierSelectionHandler? = null,
     ): Int
 
     /**

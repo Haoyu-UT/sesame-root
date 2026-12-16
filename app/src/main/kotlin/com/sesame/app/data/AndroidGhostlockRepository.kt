@@ -48,6 +48,7 @@ import com.sesame.app.domain.model.StrideCandidateOption
 import com.sesame.app.domain.model.StrideProbe
 import com.sesame.app.domain.model.StrideProbeOutcome
 import com.sesame.app.domain.model.VrKoMode
+import com.sesame.app.domain.repository.CarrierSelectionHandler
 import com.sesame.app.domain.repository.GhostlockRepository
 import com.sesame.app.domain.repository.ProfileConfigController
 import com.sesame.app.shizuku.RunVerdict
@@ -67,6 +68,7 @@ import java.security.SecureRandom
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -943,6 +945,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         config: ProfileConfig,
         plan: HandoffResolution,
         onLog: (String) -> Unit,
+        onCarrierRequest: CarrierSelectionHandler?,
     ): Int =
         withDebugAttackLog("direct", onLog, measure = true) { archivedLog, debugDir, runDir, writeSidecar ->
             runExploitBinary(
@@ -953,6 +956,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 debugDir,
                 runDir,
                 writeSidecar,
+                onCarrierRequest,
             )
         }
 
@@ -1079,6 +1083,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         config: ProfileConfig,
         plan: HandoffResolution,
         onLog: (String) -> Unit,
+        onCarrierRequest: CarrierSelectionHandler?,
     ): Int {
         /* The Shizuku service runs as uid 2000 and cannot write the app's run
          * folder; the module sidecar is a direct-entry diagnostic. Its AIDL also
@@ -1133,9 +1138,19 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     shizukuRunner.run(
                         safeModeEnabled, profileBlob, debugDir,
                         HandoffWire.encode(plan), archivedLog,
-                    ) { step, status ->
-                        if (status == "disabled") clearRunState() else applyRunStatus(step, status)
-                    }
+                        onStatus = { step, status ->
+                            if (status == "disabled") clearRunState() else applyRunStatus(step, status)
+                        },
+                        onCarrierRequest = { auto, respond ->
+                            val handler = onCarrierRequest
+                            if (handler == null) {
+                                respond(null)
+                            } else {
+                                runCatching { handler.onRequest(auto, respond) }
+                                    .onFailure { respond(null) }
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -1186,12 +1201,54 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         if (parts.size < 2) return true
         applyRunStatus(parts[0], parts[1])
         runCatching {
-            process.get()?.outputStream?.apply {
-                write(StatusAck.toByteArray(StandardCharsets.UTF_8))
-                flush()
+            val proc = process.get() ?: return@runCatching
+            synchronized(proc) {
+                proc.outputStream.write(StatusAck.toByteArray(StandardCharsets.UTF_8))
+                proc.outputStream.flush()
             }
         }
         return true
+    }
+
+    /**
+     * The native UMH stage asked for the post-W1 carrier-node confirmation.
+     * The response is written asynchronously on the same stdin stream (the
+     * tailer keeps running, so status lines are not blocked by the dialog).
+     */
+    private fun handleCarrierRequest(
+        line: String,
+        handler: CarrierSelectionHandler?,
+        processRef: AtomicReference<Process?>,
+        onLog: (String) -> Unit,
+    ) {
+        val auto = CarrierSelectionProtocol.autoPaths(
+            CarrierSelectionProtocol.parseRequest(line),
+        )
+        onLog(
+            "<k> carrier: select /dev nodes after W1 " +
+                "(auto ${auto.joinToString(", ").ifEmpty { "none" }})",
+        )
+        val responded = AtomicBoolean(false)
+        val respond: (List<String>?) -> Unit = { paths ->
+            if (responded.compareAndSet(false, true)) {
+                val reply = CarrierSelectionProtocol.replyLine(paths)
+                val proc = processRef.get()
+                if (proc != null) {
+                    runCatching {
+                        synchronized(proc) {
+                            proc.outputStream.write(reply.toByteArray(StandardCharsets.UTF_8))
+                            proc.outputStream.flush()
+                        }
+                    }
+                }
+            }
+        }
+        val h = handler
+        if (h == null) {
+            respond(null)
+        } else {
+            runCatching { h.onRequest(auto, respond) }.onFailure { respond(null) }
+        }
     }
 
     override suspend fun lastRunStuckStep(): String? = withContext(Dispatchers.IO) {
@@ -1677,6 +1734,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         debugDir: String?,
         runDir: String?,
         writeSidecar: (String, ByteArray) -> Boolean,
+        onCarrierRequest: CarrierSelectionHandler?,
     ): Int {
         val workDir = filesDir
         return try {
@@ -1891,7 +1949,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             val routeCpus = java.util.Collections.newSetFromMap(
                 java.util.concurrent.ConcurrentHashMap<Int, Boolean>())
             val nativeSink: (String) -> Unit = { line ->
-                if (!handleStatusLine(line, processRef)) onLog(line)
+                if (CarrierSelectionProtocol.isRequest(line)) {
+                    handleCarrierRequest(line, onCarrierRequest, processRef, onLog)
+                } else if (!handleStatusLine(line, processRef)) {
+                    onLog(line)
+                }
                 val cpus = routeCpusFromLine(line)
                 if (cpus.isNotEmpty() && routeCpus.addAll(cpus)) {
                     val pick = pinTailerOutside(routeCpus)

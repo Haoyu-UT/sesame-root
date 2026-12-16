@@ -55,6 +55,10 @@ namespace ghostlock::session::carrier_nodes {
                                           const char **bad_path,
                                           int *error_number);
 
+    /* True when an explicit app choice is a known-hot name or shares its minor
+     * with one (defense in depth; the app UI already hides them). */
+    [[nodiscard]] bool is_hidden_choice(const char *path, uint32_t minor);
+
     /* Exploit-time selection from root (normally "/dev"): hide known-hot names
      * and every node sharing their minor, skip nodes the engine's DAC cannot
      * open, sort by path, and probe until two distinct-minor nodes open. */

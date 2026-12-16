@@ -47,6 +47,9 @@ int main() {
                         &second_minor, &bad, &err) == PairError::NotMajor10,
           "missing node is not major 10");
 
+    check(is_hidden_choice("/dev/ashmem", 127), "ashmem is a hidden choice");
+    check(!is_hidden_choice("/dev/uhid", 239), "uhid is not hidden by name");
+
     Selection selection;
     check(!select_runtime("/nonexistent-carrier-dir", &selection),
           "empty root selects nothing");
