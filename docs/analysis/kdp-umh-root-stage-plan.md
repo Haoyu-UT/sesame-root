@@ -817,6 +817,22 @@ showed them), so the lab's mm_cachep resolution must write 0 first and restore i
 the kit is unchanged, and the run used the same cold uinput/fuse pair and the same slide vote
 (`base`-relative offsets) as on the Global ROM.
 
+**Product default fix — `MM_PARTIALS = 16` (2026-12-17).** The product page-prep default was
+`MM_PARTIALS = 5` (the upstream baseline value), while the lab scripts that produced the delivery
+results above all exported `GHOSTLOCK_LAB_MM_PARTIALS=16` (plus `PREPARE_SLABS=32` and the 12/11
+anchors). On diting `mm_struct` is `cpu_partial=13`, `min_partial=5`, 34 objects/slab, order 3.
+`prepare_ctxs()` makes `(1 + MM_PARTIALS)` spray slabs freeze (one object freed per slab); with
+`MM_PARTIALS=5` only 6 full→partial freezes occur, the per-CPU chain never drains, the emptied
+leak slab stays frozen on the CPU partial list and is not discarded to the buddy — the reclaim
+send never gets the page (`page watch hits=0`, app-uid delivery probe `landed/foreign`). Controlled
+fresh-boot A/B on diting with the current binary and `GHOSTLOCK_LAB_PAGE_WATCH=1`: product defaults
+→ hits=0; `MM_PARTIALS=16` alone → hits=2 and probe `delivered`; `PREPARE_SLABS=32` alone or the
+12/11 anchors alone → hits=0; `MM_PARTIALS=16` with W1, the exact app-resolved profile,
+`collisions=8`, and the app uid (`run-as`) → delivered (app uid with product defaults →
+`landed/foreign`). The default is raised to 16 (17 freezes > 13 on 5.10 and > 2 slabs on
+6.1/6.6); the lab lever remains for measurements. The 12/11 anchors remain lab-only on diting;
+the 6.1/6.6 side still needs its own regression with the new default.
+
 **New downstream failure when delivery lands — root-caused 2026-12-04.** With the page delivered,
 the insert *works* (`/proc/misc` head = the fake minor, e.g. 223), but opening the carrier node
 panics with `CFI failure at misc_open+0x11c (target: <misc_target>; expected type: 0x8f07ca55)`.
@@ -865,6 +881,46 @@ without the lab lever (attempt 1 delivery miss, attempt 2: hits=2, head 223, pro
 get-enable, oracle `0x9e3779b97f4a7c15`). The lab lever
 `GHOSTLOCK_LAB_SLIDE_FROM_KALLSYMS=1` remains as a diagnostic only. The diting's slide was
 measured exact before this change; it still needs a re-run with the gate.
+
+**6.6/OnePlus handoff SIGKILL — root-caused and fixed (2026-12-17).** On the OnePlus 13T
+(6.6.66) app UMH runs ended `state=failed`, `native exited code=137` 0.4–0.6 s after the root
+script logged `HANDOFF-SUMMARY handoff=ok` and `enforcing restore`: **3/6 fresh boots** in the
+baseline series (`umh-op13-series-b4`, runs 3–5). The device logcat names the killer:
+`ksud late-load` finishes with `am force-stop` + `am start` on the manager package
+(`com.resukisu.resukisu`); that foreground start backgrounds the Sesame activity, and
+ActivityManager's phantom-process trimmer then logs `Killing PhantomProcessRecord
+{pid:...:libghostlock.so/u0a374}: Trimming phantom processes` for the main native and all ~200
+parked `prepare_ctx` children. The trim fires ~0.3 s after the manager start; successful runs happen
+when the native's handoff probe exits first. Fix in `src/core/handoff/handoff.sh`: when
+`late-load --help` advertises `--package-name`, the invocation passes
+`--package-name gl.ghostlock.no-manager` so ksud's restart targets a non-existent package
+(`ActivityTaskManager ... result code=-92`, no foreground switch), and the real manager process is
+stopped directly with `kill -9` (the root script's domain cannot reach the activity service:
+`am force-stop` answers `Can't find service: activity`, rc=20) so the next user launch is fresh.
+When `--package-name` is absent the old invocation is kept; host `handoff_test.sh` case 10 covers
+the new flag.
+
+**Phantom count — the deeper cause and fix (2026-12-17).** The manager foreground switch was one
+trigger of the trimmer; the trimmer is scheduled whenever ActivityManager discovers >32 phantom
+processes, and the native's page preparation left **the `prepare_ctx` children alive** (200 on
+the OnePlus, 272 on diting) after killing the spray/pre/post children. With the manager fix alone, `umh-op13-series-b5` was 5/6:
+run 5 reached a slow KernelSnitch retry (scan passes at +35 s/+73 s) and the periodic trim killed
+the native at +74.7 s before handoff (`Killing PhantomProcessRecord {pid:13038:...:libghostlock.so}`;
+no manager launch in that run). `util.cpp` now kills each `prepare_ctx` child immediately after
+its `/proc/<pid>/mem` fd is opened (same as pre/post/spray) and zeroes the pid; the memfd's
+`mmgrab` pins the mm_struct, so the slab occupancy is unchanged while the app has only its main
+native process as a phantom (<32). The log line is now `[spray] prepare mm fds held`.
+
+Device gate: `umh-op13-series-b6` (both fixes) **5/6** completed and **zero** phantom-process
+kills in logcat; diting and POCO smoke runs were 1/1 each. The one b6 failure (run 4) is the
+pre-existing slow-leak class, not a trimmer kill: the first prepare's KernelSnitch scan took
+250 s on an all-miss scan (`mm_struct leaked=0xffffffffffffffff`; the profile carries
+`kernel.heap.collisions = 4`, and §5.4's "Carry collisions=10" is not applied), exceeded
+`execution.heap.prepare_timeout_ms = 240000` (`prepare_kernel_page timeout after 1 attempts`);
+the stage's retry prepared a page in 3.9 s but the delivery probe landed foreign and the app's
+300 s `runProcess` timeout ended the run (`native exited code=-1`). This class was already
+seen as slow successes (`attempt1` 160 s -> `attempt2` 4 s); the fix is the plan's existing
+collisions=10 recommendation, not a phantom-process change.
 
 ### 5.3 Wrong or superseded — see §11
 
@@ -1008,8 +1064,10 @@ system-wide hot probe on the exploit run (known to reset the box).
    production `handoff_probe_run()` reported `ready=1 enforce_ok=1 handoff_ok=1` (evidence:
    `external/port/umh-handoff-wiring-qemu-2026-12-16/`).
 8. **Restore** — `misc_list.next` back to the real node **through the engine** (not a second
-   route write), restore the host tail and `func`, close the carrier fds, keep the reclaim socket
-   until then, leave the parked child.
+   route write), restore the host tail and `func`, clear the carrier fops `release` slot
+   (`C.get`/`C.minor` at fops+0x80 on 5.10, written by get-enable to `debugfs_u64_get`; leaving
+   it non-NULL made `__fput` call it as `->release` and panic under kCFI on diting, 2026-12-16),
+   close the carrier fds, keep the reclaim socket until then, leave the parked child.
 
 The older `src/core/session/umh_stage.{h,cpp}` (page plan + workqueue walk) is superseded as a
 design but kept as the encoder reference; do not delete it without the operator. The

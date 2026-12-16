@@ -76,7 +76,11 @@ late-load)
             echo "ksud: unrecognized subcommand" >&2
             exit 1
         fi
-        echo "Usage: ksud late-load --kmi <kmi> --allow-shell"
+        if [ "${HARNESS_KSU_PKG:-}" = 1 ]; then
+            echo "Usage: ksud late-load --kmi <kmi> --allow-shell --package-name <pkg>"
+        else
+            echo "Usage: ksud late-load --kmi <kmi> --allow-shell"
+        fi
         exit 0
         ;;
     esac
@@ -104,6 +108,7 @@ export HARNESS_MAGISKD=""
 export HARNESS_MAGISK_OK=""
 export HARNESS_KSU_KMI="android12-5.10"
 export HARNESS_KSU_NO_INTERFACE=""
+export HARNESS_KSU_PKG=""
 
 # 1. Magisk first and ready: one attempt, no ksud invocation.
 rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
@@ -194,6 +199,20 @@ run_case no_interface 1 \
 check_contains "$OUTPUT" "KernelSU late-load interface missing"
 grep -q 'late-load --kmi' "$HARNESS_KSU_ARGS" && fail "no_interface: late-load --kmi was invoked"
 HARNESS_KSU_NO_INTERFACE=""
+
+# 10. ksud supports --package-name: the manager restart is redirected away
+#     from the caller's foreground (non-existent package) and the real
+#     manager is stopped directly without launching its activity.
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+HARNESS_MAGISKD= HARNESS_MAGISK_OK= HARNESS_KSU_PKG=1
+run_case ksu_no_manager 1 \
+    "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+[ "$RC" -eq 0 ] || fail "ksu_no_manager: exit $RC"
+check_contains "$HARNESS_KSU_ARGS" \
+    "late-load --kmi android12-5.10 --allow-shell --package-name gl.ghostlock.no-manager"
+check_contains "$WORK/ksu_no_manager/core.log" \
+    "manager stop: pkg=com.resukisu.resukisu"
+HARNESS_KSU_PKG=""
 
 if [ "$FAILED" -eq 0 ]; then
     echo "handoff_test: all cases passed"

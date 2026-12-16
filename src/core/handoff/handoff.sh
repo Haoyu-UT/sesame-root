@@ -213,6 +213,7 @@ handoff_ksu() {
   hk_help_rc=$?
   case "$hk_help" in *--kmi*) hk_if_kmi=1 ;; *) hk_if_kmi=0 ;; esac
   case "$hk_help" in *--allow-shell*) hk_if_shell=1 ;; *) hk_if_shell=0 ;; esac
+  case "$hk_help" in *--package-name*) hk_if_pkg=1 ;; *) hk_if_pkg=0 ;; esac
   if [ "$hk_help_rc" -ne 0 ] || [ "$hk_if_kmi" -ne 1 ] || [ "$hk_if_shell" -ne 1 ]; then
     handoff_log "[!] late-load interface missing: rc=$hk_help_rc kmi=$hk_if_kmi allow-shell=$hk_if_shell source=$hk_src"
     handoff_say "[!] KernelSU late-load interface missing"
@@ -234,7 +235,21 @@ handoff_ksu() {
   esac
   handoff_log "[*] late-load kmi=$hk_kmi source=$hk_run"
   chmod 755 "$hk_run" 2>/dev/null
-  "$hk_run" late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
+  # ksud late-load finishes by `am force-stop` + `am start` on the manager
+  # package. That foreground start backgrounds the calling app; while the app
+  # is backgrounded, Android's phantom-process trimmer kills the native (an
+  # untracked child) and every parked spray child -- measured on the OnePlus
+  # 13T 6.6: the trim fires ~0.3 s after the manager start and the native
+  # dies with code=137 after handoff. When the CLI supports --package-name,
+  # point its restart at a non-existent package (no activity launch, the app
+  # stays foreground) and stop the real manager separately without starting
+  # it, so the user's next launch is fresh.
+  hk_pkg_skip='gl.ghostlock.no-manager'
+  if [ "$hk_if_pkg" -eq 1 ]; then
+    "$hk_run" late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
+  else
+    "$hk_run" late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
+  fi
   hk_rc=$?
   handoff_log "[*] late-load exit=$hk_rc"
   if ! ksu_wait 20; then
@@ -244,7 +259,11 @@ handoff_ksu() {
     handoff_log '[*] late-load did not load; retrying via the /system/bin/lmkd bind mount'
     umount -l /system/bin/lmkd 2>/dev/null
     if [ -e /system/bin/lmkd ] && mount --bind "$hk_run" /system/bin/lmkd 2>>"${LOG:-/dev/null}"; then
-      /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
+      if [ "$hk_if_pkg" -eq 1 ]; then
+        /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
+      else
+        /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
+      fi
       handoff_log "[*] mounted late-load exit=$?"
       umount -l /system/bin/lmkd 2>/dev/null
     else
@@ -252,6 +271,25 @@ handoff_ksu() {
     fi
   fi
   if ksu_wait 50; then
+    if [ "$hk_if_pkg" -eq 1 ] && [ -n "${hp_pkg:-}" ]; then
+      case "$hp_pkg" in
+        *[!A-Za-z0-9_.]*) ;;
+        *)
+          # The root script's domain cannot reach the activity service (`am`
+          # answers "Can't find service: activity"), so stop the old manager
+          # process directly; without its activity start it does not steal the
+          # foreground and the next user launch is fresh.
+          hp_mpid=$(pidof "$hp_pkg" 2>/dev/null | head -n 1)
+          if [ -n "$hp_mpid" ]; then
+            kill -9 "$hp_mpid" 2>/dev/null
+            hp_mrc=$?
+            handoff_log "[*] manager stop: pkg=$hp_pkg pid=$hp_mpid rc=$hp_mrc"
+          else
+            handoff_log "[*] manager stop: pkg=$hp_pkg pid=none"
+          fi
+          ;;
+      esac
+    fi
     handoff_say "[+] KernelSU module loaded"
     hk_out=0
   else

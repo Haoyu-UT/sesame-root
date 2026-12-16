@@ -1160,6 +1160,16 @@ namespace ghostlock::support {
         for (size_t i = 0; i < spray_ctx.childs.size(); i++) {
             kill_child(spray_ctx.childs[i]);
         }
+        /* Keep the prepare pool's mm_structs (each /proc/<pid>/mem fd holds
+         * mmgrab) but reap the 200 helper tasks now. Leaving them alive made
+         * the app exceed Android's 32-phantom-process limit; the periodic
+         * trimmer then SIGKILLed the native mid-run on OnePlus 6.6 (the
+         * spray/pre/post tasks are already killed above for the same reason).
+         * kill_child(0) is a no-op, so the cleanup loops stay safe. */
+        for (size_t i = 0; i < prepare_ctx.childs.size(); i++) {
+            kill_child(prepare_ctx.childs[i]);
+            prepare_ctx.childs[i] = 0;
+        }
         pr_info("[spray] finding futex collisions... +%lldms\n",
                 ms_since(&t_spray));
         {
@@ -1858,15 +1868,7 @@ namespace ghostlock::support {
         snitch.reset();
         pr_info("[spray] snitch context released +%lldms\n", ms_since(&t_spray));
 
-        /* The 272 object-layer spray children are deliberately left parked
-         * here. Killing and reaping them in one burst right after the payload
-         * is sent is where every post-payload death landed (the periodic
-         * lines showed the loop progressing to child ~128/272 and then the box
-         * gone). They are pause() loops pinned to the main CPU with
-         * PR_SET_PDEATHSIG=SIGKILL, so they hold no state the write needs and
-         * they die with this process at the latest. Reap them in the
-         * background instead of in the critical window. */
-        pr_info("[spray] prepare children left parked (%zu; spray=%zu) +%lldms\n",
+        pr_info("[spray] prepare mm fds held (%zu; spray=%zu) +%lldms\n",
                 prepare_ctx.childs.size(), spray_ctx.childs.size(),
                 ms_since(&t_spray));
 
