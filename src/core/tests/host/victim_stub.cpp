@@ -52,4 +52,15 @@ namespace ghostlock::session::victim {
         }
         return result;
     }
+
+    int32_t read_sig_enforce_state(void) {
+        host::script().record("sig_enforce_state");
+        return host::script().sig_enforce_state;
+    }
+
+    int32_t verify_sig_enforce_stage(void *context) {
+        (void) context;
+        host::script().record("verify_sig_enforce");
+        return host::script().next_sig_enforce();
+    }
 } // namespace ghostlock::session::victim

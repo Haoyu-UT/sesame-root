@@ -729,7 +729,7 @@ internal class AndroidProfileConfigController(
          * that does not name it is refused by PerDevicePhys. */
         if (!ProfileResolver.isCleanedShape(document)) {
             throw IllegalArgumentException(
-                "the profile is not the cleaned v3 layout; regenerate it with this build",
+                "the profile is not the cleaned v4 layout; regenerate it with this build",
             )
         }
         val cleaned = document.asValueMap()

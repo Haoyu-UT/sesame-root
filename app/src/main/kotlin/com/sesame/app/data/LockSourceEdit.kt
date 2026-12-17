@@ -5,7 +5,7 @@ package com.sesame.app.data
  * reclaimed payload page. This is the user's "page" choice at profile
  * generation; the rest of the document is unchanged.
  *
- * The document is the cleaned v3 shape: the anchor is `ghostlock.anchor`, so
+ * The document is the cleaned v4 shape: the anchor is `ghostlock.anchor`, so
  * the page choice sets it to null. (The pre-v3 `route`/`fallback` branch triples
  * no longer exist.)
  */
@@ -31,7 +31,7 @@ internal fun materializeDocumentStride(documentText: String, value: Long): Strin
         if (heap != null) {
             heap["stride"] = value
         } else {
-            /* The v3 document always has `heap`; this is the labelled fallback
+            /* The v4 document always has `heap`; this is the labelled fallback
              * for a hand-edited text, not the generated shape. */
             kernel["heap"] = valueMapOf("stride" to value, "collisions" to null)
         }

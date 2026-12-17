@@ -294,7 +294,7 @@ pub struct Provenance<'a> {
     pub layouts: &'a LayoutFacts,
 }
 
-/// Builds the fact table for a `--format conf` profile. It mirrors the v3
+/// Builds the fact table for a `--format conf` profile. It mirrors the v4
 /// document's key paths; it never changes them.
 pub fn explain_conf(
     input: &ConfInputs<'_>,
@@ -575,7 +575,7 @@ fn ref_slot(index: usize, ref_count: Option<u32>) -> Option<&'static str> {
     }
 }
 
-/// The v3 document path of one credential fact; `None` when the fact has no
+/// The v4 document path of one credential fact; `None` when the fact has no
 /// document key (a ref slot the image's layout does not carry).
 fn cred_fact_path(key: &str, ref_count: Option<u32>) -> Option<String> {
     match key {
@@ -614,7 +614,7 @@ fn carrier_name(route: &str, geometry: &[(&'static str, i64)]) -> &'static str {
     }
 }
 
-/// The v3 document path of one route-geometry fact.
+/// The v4 document path of one route-geometry fact.
 fn route_fact_path(route: &str, carrier: &str, key: &str) -> String {
     match key {
         "lock_anchor_image" => "ghostlock.anchor.image".to_string(),

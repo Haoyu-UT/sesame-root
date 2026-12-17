@@ -496,7 +496,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     add(deviceKey)
                 }
                 /* --format conf: the extractor output is already the flattened
-                 * v3 document (no includes, credential template inlined), so
+                 * v4 document (no includes, credential template inlined), so
                  * no conversion is needed. */
                 /* --anchor: the diting 5.10 line gets its lock-anchor triple
                  * derived from the image; other families warn and ignore it. */
@@ -593,7 +593,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 .filter { (it["release"] as? String).orEmpty().isNotEmpty() }
             if (filtered.isEmpty()) return ParseResult.AlreadyPresent
             val releases = freshReleases(filtered)
-            /* The document is the cleaned v3 tree: the pair lives in the
+            /* The document is the cleaned v4 tree: the pair lives in the
              * running device's `devices.<id>.phys` entry, and the anchor is
              * `ghostlock.anchor`. The presence checks read those, not the
              * retired top-level spellings. */
@@ -1019,7 +1019,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             }
             writeSidecar("timer-profile.json", document.toByteArray(StandardCharsets.UTF_8))
             /* The run log carries both: the exact runtime document the tool
-             * consumed, and the resolved v3 document (every route block and the
+             * consumed, and the resolved v4 document (every route block and the
              * provenance). */
             runCatching { profileController.renderResolvedForDebug(release) }
                 .getOrNull()

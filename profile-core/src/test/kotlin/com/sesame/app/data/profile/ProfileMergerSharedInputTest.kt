@@ -22,7 +22,7 @@ class ProfileMergerSharedInputTest {
     )
 
     private fun profile(release: String, routeWaitMs: Long?): ValueMap = valueMapOf(
-        "schema_version" to 3L,
+        "schema_version" to 4L,
         "release" to release,
         "devices" to null,
         "kernel" to valueMapOf(

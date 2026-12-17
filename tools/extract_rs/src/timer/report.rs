@@ -447,7 +447,7 @@ fn require_fake(analysis: &Analysis) -> Result<()> {
 }
 
 /// The cleaned facts the timer engine owns. This is the document fragment the
-/// app and the store merge into the v3 document — never a second profile
+/// app and the store merge into the v4 document — never a second profile
 /// spelling: `kernel.symbols` (the five the timer tool needs),
 /// `kernel.struct.cred` (the security sid and the reference offsets) and the
 /// `timer` block, all image-relative.

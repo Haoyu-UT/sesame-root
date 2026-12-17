@@ -181,10 +181,10 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
     {
         const struct gl_json_value *schema = get(root, "schema_version");
 
-        if (is_null(schema) || gl_json_u64(schema, &value) != 0 || value != 3)
+        if (is_null(schema) || gl_json_u64(schema, &value) != 0 || value != 4)
         {
             fail(err, errlen,
-                 "profile: schema_version must be 3 (this build reads the v3 "
+                 "profile: schema_version must be 4 (this build reads the v4 "
                  "layout only)");
             goto done;
         }

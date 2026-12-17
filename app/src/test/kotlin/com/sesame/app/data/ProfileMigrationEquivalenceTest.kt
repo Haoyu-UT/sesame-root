@@ -16,9 +16,9 @@ import org.robolectric.annotation.Config
 
 /**
  * Every bundled profile must survive the external-document path unchanged: the
- * asset exactly as it ships (schema 3) and the same document through an
+ * asset exactly as it ships (schema 4) and the same document through an
  * external selection must resolve to the same values and the same native
- * bytes. Schema v3 is the only accepted format — the v1/v2 and unversioned
+ * bytes. Schema v4 is the only accepted format — the v1/v2 and unversioned
  * documents are refused by the resolver, so there is no older leg to check.
  *
  * `tools/ship_golden_profiles.py --check` owns the store-to-bundle coverage

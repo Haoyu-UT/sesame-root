@@ -1,5 +1,5 @@
 /* Host test for the shared JSON tree and the ghostlock document mapper. The
- * document below is the v3 shape the app renders; the refusals are the ones
+ * document below is the v4 shape the app renders; the refusals are the ones
  * the parser and the mapper must produce before any attack code runs. */
 #include "profile/json_profile.h"
 
@@ -13,7 +13,7 @@
 
 namespace {
     const char *kDocument = R"JSON({
-  "schema_version": 3,
+  "schema_version": 4,
   "release": "6.1.138-android14-11-g44bda9e8f6e9-ab13792638",
   "mode": "ghostlock",
   "safe_mode": true,
@@ -37,7 +37,8 @@ namespace {
       "root_user": "0x2001000",
       "init_user_ns": "0x2000000",
       "init_ucounts": "0x2003000",
-      "init_groups": "0x2002000"
+      "init_groups": "0x2002000",
+      "sig_enforce": "0x245dc60"
     },
     "struct": {
       "task": {
@@ -243,9 +244,33 @@ int32_t main(void) {
         decoded.offsets.selinux_enforcing != 0x222a000 ||
         decoded.offsets.slide_nfulnl_logger != 0x1fe2000 ||
         decoded.offsets.slide_loggers_0_1 != 0x1fe1000 ||
-        decoded.offsets.slide_boot_id != 0x22cc000) {
+        decoded.offsets.slide_boot_id != 0x22cc000 ||
+        decoded.offsets.sig_enforce != 0x245dc60) {
         std::fprintf(stderr, "symbol decode wrong\n");
         return 1;
+    }
+    {
+        /* Optional key: absent/null is valid and decodes as 0; a non-address
+         * value is refused. */
+        std::string absent(kDocument);
+        if (!replace_all(&absent, ",\n      \"sig_enforce\": \"0x245dc60\"", "")) {
+            std::fprintf(stderr, "the sig_enforce removal did not apply\n");
+            return 1;
+        }
+        profile::kernel_offsets without = {};
+        char rel[128] = {};
+        if (parse(absent, &without, rel, sizeof(rel)) != 0 ||
+            without.offsets.sig_enforce != 0) {
+            std::fprintf(stderr, "the absent sig_enforce document did not decode\n");
+            return 1;
+        }
+        std::string bad(kDocument);
+        if (!replace_all(&bad, "\"sig_enforce\": \"0x245dc60\"",
+                         "\"sig_enforce\": \"not-an-address\"")) {
+            std::fprintf(stderr, "the sig_enforce mutation did not apply\n");
+            return 1;
+        }
+        if (!expect_refusal(bad, "malformed sig_enforce")) return 1;
     }
     if (!decoded.misc.mm_struct_sz || *decoded.misc.mm_struct_sz != 1024 ||
         !decoded.misc.kernelsnitch_collisions ||
@@ -544,7 +569,7 @@ int32_t main(void) {
         if (!replace_all(&duplicate, "\"release\": \"",
                          "\"release\": \"dup\", \"release\": \"") ||
             !replace_all(&unknown, "\"heap\": {", "\"bogus\": 1, \"heap\": {") ||
-            !replace_all(&schema, "\"schema_version\": 3",
+            !replace_all(&schema, "\"schema_version\": 4",
                          "\"schema_version\": 2") ||
             !replace_all(&no_syscall, "\"syscall\": \"select_stack\"",
                          "\"syscall\": null") ||

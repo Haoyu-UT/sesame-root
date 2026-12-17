@@ -1,4 +1,4 @@
-# Kernel Profile 结构文档（schema v3）
+# Kernel Profile 结构文档（schema v4）
 
 一份文档描述一个内核镜像：每台设备的物理地址对、引擎要读的内核结构与符号、
 GhostLock 引擎的 syscall 目录，以及定时器引擎的块。到处都用同一形状——
@@ -26,7 +26,7 @@ HOCON。JSON 是合法 HOCON，所有工具也都能输出纯 JSON。注释（`#
 
 ```
 boot.img ──ghostlock-extract──> options-<release>.json（store：分析信封
-                               + v3 `document`）
+                               + v4 `document`）
                                    │
                     timer-extract ─┘ 合并定时器片段
                                    │
@@ -49,7 +49,7 @@ boot.img ──ghostlock-extract──> options-<release>.json（store：分析�
 ## 2. 顶层
 
 ```hocon
-schema_version = 3
+schema_version = 4
 release = "5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284"
 
 devices = null            # 或 devices { <codename> { phys { load = "0x…", offset = "0x…" } } }
@@ -59,7 +59,7 @@ timer = null              # 定时器引擎；镜像没有定时器块时写 nul
 ```
 
 - `release` 与设备 `uname -r` 逐字一致。app 拒绝 release 与运行内核不符的文档。
-- `schema_version` 固定为 `3`。v1/v2 文档被拒绝，不做升级。
+- `schema_version` 固定为 `4`。v1/v2/v3 文档被拒绝，不做升级。
 - `devices` 是 `null` 或**文档支持的所有身份**的 map。map 中没有当前设备即拒绝
   （fail-closed），没有中性回退。当前设备的条目提供 `phys.load` / `phys.offset`
   （物理加载地址与 DRAM 基址）。
@@ -98,7 +98,7 @@ kernel {
 `image_base` 是镜像的链接基址（`_text`）。每个符号都是镜像相对偏移，带引号十六进制；
 native 加上运行期 KASLR 滑移。
 
-十五个键固定：
+十六个必填键固定：
 
 | 键 | 含义 | 来源 |
 |---|---|---|
@@ -107,8 +107,13 @@ native 加上运行期 KASLR 滑移。
 | `nf_logger`、`loggers_0_1` | netfilter logger 锚点（滑移校验） | 主提取器 |
 | `boot_id` | boot-id 字 | 主提取器 |
 | `panic_on_warn`、`root_user`、`init_user_ns`、`init_ucounts`、`init_groups` | 定时器引擎的符号组 | 定时器分析器 |
+| `sig_enforce` | 模块签名强制开关；sysfs 报告强制时，W1s 阶段用 8 字节零写入清除它（符号缺失或不安全时为 `null`） | 主提取器 |
 
 没有 ucounts 的内核（5.x）`init_ucounts` 为 `null`。
+`sig_enforce` 必须出现：提取器只在符号存在且 kallsyms 中下一个符号距它至少
+8 字节时输出偏移（叶子写入一次写 8 字节），否则写 `null`
+（`CONFIG_MODULE_SIG_PROTECT` 会编译掉该符号；手填 profile 在未推导前写 `null`）。
+值为 `null`，或 `/sys/module/module/parameters/sig_enforce` 读出 `N` 时 native 跳过 W1s。
 
 ### 3.2 `struct.task`（15 个偏移）
 
@@ -285,7 +290,7 @@ timer {
 ## 8. Store 与工具
 
 - `external/test-kernels/<release>/options-<release>.json`——提取器的分析信封
-  （schema 3）：cleaned `document`（每个设备对都在
+  （schema 4）：cleaned `document`（每个设备对都在
   `devices.<codename>.phys`）、镜像级的 `routes`、`pipelines`、
   `pipeline_facts`、`pipeline_order`、`image_base`，以及 `device_analysis[]`
   （按 codename：设备对的 `phys_source`、锚点 `candidates` 与路由 `plans`；

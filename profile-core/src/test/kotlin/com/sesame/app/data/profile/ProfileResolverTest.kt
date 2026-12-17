@@ -45,7 +45,7 @@ class ProfileResolverTest {
         "loggers_0_1" to "0x1fe1000", "boot_id" to "0x22cc000",
         "panic_on_warn" to "0x1fd0000", "root_user" to "0x2001000",
         "init_user_ns" to "0x2000000", "init_ucounts" to "0x2003000",
-        "init_groups" to "0x2002000",
+        "init_groups" to "0x2002000", "sig_enforce" to "0x245dc60",
     )
 
     private fun kernel() = valueMapOf(
@@ -147,7 +147,7 @@ class ProfileResolverTest {
     )
 
     private fun document(): ValueMap = valueMapOf(
-        "schema_version" to 3L,
+        "schema_version" to 4L,
         "release" to release,
         "devices" to valueMapOf(
             "duchamp" to valueMapOf(
@@ -168,6 +168,22 @@ class ProfileResolverTest {
     @Test
     fun `a complete document validates cleanly`() {
         assertEquals(emptyList<String>(), errorsOf(document()).map { it.toString() })
+    }
+
+    @Test
+    fun `sig_enforce is a required symbol address or null`() {
+        val nullValue = document()
+        ((nullValue["kernel"] as ValueMap)["symbols"] as ValueMap)["sig_enforce"] = null
+        assertEquals(emptyList<String>(), errorsOf(nullValue).map { it.toString() })
+
+        val missing = document()
+        ((missing["kernel"] as ValueMap)["symbols"] as ValueMap).remove("sig_enforce")
+        assertTrue(pathErrors(missing, "kernel.symbols.sig_enforce").map { it.message }
+            .contains("missing"))
+
+        val bad = document()
+        ((bad["kernel"] as ValueMap)["symbols"] as ValueMap)["sig_enforce"] = "oops"
+        assertTrue(pathErrors(bad, "kernel.symbols.sig_enforce").isNotEmpty())
     }
 
     @Test
@@ -353,7 +369,7 @@ class ProfileResolverTest {
     @Test
     fun `a module-only document validates and derives the module chain`() {
         val moduleOnly = valueMapOf(
-            "schema_version" to 3L,
+            "schema_version" to 4L,
             "release" to "5.4.233-qgki-gbb70cde46897",
             "devices" to null,
             "kernel" to valueMapOf(
@@ -387,7 +403,7 @@ class ProfileResolverTest {
     @Test
     fun `a module asset must name the document's kernel line`() {
         fun moduleOnly(asset: String): ValueMap = valueMapOf(
-            "schema_version" to 3L,
+            "schema_version" to 4L,
             "release" to "5.4.233-qgki-gbb70cde46897",
             "devices" to null,
             "kernel" to valueMapOf(

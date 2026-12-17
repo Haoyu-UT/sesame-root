@@ -10,7 +10,7 @@
 
 namespace {
     const char *kDocument = R"JSON({
-  "schema_version": 3,
+  "schema_version": 4,
   "release": "6.1.138-android14-11-g44bda9e8f6e9-ab13792638",
   "kernel": {
     "image_base": "0xffffffc008000000",

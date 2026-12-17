@@ -14,6 +14,7 @@
 #include "common.h"
 #include "support/status.hpp"
 
+#include <array>
 #include <cstdint>
 
 namespace ghostlock::attack {
@@ -38,6 +39,14 @@ namespace ghostlock::attack {
     void write_root_script(void);
 
     uintptr_t perf_find_task(void);
+
+    struct PerfProbe {
+        uintptr_t task = 0;
+        std::array<uint64_t, 256> ips{};
+        int32_t ip_count = 0;
+    };
+
+    PerfProbe perf_probe(void);
 
     void timer_reset(void);
 

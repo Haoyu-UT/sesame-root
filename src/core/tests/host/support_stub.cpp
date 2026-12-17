@@ -36,4 +36,19 @@ namespace ghostlock::support {
         (void) request;
         return 1;
     }
+
+    /* Carrier/page-route switches: no-ops in the host data-flow harness. */
+    void lab_arm_skip_disarm(bool on) { (void) on; }
+    void arm_carrier_page(const CarrierPagePlan &plan) { (void) plan; }
+    void disarm_carrier_page() {}
+    bool carrier_page_armed() { return false; }
+    void arm_page_route() {}
+    void disarm_page_route() {}
+    bool page_route_forced() { return false; }
+    void arm_prepared_page() {}
+    void disarm_prepared_page() {}
+    bool prepared_page_armed() { return false; }
+    void arm_parked_walk() {}
+    void disarm_parked_walk() {}
+    bool parked_walk_armed() { return false; }
 } // namespace ghostlock::support

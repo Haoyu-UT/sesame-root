@@ -15,7 +15,7 @@
 | 路径 | 填写 |
 |---|---|
 | `image_base` | 镜像链接基址（`_text`） |
-| `symbols.*` | 15 个键；镜像相对带引号十六进制；无 ucounts 的内核 `init_ucounts` 为 `null` |
+| `symbols.*` | 16 个必填键；镜像相对带引号十六进制；`sig_enforce` 在符号缺失/不安全时为 `null`；无 ucounts 的内核 `init_ucounts` 为 `null` |
 | `struct.task.*` | 15 个 `task_struct` 字段偏移（十进制） |
 | `struct.cred.copy_size` / `usage.*` / `uid` / `security` / `security_sid` | W2 凭据拷贝 |
 | `struct.cred.caps.offset/count/mask` | 五个 `kernel_cap_t` 字 |

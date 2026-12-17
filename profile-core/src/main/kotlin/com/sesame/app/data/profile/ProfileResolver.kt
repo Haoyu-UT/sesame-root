@@ -11,9 +11,9 @@ package com.sesame.app.data.profile
  */
 object ProfileResolver {
     /** The one accepted document schema. */
-    const val ProfileSchemaVersion = 3
+    const val ProfileSchemaVersion = 4
 
-    /** The one refusal sentence for a non-v3 document (import and run paths). */
+    /** The one refusal sentence for a non-v4 document (import and run paths). */
     fun schemaErrorMessage(schema: Int?): String =
         "unsupported profile schema ${schema ?: "absent"}; " +
             "this build reads schema $ProfileSchemaVersion"
@@ -40,7 +40,7 @@ object ProfileResolver {
         "init_task", "init_cred", "root_task_group", "empty_zero_page",
         "selinux_state", "selinux_blob_sizes", "security_hook_heads",
         "nf_logger", "loggers_0_1", "boot_id", "panic_on_warn", "root_user",
-        "init_user_ns", "init_ucounts", "init_groups",
+        "init_user_ns", "init_ucounts", "init_groups", "sig_enforce",
     )
     private val StructKeys = listOf("task", "cred", "waiter", "rt_mutex", "selinux_state")
     private val TaskKeys = listOf(

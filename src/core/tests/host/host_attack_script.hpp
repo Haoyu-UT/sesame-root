@@ -27,10 +27,14 @@ namespace ghostlock::host {
         std::deque<int32_t> verify_w2{};
         std::deque<int32_t> verify_seccomp{};
         std::deque<int32_t> verify_leaf{};
+        std::deque<int32_t> verify_sig_enforce{};
         int32_t verify_selinux_default = 1;
         int32_t verify_w2_default = 1;
         int32_t verify_seccomp_default = 1;
         int32_t verify_leaf_default = 1;
+        int32_t verify_sig_enforce_default = 1;
+        /* `read_sig_enforce_state`: 1 enforced, 0 off/absent, -1 error. */
+        int32_t sig_enforce_state = 0;
 
         /* Probe verdicts. */
         int32_t selinux_off_initial = 0;
@@ -64,6 +68,9 @@ namespace ghostlock::host {
         int32_t next_w2() { return pop(verify_w2, verify_w2_default); }
         int32_t next_seccomp() { return pop(verify_seccomp, verify_seccomp_default); }
         int32_t next_leaf() { return pop(verify_leaf, verify_leaf_default); }
+        int32_t next_sig_enforce() {
+            return pop(verify_sig_enforce, verify_sig_enforce_default);
+        }
 
         ghostlock::Status next_route() {
             if (route_results.empty()) return route_default;

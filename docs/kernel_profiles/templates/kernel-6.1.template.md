@@ -18,7 +18,7 @@ Family notes: waiter `compact`；cred 四个引用；caps/usage 以镜像 BTF �
 | path | fill |
 |---|---|
 | `image_base` | the image link base (`_text`) |
-| `symbols.*` | 15 keys; image-relative quoted hex; `init_ucounts` is `null` without ucounts |
+| `symbols.*` | 16 required keys; image-relative quoted hex; `sig_enforce` is `null` when the symbol is absent/unsafe; `init_ucounts` is `null` without ucounts |
 | `struct.task.*` | 15 `task_struct` field offsets (decimal) |
 | `struct.cred.copy_size` / `usage.*` / `uid` / `security` / `security_sid` | the W2 credential copy |
 | `struct.cred.caps.offset/count/mask` | the five `kernel_cap_t` words |

@@ -10,7 +10,7 @@ entries without a superset, entries without a feasible route, and a
 hand-finished asset whose store entry cannot produce a complete document are
 exempt.
 
-The bundle asset is the store entry's cleaned ``document`` — the v3 profile
+The bundle asset is the store entry's cleaned ``document`` — the v4 profile
 tree the extractor rendered, with every device pair already in
 ``document.devices`` — with the store-only composition applied: the measured
 ``kernel.heap.stride`` and the timer facts the store sweep already merged.

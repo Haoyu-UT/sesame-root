@@ -77,7 +77,7 @@ struct Cli {
     /// merges the entries.
     #[arg(long)]
     device: Option<String>,
-    /// output format: text (JSON), json, or conf (the cleaned v3 profile
+    /// output format: text (JSON), json, or conf (the cleaned v4 profile
     /// document, HOCON)
     #[arg(long, value_parser = ["text", "json", "conf"], default_value = "text")]
     format: String,
@@ -1123,6 +1123,14 @@ fn run(cli: &Cli) -> Result<i32> {
         .collect();
     tolerated_missing.sort();
     for key in tolerated_missing {
+        if key == "off_sig_enforce" {
+            /* Absent or followed inside 8 bytes: the document states null
+             * (no countermeasure target), not a fake zero offset. */
+            eprintln!(
+                "info: sig_enforce symbol absent or unsafe for an 8-byte write; emitted null"
+            );
+            continue;
+        }
         symbol_offsets.insert(key.clone(), Some(0));
         eprintln!(
             "warning: {key} not found in kallsyms; emitted 0x00000000 (runtime \
@@ -1133,7 +1141,8 @@ fn run(cli: &Cli) -> Result<i32> {
     // pre-execution validation reports the gaps. Every other format keeps the
     // hard requirement.
     let candidate = cli.format == "conf";
-    match report::require_fields(&symbol_offsets, &BTreeSet::new()) {
+    let tolerated_refs: BTreeSet<&str> = tolerated.iter().map(String::as_str).collect();
+    match report::require_fields(&symbol_offsets, &tolerated_refs) {
         Ok(()) => {}
         Err(err) if candidate => eprintln!(
             "warning: {err}; writing an unverified candidate (missing fields are omitted and \

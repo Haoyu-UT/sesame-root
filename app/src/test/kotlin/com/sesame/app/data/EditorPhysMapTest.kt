@@ -15,7 +15,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
- * The editor export must keep a schema-v3 physical map: the running device's
+ * The editor export must keep a schema-v4 physical map: the running device's
  * entry takes the edited value, every other device entry survives, and a
  * load-only source (the diting `uefi` case) keeps its `null` offset.
  */
@@ -71,7 +71,7 @@ class EditorPhysMapTest {
         )
 
         val document = entry(controller.renderResolved(release) ?: error("no render"))
-        assertEquals(3, (document["schema_version"] as Number).toInt())
+        assertEquals(4, (document["schema_version"] as Number).toInt())
         assertTrue(document["devices"] is Map<*, *>)
         val (load, offset) = com.sesame.app.data.profile.ProfileResolver.physOf(
             PerDevicePhys.resolveFor(document, listOf("diting")).document,

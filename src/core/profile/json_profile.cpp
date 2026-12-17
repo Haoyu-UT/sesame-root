@@ -252,6 +252,7 @@ namespace ghostlock::json_profile {
             "security_hook_heads", "nf_logger",  "loggers_0_1",
             "boot_id",        "panic_on_warn",   "root_user",
             "init_user_ns",   "init_ucounts",    "init_groups",
+            "sig_enforce",
         };
         const char *const kStructKeys[] = {
             "task", "cred", "waiter", "rt_mutex", "selinux_state",
@@ -397,6 +398,7 @@ namespace ghostlock::json_profile {
                 {"nf_logger", &out->offsets.slide_nfulnl_logger},
                 {"loggers_0_1", &out->offsets.slide_loggers_0_1},
                 {"boot_id", &out->offsets.slide_boot_id},
+                {"sig_enforce", &out->offsets.sig_enforce},
             };
             for (const auto &entry: table) {
                 unsigned long long value = 0;
@@ -1355,9 +1357,9 @@ namespace ghostlock::json_profile {
                 break;
             }
             if (gl_json_u64(schema, &schema_version) != 0 ||
-                schema_version != 3) {
-                fail(c, "profile: schema_version must be 3 (this build reads the "
-                        "v3 layout only)");
+                schema_version != 4) {
+                fail(c, "profile: schema_version must be 4 (this build reads the "
+                        "v4 layout only)");
                 break;
             }
 
