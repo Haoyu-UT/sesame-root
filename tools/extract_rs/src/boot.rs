@@ -137,6 +137,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn android_header_cmdline_reads_the_v3_v4_field() {
+        let cmdline = b"console=tty0 sched_proxy_exec=0";
+        let mut raw = vec![0u8; 2048];
+        raw[44..44 + cmdline.len()].copy_from_slice(cmdline);
+        assert_eq!(
+            android_header_cmdline(&raw).as_deref(),
+            Some("console=tty0 sched_proxy_exec=0")
+        );
+        let empty = vec![0u8; 2048];
+        assert_eq!(android_header_cmdline(&empty), None);
+        assert_eq!(android_header_cmdline(&raw[..40]), None);
+    }
+
+    #[test]
     fn lz4_round_trip() {
         let samples: Vec<Vec<u8>> = vec![
             b"".to_vec(),
@@ -205,6 +219,23 @@ pub struct BootImage {
     pub kernel: Vec<u8>,
     pub mtk_lz4: bool,
     pub mtk_gzip: bool,
+    /// Android boot v3/v4 header `cmdline` (None for a raw Image or gzip).
+    /// The effective kernel command line is this plus the vendor_boot header
+    /// cmdline and the DTB `/chosen/bootargs`; see `proxy_exec`.
+    pub cmdline: Option<String>,
+}
+
+/// The NUL-terminated `cmdline[1536]` field of an Android boot v3/v4 header.
+fn android_header_cmdline(raw: &[u8]) -> Option<String> {
+    const CMDLINE_OFFSET: usize = 44;
+    const CMDLINE_SIZE: usize = 1536;
+    if raw.len() <= CMDLINE_OFFSET {
+        return None;
+    }
+    let field = &raw[CMDLINE_OFFSET..raw.len().min(CMDLINE_OFFSET + CMDLINE_SIZE)];
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    let text = String::from_utf8_lossy(&field[..end]).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 impl BootImage {
@@ -225,6 +256,7 @@ impl BootImage {
             kernel: raw,
             mtk_lz4: false,
             mtk_gzip: false,
+            cmdline: None,
         })
     }
 
@@ -240,6 +272,7 @@ impl BootImage {
                 "unsupported boot header version {version}"
             )));
         }
+        let cmdline = android_header_cmdline(&raw);
         let start = align(header_size, PAGE_SIZE);
         let end = start + kernel_size;
         if end > raw.len() {
@@ -252,6 +285,7 @@ impl BootImage {
                 kernel,
                 mtk_lz4: true,
                 mtk_gzip: false,
+                cmdline,
             });
         }
         if kernel.len() >= 3 && kernel[0] == 0x1f && kernel[1] == 0x8b && kernel[2] == 0x08 {
@@ -260,12 +294,14 @@ impl BootImage {
                 kernel,
                 mtk_lz4: false,
                 mtk_gzip: true,
+                cmdline,
             });
         }
         Ok(BootImage {
             kernel: kernel.to_vec(),
             mtk_lz4: false,
             mtk_gzip: false,
+            cmdline,
         })
     }
 

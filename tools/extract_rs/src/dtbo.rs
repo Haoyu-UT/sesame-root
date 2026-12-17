@@ -100,6 +100,125 @@ pub fn memory_base(blob: &[u8]) -> Result<u64> {
     }
 }
 
+/// Reads `dtbo.img` and returns every `/chosen` `bootargs` string its DTBs
+/// carry.
+pub fn chosen_bootargs_from_path(path: &Path) -> Result<Vec<String>> {
+    let size = fs::metadata(path)?.len();
+    if size > MAX_DTB_SECTION {
+        return Err(ExtractError::new(format!(
+            "{} is {size} bytes, larger than any plausible DTBO image \
+             (limit {MAX_DTB_SECTION})",
+            path.display()
+        )));
+    }
+    let data = fs::read(path)?;
+    chosen_bootargs(&data)
+}
+
+/// Extracts `/chosen` `bootargs` from a DTBO table or a plain FDT.
+pub fn chosen_bootargs(blob: &[u8]) -> Result<Vec<String>> {
+    let entries = dtb_entries(blob)?;
+    let mut out = Vec::new();
+    for entry in &entries {
+        if let Some(bootargs) = dtb_chosen_bootargs(entry.data)? {
+            if !out.contains(&bootargs) {
+                out.push(bootargs);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The `/chosen` node's `bootargs` property in one FDT, if it has one.
+pub fn dtb_chosen_bootargs(dtb: &[u8]) -> Result<Option<String>> {
+    let header = FdtHeader::parse(dtb)?;
+    let struct_end = header.off_struct + header.size_struct;
+    let strings_end = header.off_strings + header.size_strings;
+
+    struct Node {
+        name: String,
+        depth: usize,
+    }
+
+    let mut stack: Vec<Node> = Vec::new();
+    let mut bootargs = None;
+    let mut pos = header.off_struct;
+    let mut terminated = false;
+    while pos + 4 <= struct_end {
+        let token = rd_be_u32(dtb, pos)?;
+        match token {
+            FDT_BEGIN_NODE => {
+                let name_start = pos + 4;
+                let nul = dtb[name_start..struct_end]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .map(|i| name_start + i)
+                    .ok_or_else(|| ExtractError::new("unterminated FDT node name"))?;
+                let name = std::str::from_utf8(&dtb[name_start..nul])
+                    .map_err(|_| ExtractError::new("non-ascii FDT node name"))?
+                    .to_string();
+                let depth = stack.len();
+                stack.push(Node { name, depth });
+                pos = align4(nul + 1);
+            }
+            FDT_END_NODE => {
+                if stack.pop().is_none() {
+                    return Err(ExtractError::new("FDT end-node without a node"));
+                }
+                pos += 4;
+            }
+            FDT_PROP => {
+                let size = rd_be_u32(dtb, pos + 4)? as usize;
+                let name_off = rd_be_u32(dtb, pos + 8)? as usize;
+                let value_start = pos + 12;
+                let value_end = value_start
+                    .checked_add(size)
+                    .filter(|end| *end <= struct_end)
+                    .ok_or_else(|| ExtractError::new("FDT property runs past the struct block"))?;
+                let name_pos = header.off_strings + name_off;
+                if name_off >= header.size_strings || name_pos >= strings_end {
+                    return Err(ExtractError::new(
+                        "FDT property name is outside the strings block",
+                    ));
+                }
+                let name_end = dtb[name_pos..strings_end]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .map(|i| name_pos + i)
+                    .ok_or_else(|| ExtractError::new("unterminated FDT property name"))?;
+                let name = std::str::from_utf8(&dtb[name_pos..name_end])
+                    .map_err(|_| ExtractError::new("non-ascii FDT property name"))?;
+                let in_chosen = stack
+                    .last()
+                    .is_some_and(|node| node.depth == 1 && node.name == "chosen");
+                if in_chosen && name == "bootargs" {
+                    let raw = &dtb[value_start..value_end];
+                    let raw = raw.strip_suffix(b"\0").unwrap_or(raw);
+                    let text = String::from_utf8_lossy(raw).trim().to_string();
+                    if !text.is_empty() {
+                        bootargs = Some(text);
+                    }
+                }
+                pos = align4(value_end);
+            }
+            FDT_NOP => pos += 4,
+            FDT_END => {
+                terminated = true;
+                break;
+            }
+            other => {
+                return Err(ExtractError::new(format!(
+                    "unknown FDT token 0x{other:08x} at offset {pos}"
+                )));
+            }
+        }
+    }
+    if !terminated {
+        return Err(ExtractError::new("truncated FDT: no end token"));
+    }
+    Ok(bootargs)
+}
+
 /// Splits a DTBO image (or a vendor_boot dtb section) into its DTBs.
 pub fn dtb_entries(blob: &[u8]) -> Result<Vec<DtbEntry<'_>>> {
     match rd_be_u32(blob, 0)? {
@@ -424,6 +543,19 @@ pub(crate) mod testutil {
         builder.finish()
     }
 
+    /// Builds an FDT with a root node and a `/chosen` `bootargs` property.
+    pub(crate) fn build_fdt_with_bootargs(bootargs: &str) -> Vec<u8> {
+        let mut builder = FdtBuilder::default();
+        builder.begin("");
+        builder.begin("chosen");
+        let mut value = bootargs.as_bytes().to_vec();
+        value.push(0);
+        builder.prop("bootargs", &value);
+        builder.end();
+        builder.end();
+        builder.finish()
+    }
+
     /// Wraps DTBs in the Android DTBO table format (`dtbo.img` / vendor_boot).
     pub(crate) fn build_dtbo(dtbs: &[Vec<u8>]) -> Vec<u8> {
         const HEADER: usize = 32;
@@ -534,7 +666,9 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
-    use super::testutil::{MEMORY_BASE, MEMORY_SIZE, build_dtbo, build_fdt};
+    use super::testutil::{
+        MEMORY_BASE, MEMORY_SIZE, build_dtbo, build_fdt, build_fdt_with_bootargs,
+    };
     use super::*;
 
     #[test]
@@ -604,6 +738,29 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].index, Some(0));
         assert_eq!(entries[0].data, dtb.as_slice());
+    }
+
+    #[test]
+    fn chosen_bootargs_is_read_from_a_plain_fdt_and_a_dtbo_table() {
+        let dtb = build_fdt_with_bootargs("console=tty0 sched_proxy_exec=0 quiet");
+        assert_eq!(
+            dtb_chosen_bootargs(&dtb).unwrap().as_deref(),
+            Some("console=tty0 sched_proxy_exec=0 quiet")
+        );
+        let plain = chosen_bootargs(&dtb).unwrap();
+        assert_eq!(plain, vec!["console=tty0 sched_proxy_exec=0 quiet"]);
+        let blob = build_dtbo(&[dtb]);
+        assert_eq!(
+            chosen_bootargs(&blob).unwrap(),
+            vec!["console=tty0 sched_proxy_exec=0 quiet"]
+        );
+    }
+
+    #[test]
+    fn chosen_bootargs_absent_is_none() {
+        let dtb = build_fdt(&[(MEMORY_BASE, MEMORY_SIZE)]);
+        assert_eq!(dtb_chosen_bootargs(&dtb).unwrap(), None);
+        assert!(chosen_bootargs(&dtb).unwrap().is_empty());
     }
 
     #[test]

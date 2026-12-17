@@ -61,6 +61,92 @@ struct VendorBootHeader {
     kernel_addr: u64,
     vendor_ramdisk_size: u64,
     dtb_size: u32,
+    cmdline: Option<String>,
+}
+
+/// The command-line sources a `vendor_boot.img` carries: its header
+/// `cmdline[2048]` and the embedded DTB's `/chosen/bootargs` (the MediaTek
+/// layout puts the real cmdline there — e.g. CPH2695's `sched_proxy_exec=0`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VendorBootCmdline {
+    pub header_cmdline: Option<String>,
+    pub bootargs: Vec<String>,
+    pub bootargs_error: Option<String>,
+}
+
+/// Reads only the header and the dtb section (or whatever the header says)
+/// and returns the command-line fragments; independent of the MediaTek
+/// physical-pair derivation so a Qualcomm vendor_boot still yields its
+/// cmdline.
+pub fn recover_cmdline_from_vendor_boot(path: &Path) -> Result<VendorBootCmdline> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut prefix = [0u8; HEADER_PREFIX_SIZE];
+    file.read_exact(&mut prefix).map_err(|_| {
+        ExtractError::new(format!(
+            "{} is shorter than the {HEADER_PREFIX_SIZE}-byte vendor_boot header",
+            path.display()
+        ))
+    })?;
+    let header = parse_header(&prefix)?;
+    if header.dtb_size == 0 {
+        return Ok(VendorBootCmdline {
+            header_cmdline: header.cmdline.clone(),
+            ..Default::default()
+        });
+    }
+    let offset = dtb_section_offset(&header)?;
+    let end = offset
+        .checked_add(u64::from(header.dtb_size))
+        .ok_or_else(|| ExtractError::new("vendor_boot dtb section overflows"))?;
+    if end > file_len {
+        return Err(ExtractError::new(format!(
+            "vendor_boot dtb section [{offset}, {end}) is beyond the {file_len} byte image"
+        )));
+    }
+    let mut dtb = vec![0u8; header.dtb_size as usize];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut dtb)?;
+    let (bootargs, bootargs_error) = match dtbo::chosen_bootargs(&dtb) {
+        Ok(values) => (values, None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
+    Ok(VendorBootCmdline {
+        header_cmdline: header.cmdline.clone(),
+        bootargs,
+        bootargs_error,
+    })
+}
+
+/// In-memory variant of [`recover_cmdline_from_vendor_boot`].
+pub fn parse_vendor_boot_cmdline(data: &[u8]) -> Result<VendorBootCmdline> {
+    let header = parse_header(data)?;
+    if header.dtb_size == 0 {
+        return Ok(VendorBootCmdline {
+            header_cmdline: header.cmdline.clone(),
+            ..Default::default()
+        });
+    }
+    let offset = dtb_section_offset(&header)?;
+    let end = offset
+        .checked_add(u64::from(header.dtb_size))
+        .ok_or_else(|| ExtractError::new("vendor_boot dtb section overflows"))?;
+    if end > data.len() as u64 {
+        return Err(ExtractError::new(format!(
+            "vendor_boot dtb section [{offset}, {end}) is beyond the {} byte image",
+            data.len()
+        )));
+    }
+    let (start, end) = (offset as usize, end as usize);
+    let (bootargs, bootargs_error) = match dtbo::chosen_bootargs(&data[start..end]) {
+        Ok(values) => (values, None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
+    Ok(VendorBootCmdline {
+        header_cmdline: header.cmdline.clone(),
+        bootargs,
+        bootargs_error,
+    })
 }
 
 /// Reads `vendor_boot.img` and derives the physical pair.
@@ -162,12 +248,21 @@ fn parse_header(data: &[u8]) -> Result<VendorBootHeader> {
             dtbo::MAX_DTB_SECTION
         )));
     }
+    let cmdline_field = &data[28..28 + 2048];
+    let cmdline_end = cmdline_field
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(cmdline_field.len());
+    let cmdline_text = String::from_utf8_lossy(&cmdline_field[..cmdline_end])
+        .trim()
+        .to_string();
     Ok(VendorBootHeader {
         page_size,
         header_size,
         kernel_addr: u64::from(rd_u32(16)),
         vendor_ramdisk_size: u64::from(rd_u32(24)),
         dtb_size,
+        cmdline: (!cmdline_text.is_empty()).then_some(cmdline_text),
     })
 }
 
@@ -268,7 +363,9 @@ fn header_phys_offset(phys_load: u64) -> Result<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dtbo::testutil::{MEMORY_BASE, MEMORY_SIZE, build_dtbo, build_fdt};
+    use crate::dtbo::testutil::{
+        MEMORY_BASE, MEMORY_SIZE, build_dtbo, build_fdt, build_fdt_with_bootargs,
+    };
 
     const PAGE: usize = 4096;
 
@@ -476,5 +573,29 @@ mod tests {
         image[2096..2100].copy_from_slice(&(MAX_HEADER_SIZE + 1).to_le_bytes());
         let err = parse_vendor_boot(&image).unwrap_err().to_string();
         assert!(err.contains("header_size"), "{err}");
+    }
+
+    #[test]
+    fn header_cmdline_and_dtb_chosen_bootargs_are_both_reported() {
+        let dtb = build_dtbo(&[build_fdt_with_bootargs(
+            "console=tty0 sched_proxy_exec=0 quiet",
+        )]);
+        let mut image = vendor_boot(0x4000_0000, 100, Some(&dtb));
+        image[28..28 + 8].copy_from_slice(b"earlycon");
+        let info = parse_vendor_boot_cmdline(&image).unwrap();
+        assert_eq!(info.header_cmdline.as_deref(), Some("earlycon"));
+        assert_eq!(info.bootargs, vec!["console=tty0 sched_proxy_exec=0 quiet"]);
+        assert_eq!(info.bootargs_error, None);
+    }
+
+    #[test]
+    fn cmdline_parse_is_independent_of_the_mediatek_phys_pattern() {
+        // A Qualcomm vendor_boot (kernel_addr=0x8000) still exposes its
+        // command line to the proxy-execution guard.
+        let dtb = build_dtbo(&[build_fdt_with_bootargs("sched_proxy_exec=0")]);
+        let image = vendor_boot(0x8000, 100, Some(&dtb));
+        assert!(parse_vendor_boot(&image).is_err());
+        let info = parse_vendor_boot_cmdline(&image).unwrap();
+        assert_eq!(info.bootargs, vec!["sched_proxy_exec=0"]);
     }
 }

@@ -1,9 +1,11 @@
 # Timer route — 6.18 GKI proxy execution disables the killable trigger unless `sched_proxy_exec=0`
 
-**Status: established in QEMU 2026-12-18 on the CPH2695 6.18.21 Image; no code change in this
-slice.** Applies to every 6.18 kernel built with `CONFIG_SCHED_PROXY_EXEC=y` (GKI
-`android17-6.18` has it; 5.10 / 5.15 / 6.1 / 6.6 do not). On the device the requirement is met
-by the bootloader: the CPH2695 `vendor_boot` cmdline carries `sched_proxy_exec=0`.
+**Status: established in QEMU 2026-12-18 on the CPH2695 6.18.21 Image; extractor guard
+implemented 2026-12-18.** Applies to every 6.18 kernel built with `CONFIG_SCHED_PROXY_EXEC=y`
+(GKI `android17-6.18` has it; 5.10 / 5.15 / 6.1 / 6.6 do not). On the device the requirement is
+met by the bootloader: the CPH2695 vendor_boot embedded DTBO's `/chosen/bootargs` carries
+`sched_proxy_exec=0` (the `vendor_boot` header `cmdline` field itself only carries
+`bootopt=64S3,32N2,64N2 nohugevmalloc bootconfig buildvariant=user`).
 
 ## What happens with proxy execution on
 
@@ -33,11 +35,11 @@ With `CONFIG_SCHED_PROXY_EXEC=y` and its static key enabled (the GKI default,
 
 ## What the device does
 
-The CPH2695 `vendor_boot.img` command line contains `sched_proxy_exec=0` (the setup hook in
-`kernel/sched/core.c` clears the static key at boot). The sysfs toggle
-`/sys/kernel/sched_proxy_exec/enable` is one-way **enable**, so the boot cmdline is the only
-way to turn proxy execution off. `/sys/kernel/sched_proxy_exec/enable` also reads back the live
-state (`0` when disabled) and can be used as a runtime probe.
+The CPH2695 `vendor_boot.img` embedded DTBO's `/chosen/bootargs` contains
+`sched_proxy_exec=0` (the kernel setup hook in `kernel/sched/core.c` clears the static key at
+boot). The sysfs toggle `/sys/kernel/sched_proxy_exec/enable` is one-way **enable**, so the
+boot cmdline is the only way to turn proxy execution off. `/sys/kernel/sched_proxy_exec/enable`
+also reads back the live state (`0` when disabled) and can be used as a runtime probe.
 
 ## QEMU consequences
 
@@ -58,11 +60,45 @@ exact Image, profile and timer binary reach the intended path:
 This is not a patched kernel and not a payload/offset problem: `begin_new_exec()` still has
 `exec_mmap()` before the POSIX-timer cleanup and the upstream reorder is absent.
 
+## Extractor guard (2026-12-18)
+
+The extractor now refuses to emit a timer block unless the 6.18 proxy-execution dependency is
+proven satisfied:
+
+- **Condition:** the image's embedded IKCONFIG has `CONFIG_SCHED_PROXY_EXEC=y` and the timer
+  analysis derived `timer.trigger = killable`. (Older families and `core_state` triggers are
+  unaffected.)
+- **Command-line sources:** the Android boot header `cmdline` (v3/v4 offset 44), the
+  `vendor_boot` header `cmdline`, the `vendor_boot` embedded DTBO `/chosen/bootargs`, and
+  `dtbo.img` `/chosen/bootargs`. The CPH2695 token is in the vendor_boot embedded DTBO.
+- **Parsing:** mirrors `setup_proxy_exec()` + `kstrtobool()` — the last valid
+  `sched_proxy_exec=` token wins; `0`/`n`/`N`/`f`/`F`/`off` disable, `1`/`y`/`Y`/`t`/`T`/`on`
+  or a bare token enable; malformed values are ignored (leaving the previous state); no token
+  leaves the GKI default enabled.
+- **Decision:** without a proven `sched_proxy_exec=0`, the timer fragment/evidence/pipeline is
+  omitted with a warning naming the reason. A missing command line (raw Image, no
+  vendor_boot/dtbo sidecars) fails closed. On a patched-native image (`facts_only`), the
+  extractor exits 6 with the guard reason instead of producing a timer-only profile; on an image
+  with a feasible native route, the native profile is still emitted without a timer block.
+- **Integration:** extracting the CPH2695 Image with
+  `devices/OP5EBBL1/{vendor_boot.img,dtbo.img}` logs
+  `info: timer: sched_proxy_exec=0 found in vendor_boot dtb /chosen/bootargs
+  (sched_proxy_exec=0)` and emits the timer block; flipping the token in a copy to
+  `sched_proxy_exec=1` drops the timer block and exits 6 with the guard reason. Unit tests cover
+  the `kstrtobool` spellings, last-valid-wins, malformed tokens, absent/no-cmdline fail-closed,
+  boot/vendor_boot/DTBO cmdline extraction and the non-applicable cases.
+
+The runtime sysfs probe remains a useful complement (the timer tool currently does not read
+`/sys/kernel/sched_proxy_exec/enable`; a ROM's SELinux policy may deny a shell read). The
+extractor guard works offline from the image and sidecars; `sched_proxy_exec=0` in the boot
+cmdline is the underlying boot-time guarantee.
+
 ## Scope / if a 6.18 device does not pass the token
 
 On a proxy-exec-enabled 6.18 device without `sched_proxy_exec=0`, the current trigger (SIGKILL
-sent after the exec thread is blocked on the mmap read lock) will miss. Working there would
-need another trigger order — e.g. arranging the fatal signal to be pending before the waiter
-enters its `blocked_on`/schedule path, or clearing `blocked_on` on wake — which is not
-implemented. See also [`timer-killable-ordered-release-plan.md`](timer-killable-ordered-release-plan.md)
-and [`timer-h1-arm-plan.md`](timer-h1-arm-plan.md).
+sent after the exec thread is blocked on the mmap read lock) will miss, and the extractor guard
+refuses to emit the timer route. Working there would need another trigger order — e.g. arranging
+the fatal signal to be pending before the waiter enters its `blocked_on`/schedule path, or
+clearing `blocked_on` on wake — which is not implemented. See also
+[`timer-killable-ordered-release-plan.md`](timer-killable-ordered-release-plan.md) and
+[`timer-h1-arm-plan.md`](timer-h1-arm-plan.md).

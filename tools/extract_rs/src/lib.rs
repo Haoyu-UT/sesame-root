@@ -18,6 +18,7 @@ pub mod layout;
 pub mod options;
 pub mod payload;
 pub mod pipeline;
+pub mod proxy_exec;
 pub mod report;
 pub mod structs;
 pub mod symbols;

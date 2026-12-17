@@ -14,8 +14,8 @@ use ghostlock_extract::derive::{
     PSELECT_ROUTE_NFDS, derive_cred_5x, derive_nf_logger_registration, derive_pselect_layout,
     ensure_rtmutex_43499_unpatched, relative_symbols,
 };
-use ghostlock_extract::dtbo;
 use ghostlock_extract::document;
+use ghostlock_extract::dtbo;
 use ghostlock_extract::error::{ExtractError, Result};
 use ghostlock_extract::fact;
 use ghostlock_extract::family;
@@ -28,6 +28,7 @@ use ghostlock_extract::layout;
 use ghostlock_extract::options;
 use ghostlock_extract::payload;
 use ghostlock_extract::pipeline;
+use ghostlock_extract::proxy_exec::{self, CmdlineSource};
 use ghostlock_extract::report;
 use ghostlock_extract::structs;
 use ghostlock_extract::symbols::{
@@ -37,7 +38,9 @@ use ghostlock_extract::symbols::{
 use ghostlock_extract::timer;
 use ghostlock_extract::timer::facts::RuntimeFacts;
 use ghostlock_extract::umh;
-use ghostlock_extract::vendor_boot::{PhysOffsetSource, recover_kernel_phys_from_vendor_boot};
+use ghostlock_extract::vendor_boot::{
+    PhysOffsetSource, recover_cmdline_from_vendor_boot, recover_kernel_phys_from_vendor_boot,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -558,27 +561,58 @@ fn run(cli: &Cli) -> Result<i32> {
             cli.timer_endgame
         ))
     })?;
-    let timer_fragment_json = match timer_analysis.as_ref() {
-        Some(analysis) => match &analysis.verdict {
-            timer::Verdict::Vulnerable => {
-                match timer::report::render_fragment(analysis, timer_endgame) {
-                    Ok(fragment) => Some(fragment),
-                    Err(err) => {
-                        eprintln!("warning: timer: the block is not derivable: {err}");
-                        None
+    /* 6.18 proxy-execution guard: the timer route's killable trigger needs
+     * mmap_read_lock_killable() to fail with -EINTR after de_thread(), which
+     * proxy execution defeats unless the boot cmdline carries
+     * sched_proxy_exec=0. Emit no timer block unless that switch is proven. */
+    let proxy_guard: Option<String> = timer_analysis.as_ref().and_then(|analysis| {
+        let config_proxy = analysis
+            .config
+            .get("CONFIG_SCHED_PROXY_EXEC")
+            .map(String::as_str)
+            .unwrap_or("n");
+        let trigger = analysis.trigger.as_ref().map(|check| check.shape);
+        if config_proxy != "y" || trigger != Some(timer::derive::TriggerShape::Killable) {
+            return None;
+        }
+        let cmdline_sources = collect_cmdline_sources(&boot, cli);
+        let decision = proxy_exec::sched_proxy_exec_decision(&cmdline_sources);
+        if decision.state == Some(false) {
+            eprintln!(
+                "info: timer: sched_proxy_exec=0 found in {} ({})",
+                decision.source.unwrap_or("cmdline"),
+                decision.token.as_deref().unwrap_or("sched_proxy_exec=0")
+            );
+            return None;
+        }
+        proxy_exec::timer_proxy_exec_block(config_proxy, trigger, &decision)
+    });
+    let timer_fragment_json = if let Some(reason) = &proxy_guard {
+        eprintln!("warning: timer: {reason}; timer block omitted");
+        None
+    } else {
+        match timer_analysis.as_ref() {
+            Some(analysis) => match &analysis.verdict {
+                timer::Verdict::Vulnerable => {
+                    match timer::report::render_fragment(analysis, timer_endgame) {
+                        Ok(fragment) => Some(fragment),
+                        Err(err) => {
+                            eprintln!("warning: timer: the block is not derivable: {err}");
+                            None
+                        }
                     }
                 }
-            }
-            timer::Verdict::Patched => {
-                eprintln!("info: timer: CVE-2026-98260 is patched on this image");
-                None
-            }
-            timer::Verdict::Unknown(reason) => {
-                eprintln!("warning: timer: vulnerability unknown ({reason})");
-                None
-            }
-        },
-        None => None,
+                timer::Verdict::Patched => {
+                    eprintln!("info: timer: CVE-2026-98260 is patched on this image");
+                    None
+                }
+                timer::Verdict::Unknown(reason) => {
+                    eprintln!("warning: timer: vulnerability unknown ({reason})");
+                    None
+                }
+            },
+            None => None,
+        }
     };
     let timer_fragment = timer_fragment_json.as_ref().map(document::Node::from_json);
     let timer_evidence = match (timer_analysis.as_ref(), timer_fragment_json.as_ref()) {
@@ -642,6 +676,11 @@ fn run(cli: &Cli) -> Result<i32> {
             eprintln!(
                 "error: no engine can run: the native route is patched and the \
                  timer route cannot bypass KDP"
+            );
+        } else if let Some(reason) = &proxy_guard {
+            eprintln!(
+                "error: no engine can run: the native route is patched and the \
+                 timer route is blocked by the proxy-execution guard: {reason}"
             );
         } else {
             eprintln!(
@@ -2123,6 +2162,56 @@ fn run(cli: &Cli) -> Result<i32> {
         eprintln!("missing: {}", remaining.join(", "));
     }
     Ok(0)
+}
+
+/// Kernel command-line fragments for the 6.18 proxy-execution guard. The
+/// bootloader concatenates the boot header cmdline, the vendor_boot header
+/// cmdline and the DT `/chosen/bootargs`; CPH2695's `sched_proxy_exec=0` lives
+/// in the vendor_boot embedded DTBO's `/chosen/bootargs`.
+fn collect_cmdline_sources(boot: &BootImage, cli: &Cli) -> Vec<CmdlineSource> {
+    let mut sources: Vec<CmdlineSource> = Vec::new();
+    if let Some(cmdline) = boot.cmdline.as_deref() {
+        sources.push(CmdlineSource {
+            label: "boot image header cmdline",
+            text: cmdline.to_string(),
+        });
+    }
+    if let Some(vb) = &cli.vendor_boot {
+        match recover_cmdline_from_vendor_boot(vb) {
+            Ok(info) => {
+                if let Some(cmdline) = info.header_cmdline {
+                    sources.push(CmdlineSource {
+                        label: "vendor_boot header cmdline",
+                        text: cmdline,
+                    });
+                }
+                for bootargs in info.bootargs {
+                    sources.push(CmdlineSource {
+                        label: "vendor_boot dtb /chosen/bootargs",
+                        text: bootargs,
+                    });
+                }
+                if let Some(err) = info.bootargs_error {
+                    eprintln!("warning: vendor_boot dtb bootargs unavailable: {err}");
+                }
+            }
+            Err(err) => eprintln!("warning: vendor_boot cmdline parse failed: {err}"),
+        }
+    }
+    if let Some(dtbo_path) = &cli.dtbo {
+        match dtbo::chosen_bootargs_from_path(dtbo_path) {
+            Ok(values) => {
+                for bootargs in values {
+                    sources.push(CmdlineSource {
+                        label: "dtbo /chosen/bootargs",
+                        text: bootargs,
+                    });
+                }
+            }
+            Err(err) => eprintln!("warning: dtbo bootargs parse failed: {err}"),
+        }
+    }
+    sources
 }
 
 /// Run the CVE-2026-98260 analysis over the image already parsed by this pass.
