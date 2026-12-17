@@ -41,9 +41,10 @@ state (`0` when disabled) and can be used as a runtime probe.
 
 ## QEMU consequences
 
-`scripts/qemu-timer-run.sh` does not add `sched_proxy_exec=0` by default. A QEMU boot without
-the token starts with `sched_proxy_exec: enabled` and will show plant `HIT frag`s and reaps but
-no write (and no `timerqueue_del` from `release_task`).
+`scripts/qemu-timer-run.sh` passes `sched_proxy_exec=0` by default (a hand-rolled QEMU boot
+must include it). A 6.18 QEMU boot without the token starts with `sched_proxy_exec: enabled`
+and will show plant `HIT frag`s and reaps but no write (and no `timerqueue_del` from
+`release_task`).
 
 With `sched_proxy_exec=0` added to the guest cmdline (`EXTRA="sched_proxy_exec=0 …"`), the same
 exact Image, profile and timer binary reach the intended path:
