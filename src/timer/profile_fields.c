@@ -741,6 +741,7 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
             {"init_user_ns", &out->kb.init_user_ns, 1},
             {"init_ucounts", &out->kb.init_ucounts, 0},
             {"init_groups", &out->kb.init_groups, 1},
+            {"sig_enforce", &out->sig_enforce, 0},
         };
         size_t i;
 

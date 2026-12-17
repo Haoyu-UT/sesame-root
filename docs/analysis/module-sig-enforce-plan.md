@@ -206,3 +206,21 @@ unchanged. The write shape is the same childless leaf layout used by the W1p
 - [x] Schema 4 bump: store + bundled assets + templates + fixtures + golden digest
 - [x] Docs (schema, DESIGN bilingual, templates)
 - [x] Verification matrix commands (device gate deferred)
+
+## Timer-route follow-up (2026-12-18)
+
+The timer route (CVE-2026-98260) now carries the same W1s:
+
+- `src/timer/profile_fields.{c,h}` parse `kernel.symbols.sig_enforce` into
+  `timer_profile.sig_enforce` (image_base + offset; null/absent = 0, skipped); the schema-4
+  profile already accepted the key.
+- `src/timer/timer.c` adds `read_sig_enforce_quiet()` and, in the fake endgame after the SELinux
+  pointer write and before the fake-UID repair/handoff, a `stage_write(SIG_ENFORCE_STATIC +
+  g_slide, 0, "sig_enforce", ...)` zero plant gated on the sysfs readback (`Y`), with up to
+  three readback rounds and a best-effort warning on a miss (matching the native stage).
+- Host: `timer profile test` covers null and `0x245dc60` resolution; `make -C src
+  native-host-tests` all green; `make -C src timer` zero warnings; `make -C src lint-tidy` exit 0.
+- QEMU on the exact AMG 6.1.157 Image with KASLR on: the plant lands the 8-byte zero at
+  `image_base + 0x245dc60 + slide`, reaps, and the sysfs readback flips to `N` (`sig_enforce
+  cleared`), with the next fake-UID plant and fake-cred child completing without a fault from
+  the write. The timer-route device gate remains open.

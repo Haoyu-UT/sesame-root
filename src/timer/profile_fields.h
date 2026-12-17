@@ -51,6 +51,9 @@ struct timer_profile
     int has_trace;
     unsigned timer_node_off; /* 0 = absent */
     unsigned trigger;        /* 1 = killable, 2 = core_state; 0 = missing */
+    /* kernel.symbols.sig_enforce resolved to image_base + offset; 0 = absent
+     * (CONFIG_MODULE_SIG off, or the symbol lacked the 8-byte write gap). */
+    unsigned long long sig_enforce;
     /* selinux_state field bytes: enforcing 0 (5.4: 1), initialized 2
      * (6.6+: 1). Profile values override the release defaults. */
     unsigned selinux_enforcing_off;

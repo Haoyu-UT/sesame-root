@@ -128,6 +128,22 @@ int32_t main(void) {
         std::fputs("symbol VAs wrong\n", stderr);
         return 1;
     }
+    if (profile.sig_enforce != 0) {
+        std::fputs("a null sig_enforce did not resolve to 0\n", stderr);
+        return 1;
+    }
+    {
+        std::string sig(kDocument);
+        struct timer_profile stated;
+
+        if (!replace_all(&sig, "\"sig_enforce\": null",
+                         "\"sig_enforce\": \"0x245dc60\"") ||
+            parse(sig, &stated) != 0 ||
+            stated.sig_enforce != 0xffffffc00a45dc60ULL) {
+            std::fputs("sig_enforce did not resolve to its VA\n", stderr);
+            return 1;
+        }
+    }
     if (profile.kb.off_task_cred != 2104 || profile.kb.cred_req != 176 ||
         profile.kb.cred_alloc != 192 || profile.kb.timer_alloc != 264 ||
         profile.kb.task_alloc_bytes != 4800 || profile.kb.cred_uid_off != 4) {
