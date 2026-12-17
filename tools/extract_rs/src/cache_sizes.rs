@@ -370,10 +370,21 @@ pub fn node_offset(kernel: &[u8], syms: &RelSymbols, sorted: &[u64]) -> Option<u
         FUNCTION_CAP as usize,
     )
     .ok()?;
-    let hrtimer_init = unique_offset_optional(syms, "hrtimer_init")?;
+    /* 6.15+ renamed the timer-init helper `hrtimer_init` -> `hrtimer_setup`
+     * (6.18's common_timer_create calls it); accept either so the image
+     * witness still corroborates BTF's k_itimer.it offset. */
+    let hrtimer_targets: Vec<u64> = ["hrtimer_init", "hrtimer_setup"]
+        .iter()
+        .filter_map(|name| unique_offset_optional(syms, name))
+        .collect();
+    if hrtimer_targets.is_empty() {
+        return None;
+    }
     let call = lines.iter().position(|line| {
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        tokens.len() == 2 && tokens[0] == "bl" && imm(tokens[1]) == Some(hrtimer_init)
+        tokens.len() == 2
+            && tokens[0] == "bl"
+            && imm(tokens[1]).is_some_and(|target| hrtimer_targets.contains(&target))
     })?;
     /* `add x0, x0, #imm` (5.10), or `add x8, x0, #imm; …; mov x0, x8`
      * (5.15/6.x). Take the last add-of-x0 before the call and require that it
