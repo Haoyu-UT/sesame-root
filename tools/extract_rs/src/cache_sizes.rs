@@ -276,7 +276,9 @@ fn posix_init_lines(
     let mut names: Vec<&String> = syms
         .keys()
         .filter(|name| {
-            name.contains("init_posix_timers")
+            (name.as_str() == "posixtimer_init"
+                || name.starts_with("posixtimer_init.")
+                || name.contains("init_posix_timers"))
                 && !name.contains("__initcall")
                 && !name.contains(".cfi")
         })

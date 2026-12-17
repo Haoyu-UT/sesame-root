@@ -115,7 +115,11 @@ impl Btf {
             (KIND_VAR, 4),
             (KIND_DATASEC, 12),
             (KIND_FLOAT, 0),
-            (KIND_DECL_TAG, 8),
+            // BTF_KIND_DECL_TAG carries one struct btf_decl_tag: a single s32
+            // component_idx (4 bytes), not 8.  Older kernels emitted none; 6.18
+            // BTF (clang 22) has 261 of them, and an 8-byte stride desyncs the
+            // whole remaining type section.
+            (KIND_DECL_TAG, 4),
             (KIND_TYPE_TAG, 0),
             (KIND_ENUM64, 12),
         ];
@@ -378,4 +382,54 @@ fn find_subslice_in(haystack: &[u8], needle: &[u8], from: usize, to: usize) -> O
         return None;
     }
     (from..=to - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BTF_KIND_DECL_TAG is followed by one 4-byte component_idx, not 8.
+    /// A wrong stride desyncs every later type (6.18 BTF has 261 of them).
+    #[test]
+    fn decl_tag_is_four_bytes_and_the_next_type_stays_aligned() {
+        let strings = b"\0tag\0foo\0bar\0int\0";
+        let off = |name: &str| -> u32 {
+            strings
+                .windows(name.len())
+                .position(|window| window == name.as_bytes())
+                .unwrap() as u32
+        };
+        let mut types = Vec::new();
+        // type 1: DECL_TAG "tag" on type 2, component_idx = -1
+        types.extend_from_slice(&off("tag").to_le_bytes());
+        types.extend_from_slice(&(KIND_DECL_TAG << 24).to_le_bytes());
+        types.extend_from_slice(&2u32.to_le_bytes());
+        types.extend_from_slice(&(-1i32).to_le_bytes());
+        // type 2: STRUCT "foo" { int bar; } size 8, vlen 1
+        types.extend_from_slice(&off("foo").to_le_bytes());
+        types.extend_from_slice(&((KIND_STRUCT << 24) | 1).to_le_bytes());
+        types.extend_from_slice(&8u32.to_le_bytes());
+        types.extend_from_slice(&off("bar").to_le_bytes());
+        types.extend_from_slice(&3u32.to_le_bytes());
+        types.extend_from_slice(&0u32.to_le_bytes());
+        // type 3: INT "int" size 4
+        types.extend_from_slice(&off("int").to_le_bytes());
+        types.extend_from_slice(&(KIND_INT << 24).to_le_bytes());
+        types.extend_from_slice(&4u32.to_le_bytes());
+        types.extend_from_slice(&(32u32 << 24).to_le_bytes());
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&BTF_MAGIC.to_le_bytes());
+        raw.push(1);
+        raw.push(0);
+        raw.extend_from_slice(&24u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(types.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(types.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&types);
+        raw.extend_from_slice(strings);
+        let btf = Btf::new(&raw).expect("parse");
+        assert_eq!(btf.size("foo"), Some(8));
+        assert_eq!(btf.field("foo", "bar"), Some(0));
+    }
 }

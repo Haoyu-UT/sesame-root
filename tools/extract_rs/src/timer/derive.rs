@@ -96,6 +96,10 @@ static RE_ADD_X: LazyLock<Regex> =
 static RE_MOV_X: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^mov\s+x(\d+),\s*x(\d+)$").unwrap());
 
+static RE_STR_X0: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^str\s+x0,\s*\[x(\d+)(?:,\s*#(0x[0-9a-f]+))?\]$").unwrap()
+});
+
 /// Hex literal from an instruction operand or a `#define`, with or without
 /// the `0x` prefix that the individual capture groups may or may not keep.
 fn hex(text: &str) -> Option<u64> {
@@ -218,6 +222,10 @@ impl Symbols {
 
     pub fn sorted(&self) -> &[u64] {
         &self.sorted
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.table.keys()
     }
 
     pub fn rel(&self, name: &str) -> Option<u64> {
@@ -924,16 +932,86 @@ fn data_macro(field: &str) -> &str {
 }
 
 fn low21_site(kernel: &[u8], syms: &Symbols, function: &str, cache_symbol: &str, alloc_fns: &[&str]) -> Option<(u64, String)> {
-    let Some(function_rel) = syms.rel(function) else {
-        return None;
-    };
-    let code = match disassemble_function(kernel, function_rel, syms.extent(function_rel)) {
-        Ok(code) => code,
-        Err(_) => return None,
-    };
     let cache = syms.rel(cache_symbol)?;
+    low21_site_rel(kernel, syms, function, cache, alloc_fns)
+}
+
+fn low21_site_rel(
+    kernel: &[u8],
+    syms: &Symbols,
+    function: &str,
+    cache: u64,
+    alloc_fns: &[&str],
+) -> Option<(u64, String)> {
+    let function_rel = syms.rel(function)?;
+    let code = disassemble_function(kernel, function_rel, syms.extent(function_rel)).ok()?;
     let fns: Vec<u64> = alloc_fns.iter().filter_map(|name| syms.rel(name)).collect();
     find_cache_alloc_site(&code, cache, &fns).map(|site| (site, function.to_string()))
+}
+
+/// Resolve the `posix_timers_cache` storage address. 6.18 stores the cache
+/// pointer in a field of an anonymous `__timer_data` struct that clang splits
+/// into `__timer_data.N` symbols, so the old symbol name is gone; read the
+/// store after `kmem_cache_create` in `posixtimer_init` instead.
+fn posix_cache_from_init(kernel: &[u8], syms: &Symbols) -> Option<u64> {
+    let create_targets: Vec<u64> = [
+        "kmem_cache_create_usercopy",
+        "kmem_cache_create",
+        "__kmem_cache_create_args",
+    ]
+    .iter()
+    .filter_map(|name| syms.rel(name))
+    .collect();
+    if create_targets.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&String> = syms
+        .names()
+        .filter(|name| {
+            (name.as_str() == "posixtimer_init"
+                || name.starts_with("posixtimer_init.")
+                || name.contains("init_posix_timers"))
+                && !name.contains("__initcall")
+                && !name.contains(".cfi")
+                && !name.contains("sigqueue")
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        let Some(start) = syms.rel(name) else {
+            continue;
+        };
+        let Ok(code) = disassemble_function(kernel, start, syms.extent(start)) else {
+            continue;
+        };
+        let Some((call, _)) = code
+            .calls()
+            .into_iter()
+            .find(|(_, target)| create_targets.contains(target))
+        else {
+            continue;
+        };
+        let mut pages: HashMap<u8, u64> = HashMap::new();
+        for line in code.lines.iter().skip(call + 1) {
+            if line.starts_with("bl ") || line.starts_with("ret") {
+                break;
+            }
+            if let Some(caps) = RE_ADRP.captures(line) {
+                if let (Ok(reg), Some(page)) = (caps[1].parse::<u8>(), hex(&caps[2])) {
+                    pages.insert(reg, page);
+                }
+                continue;
+            }
+            if let Some(caps) = RE_STR_X0.captures(line) {
+                let reg: u8 = caps[1].parse().ok()?;
+                let imm = caps.get(2).and_then(|m| hex(m.as_str())).unwrap_or(0);
+                if let Some(page) = pages.get(&reg) {
+                    return Some(page.wrapping_add(imm));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The two trace sites, without the BTF layout.
@@ -943,13 +1021,18 @@ fn derive_sites(
     notes: &mut Vec<String>,
 ) -> (Option<TraceSites>, BTreeMap<String, Source>) {
     let mut sources = BTreeMap::new();
-    let timer = low21_site(
-        kernel,
-        syms,
-        "do_timer_create",
-        "posix_timers_cache",
-        &["kmem_cache_alloc_noprof", "kmem_cache_alloc"],
-    );
+    let timer_cache = syms
+        .rel("posix_timers_cache")
+        .or_else(|| posix_cache_from_init(kernel, syms));
+    let timer = timer_cache.and_then(|cache| {
+        low21_site_rel(
+            kernel,
+            syms,
+            "do_timer_create",
+            cache,
+            &["kmem_cache_alloc_noprof", "kmem_cache_alloc"],
+        )
+    });
     let mut task = low21_site(
         kernel,
         syms,
