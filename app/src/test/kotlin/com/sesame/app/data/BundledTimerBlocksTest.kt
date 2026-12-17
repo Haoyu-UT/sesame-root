@@ -42,6 +42,7 @@ class BundledTimerBlocksTest {
         var blocks = 0
         var way2 = 0
         var kdpBlocks = 0
+        var sample: ValueMap? = null
         for ((release, file) in entries) {
             val authored = HoconSupport.parseValue(loader.load("kernel_profiles/$file"))
                 .asValueMap() ?: continue
@@ -59,10 +60,21 @@ class BundledTimerBlocksTest {
             assertTrue("$release: $errors", errors.isEmpty())
             requireNotNull(config) { "$release: timer block did not parse" }
             if (Timer98260.fakeSupported(document)) way2++
+            if (sample == null) sample = document
         }
 
         assertTrue("no non-KDP bundled timer blocks parsed", blocks > 0)
-        assertTrue("the KDP A16 block should be present to pin the rule", kdpBlocks > 0)
+        assertEquals("a bundled KDP profile must not carry a timer block", 0, kdpBlocks)
+        /* Pin the KDP refusal rule: no KDP profile carries a timer block now,
+         * so mark a valid bundled document KDP and require fakeSupported to
+         * refuse it. */
+        val sampleDocument = requireNotNull(sample) { "no timer-bearing bundled document" }
+        val kdpDocument = LinkedHashMap(sampleDocument).apply {
+            val kernel = LinkedHashMap(sampleDocument["kernel"].asValueMap())
+            kernel["kdp"] = true
+            this["kernel"] = kernel
+        }
+        assertFalse("a KDP document must not offer the timer fake path", Timer98260.fakeSupported(kdpDocument))
         /* Every bundled block is the complete way-2 group: a real-only block
          * parses but is inert (the picker never offers the timer from it), so
          * shipping one would be a silent no-op. */
