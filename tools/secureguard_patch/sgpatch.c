@@ -27,7 +27,7 @@
  *          look like a function entry are skipped, and the load fails only when
  *          nothing at all was patched.
  * force=1  patch even when the entry is not a recognised prologue.
- * mkp_unprotect=0  (6.1 only) do not destroy the MKP handle over a target page first. On an
+ * mkp_unprotect=0  (5.10/6.1) do not destroy the MKP handle over a target page first. On an
  *          MKP unit the write then hits the stage-2 block; platforms without
  *          mkp take the unchanged path either way.
  */
@@ -41,15 +41,22 @@
 #include <linux/rbtree.h>
 #include <linux/version.h>
 #include <asm/cacheflush.h>
+#include <linux/arm-smccc.h>
 
 /*
- * The MKP unprotect uses the MTK 6.1 service's rbtree layout and its
- * destroy-handle wrapper; compile it only for that KMI. The other KMIs omit
- * the parameter too, so the loader's capability probe skips those assets on an
- * MKP unit instead of running a 6.1 path against a different service.
+ * The MKP unprotect uses mkp.ko's rbtree layout and the DESTROY_HANDLE HVC
+ * (func 33) its wrapper issues.
+ * The 5.10 and 6.1 distributions carry the same layout (verified on the 5.10.246
+ * MT6789 CPH2481 and the 6.1 Neo7/POCO mkp.ko: same symbols, node offsets
+ * 0x18/0x20/0x28, destroy ABI and policy table). Compile it only for those two
+ * KMIs; the other KMIs omit the parameter too, so the loader's capability probe
+ * skips those assets on an MKP unit instead of running an unverified layout
+ * against a different service.
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && \
-    LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) && \
+     LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0)) || \
+    (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && \
+     LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0))
 #define SG_MKP_UNPROTECT 1
 #endif
 
@@ -85,6 +92,12 @@ MODULE_PARM_DESC(force, "Patch even when the entry is not paciasp");
  * first, then write. If the destroy does not return 0 the target is skipped: the
  * write would panic the phone. Non-MKP units have no mkp module and take the
  * unchanged path.
+ *
+ * A well-formed walk that finds no handle covering the page means the page is
+ * not MKP-protected: the service never initialised (an mkp.ko whose HVC setup
+ * failed logs "No mkp service" and leaves an empty rbtree), or the policy does
+ * not cover modules. Write the page directly and log the state; an unresolvable
+ * or malformed tree still refuses.
  */
 static bool mkp_unprotect = true;
 module_param(mkp_unprotect, bool, 0444);
@@ -94,8 +107,26 @@ MODULE_PARM_DESC(mkp_unprotect, "Destroy the MKP handle over a target page befor
 #define MKP_NODE_ADDR_OFF	0x18
 #define MKP_NODE_SIZE_OFF	0x20
 #define MKP_NODE_HANDLE_OFF	0x28
+#define MKP_HVC_DESTROY_HANDLE	33
 
-typedef int (*mkp_destroy_fn)(uint32_t policy, uint32_t handle);
+/*
+ * The DESTROY_HANDLE HVC exactly as mkp.ko's own wrapper issues it:
+ * id = 0x82000000 | (policy & 0x1f) << 11 | 33, x1 = handle, x2..x7 = 0,
+ * success iff the returned x0 is 0. Issued directly through the kernel's
+ * exported __arm_smccc_hvc rather than by calling mkp.ko's wrapper through a
+ * function pointer: under 5.10 CLANG CFI an indirect call must target a
+ * __cfi_jt trampoline, and a kprobe-resolved function address is not one.
+ */
+static int mkp_destroy_handle_hvc(uint32_t policy, uint32_t handle)
+{
+	struct arm_smccc_res res;
+	unsigned long id = 0x82000000UL |
+			   (((unsigned long)policy & 0x1f) << 11) |
+			   MKP_HVC_DESTROY_HANDLE;
+
+	arm_smccc_hvc(id, handle, 0, 0, 0, 0, 0, 0, &res);
+	return res.a0 ? -1 : 0;
+}
 
 struct mkp_done_range {
 	unsigned long addr;
@@ -108,7 +139,7 @@ static int nr_mkp_done;
 
 
 #define PACIASP   0xd503233fu
-#define BTI_C     0xd503245fu
+#define SG_BTI_C  0xd503245fu
 #define MOV_X0_0  0xd2800000u
 #define RET       0xd65f03c0u
 
@@ -188,15 +219,28 @@ static unsigned long sg_module_symbol(struct module *m, const char *name)
 	return 0;
 }
 
+static u32 mkp_policy_ctrl(struct module *mkp, bool *ok)
+{
+	unsigned long pc = sg_module_symbol(mkp, "policy_ctrl");
+
+	*ok = false;
+	if (!pc || !sg_ptr_ok((void *)pc))
+		return 0;
+	*ok = true;
+	return READ_ONCE(*(u32 *)pc);
+}
+
 static int mkp_unprotect_page(unsigned long addr)
 {
 	struct module *mkp;
-	struct rb_node *n;
+	struct rb_node *root, *n;
 	struct page *page;
-	mkp_destroy_fn destroy;
-	unsigned long rb, ipa, daddr = 0;
+	unsigned long rb, ipa;
 	unsigned long a = 0, sz = 0;
 	uint32_t handle = 0;
+	unsigned int depth = 0;
+	bool pc_ok;
+	u32 pc_val;
 	int i, found = 0, ret;
 
 	mkp = sg_find_module("mkp");
@@ -218,10 +262,15 @@ static int mkp_unprotect_page(unsigned long addr)
 		pr_err("sgpatch: mkp_rbtree not resolvable; refusing to write\n");
 		return -ENOENT;
 	}
-	n = ((struct rb_root *)rb)->rb_node;
+	root = ((struct rb_root *)rb)->rb_node;
+	n = root;
 	while (n) {
-		if (!sg_ptr_ok(n))
-			break;
+		if (!sg_ptr_ok(n) || depth >= 128) {
+			pr_err("sgpatch: mkp rbtree walk %s (node %px, depth %u); refusing to write\n",
+			       sg_ptr_ok(n) ? "exceeded" : "hit an invalid node", n, depth);
+			return -ENOENT;
+		}
+		depth++;
 		a = *(unsigned long *)((char *)n + MKP_NODE_ADDR_OFF);
 		sz = *(unsigned long *)((char *)n + MKP_NODE_SIZE_OFF);
 		if (a && sz && ipa >= a && ipa < a + sz) {
@@ -232,19 +281,19 @@ static int mkp_unprotect_page(unsigned long addr)
 		n = (ipa < a) ? n->rb_left : n->rb_right;
 	}
 	if (!found) {
-		pr_err("sgpatch: no mkp handle covers %px (ipa %pa); refusing to write\n",
-		       (void *)addr, &ipa);
-		return -ENOENT;
+		pc_val = mkp_policy_ctrl(mkp, &pc_ok);
+		if (pc_ok)
+			pr_info("sgpatch: mkp: no handle covers %px (ipa %pa; depth=%u, %s, policy_ctrl=%#x); writing without unprotect\n",
+				(void *)addr, &ipa, depth,
+				root ? "tree non-empty" : "rbtree empty", pc_val);
+		else
+			pr_info("sgpatch: mkp: no handle covers %px (ipa %pa; depth=%u, %s); writing without unprotect\n",
+				(void *)addr, &ipa, depth,
+				root ? "tree non-empty" : "rbtree empty");
+		return 0;
 	}
 
-	ret = resolve_one("mkp_destroy_handle_hvc_call", &daddr);
-	if (ret || !daddr) {
-		pr_err("sgpatch: mkp_destroy_handle_hvc_call unresolvable (%d); refusing to write\n",
-		       ret);
-		return ret ? ret : -ENOENT;
-	}
-	destroy = (mkp_destroy_fn)daddr;
-	ret = destroy(MKP_POLICY_DRV, handle);
+	ret = mkp_destroy_handle_hvc(MKP_POLICY_DRV, handle);
 	if (ret) {
 		pr_err("sgpatch: mkp destroy(handle %#x) returned %d; refusing to write\n",
 		       handle, ret);
@@ -282,7 +331,7 @@ static int patch_words(unsigned long addr, const u32 *words, size_t count)
 
 static int patch_one(const char *name)
 {
-	const u32 patch[3] = { BTI_C, MOV_X0_0, RET };
+	const u32 patch[3] = { SG_BTI_C, MOV_X0_0, RET };
 	unsigned long addr;
 	u32 entry, next, third;
 	int ret;
@@ -295,7 +344,7 @@ static int patch_one(const char *name)
 	entry = READ_ONCE(*(u32 *)addr);
 	next = READ_ONCE(*((u32 *)addr + 1));
 	third = READ_ONCE(*((u32 *)addr + 2));
-	if (entry != PACIASP && entry != BTI_C && !is_scs_store(entry) && !force) {
+	if (entry != PACIASP && entry != SG_BTI_C && !is_scs_store(entry) && !force) {
 		pr_info("sgpatch: %s at %px: entry %08x is not a recognised prologue, skipped\n",
 			name, (void *)addr, entry);
 		return -EINVAL;
