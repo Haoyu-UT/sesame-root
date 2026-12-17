@@ -6,17 +6,22 @@
  * kretprobe/tracepoint path) and, for Scope B, the credential pair's post
  * handler (called from the sys_enter/sys_exit tracepoints):
  *
- *   do_execveat_common_entry_handler   6.6 `_new` — the check and its userspace report
+ *   do_execveat_common_entry_handler   6.6+ `_new` — the check and its userspace report
  *   oplus_exe_block_ret_handler        5.10/6.1  — the block decision and the SIGKILL
  *   oplus_root_check_post_handler      all three — the credential pair's type-0 report and
  *                                      SIGKILL (Scope B: keeps an app-uid `su` from tripping
  *                                      the daemon's anti-root reboot on a locked unit)
+ *   oplus_root_check_succ_upload       6.18 `_new` — the shared new-generation credential
+ *                                      upload (set*id kprobes and the syscall kretprobes)
+ *   report_security_event              6.18 `_new` — the harden/exec security-event report
  *
  * Symbols resolve through kprobes by name (module symbols are in kallsyms with
  * CONFIG_KALLSYMS_ALL), never through /proc/kallsyms or sysfs. Each entry must be
- * `paciasp` or the SCS prologue unless force=1; the first two instructions become
- * `mov x0, #0; ret` through a writable vmap alias, and the saved words are restored
- * on unload. The KCFI type hash at entry-4 is not touched.
+ * `paciasp`, `bti c`, or the SCS prologue unless force=1; the first three
+ * instructions become `bti c; mov x0, #0; ret` through a writable vmap alias, and
+ * the saved words are restored on unload. The leading `bti c` is a landing pad on
+ * CONFIG_ARM64_BTI_KERNEL=y (a hint/NOP otherwise); the KCFI type hash at
+ * entry-4 is not touched.
  *
  * symbol=  comma-separated override list; entries that do not resolve or do not
  *          look like a function entry are skipped, and the load fails only when
@@ -50,9 +55,19 @@
 
 #define MAX_TARGETS 8
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+/* 6.18 `_new` adds live credential reports behind oplus_root_check_succ_upload
+ * and the harden/exec security-event reporter; keep the older names too so one
+ * source list still covers the shared `_new` symbols. */
+static char *symbol =
+	"do_execveat_common_entry_handler,oplus_exe_block_ret_handler,"
+	"oplus_root_check_post_handler,oplus_root_check_succ_upload,"
+	"report_security_event";
+#else
 static char *symbol =
 	"do_execveat_common_entry_handler,oplus_exe_block_ret_handler,"
 	"oplus_root_check_post_handler";
+#endif
 module_param(symbol, charp, 0444);
 MODULE_PARM_DESC(symbol, "Comma-separated guard handlers to neutralise");
 
@@ -93,12 +108,13 @@ static int nr_mkp_done;
 
 
 #define PACIASP   0xd503233fu
+#define BTI_C     0xd503245fu
 #define MOV_X0_0  0xd2800000u
 #define RET       0xd65f03c0u
 
 struct target {
 	unsigned long addr;
-	u32 saved[2];
+	u32 saved[3];
 };
 
 static struct target targets[MAX_TARGETS];
@@ -266,9 +282,9 @@ static int patch_words(unsigned long addr, const u32 *words, size_t count)
 
 static int patch_one(const char *name)
 {
-	const u32 patch[2] = { MOV_X0_0, RET };
+	const u32 patch[3] = { BTI_C, MOV_X0_0, RET };
 	unsigned long addr;
-	u32 entry, next;
+	u32 entry, next, third;
 	int ret;
 
 	ret = resolve_one(name, &addr);
@@ -278,7 +294,8 @@ static int patch_one(const char *name)
 	}
 	entry = READ_ONCE(*(u32 *)addr);
 	next = READ_ONCE(*((u32 *)addr + 1));
-	if (entry != PACIASP && !is_scs_store(entry) && !force) {
+	third = READ_ONCE(*((u32 *)addr + 2));
+	if (entry != PACIASP && entry != BTI_C && !is_scs_store(entry) && !force) {
 		pr_info("sgpatch: %s at %px: entry %08x is not a recognised prologue, skipped\n",
 			name, (void *)addr, entry);
 		return -EINVAL;
@@ -300,9 +317,11 @@ static int patch_one(const char *name)
 	targets[nr_targets].addr = addr;
 	targets[nr_targets].saved[0] = entry;
 	targets[nr_targets].saved[1] = next;
+	targets[nr_targets].saved[2] = third;
 	nr_targets++;
-	pr_info("sgpatch: %s at %px patched (readback=%08x %08x)\n", name,
-		(void *)addr, READ_ONCE(*(u32 *)addr), READ_ONCE(*((u32 *)addr + 1)));
+	pr_info("sgpatch: %s at %px patched (readback=%08x %08x %08x)\n", name,
+		(void *)addr, READ_ONCE(*(u32 *)addr), READ_ONCE(*((u32 *)addr + 1)),
+		READ_ONCE(*((u32 *)addr + 2)));
 	return 0;
 }
 

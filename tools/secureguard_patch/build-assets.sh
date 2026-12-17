@@ -1,18 +1,20 @@
 #!/bin/sh
 # Build every per-KMI sgpatch asset and stage it into the app.
 #
-#   sh build-assets.sh            build all four, verify, copy into assets/
+#   sh build-assets.sh            build all five, verify, copy into assets/
 #   sh build-assets.sh --check    verify the shipped assets only (no build)
 #
-# One build per KMI (android12-5.10, android13-5.15, android14-6.1, android15-6.6): the KMI
-# fixes the module ABI, so the tree's patch level is not a build axis
-# (secureguard-patch-plan.md §15). Every build is checked before it is staged:
-# `.gnu.linkonce.this_module` must equal the size in that line's retail guard
-# module — the check that caught the 1024-vs-1088 config mistake.
+# One build per KMI (android12-5.10, android13-5.15, android14-6.1, android15-6.6,
+# android17-6.18): the KMI fixes the module ABI, so the tree's patch level is not a
+# build axis (secureguard-patch-plan.md §15). Every build is checked before it is
+# staged: `.gnu.linkonce.this_module` must equal the size in that line's retail
+# guard module — the check that caught the 1024-vs-1088 config mistake.
 #
 # Inputs are bytes on disk in this workspace (gitignored), so this is a rebuild
 # recipe, not a hermetic build:
 #   external/ack-{5.10.246,6.1.138,6.6.66}              ACK source trees
+#   external/android17-6.18                             6.18 tree (pinned to the
+#                                                       6.18.21 commit in the row)
 #   external/test-kernels/<release>/Image-<release>     target configs (IKCONFIG)
 #   external/port/.../*.ko                              retail guard, layout truth
 #
@@ -131,7 +133,25 @@ pin_sublevel() {
     echo "$ps_wt"
 }
 
-# one <kmi> <tree> <image|-> <config> <localversion> <vendor-ko> [strip] [sublevel]
+# pin_commit <label> <tree> <commit>: a detached worktree at the exact target
+# commit. The 6.18 KMI branch moved (6.18.24 dropped 8 pkvm_el2_module KABI
+# reserves, shrinking struct module by 0x40), so HEAD is not a safe build base.
+pin_commit() {
+    pc_label=$1
+    pc_tree=$2
+    pc_commit=$3
+    pc_short=$(printf '%.12s' "$pc_commit")
+    pc_wt=$BUILD_ROOT/src-$pc_label-$pc_short
+    if [ ! -d "$pc_wt" ]; then
+        mkdir -p "$BUILD_ROOT"
+        git -C "$pc_tree" worktree prune >/dev/null 2>&1 || true
+        git -C "$pc_tree" worktree add --detach "$pc_wt" "$pc_commit" >/dev/null 2>&1 ||
+            { echo "cannot create a pinned worktree of $pc_tree at $pc_commit" >&2; exit 1; }
+    fi
+    echo "$pc_wt"
+}
+
+# one <kmi> <tree> <image|-> <config> <localversion> <vendor-ko> [strip] [sublevel] [commit]
 one() {
     o_kmi=$1
     o_tree=$2
@@ -141,6 +161,7 @@ one() {
     o_vendor=$6
     o_strip=${7:-keep}
     o_sub=${8:-}
+    o_commit=${9:-}
     o_asset=$ASSETS/sgpatch-$o_kmi.ko
 
     if [ "$CHECK" -eq 1 ]; then
@@ -158,7 +179,9 @@ one() {
         o_cfgfile=$BUILD_ROOT/config-$o_kmi.txt
         config_from_image "$o_img" "$o_cfgfile" "$o_strip"
     fi
-    if [ -n "$o_sub" ]; then
+    if [ -n "$o_commit" ]; then
+        o_src=$(pin_commit "$o_kmi" "$o_tree" "$o_commit")
+    elif [ -n "$o_sub" ]; then
         o_src=$(pin_sublevel "$o_kmi" "$o_tree" "$o_sub")
     else
         o_src=$(clean_tree "$o_kmi" "$o_tree")
@@ -201,6 +224,13 @@ one android15-6.6 \
     "$REPO/external/test-kernels/6.6.66-android15-8-g29d86c5fc9dd-abogki428889875-4k/Image-6.6.66-android15-8-g29d86c5fc9dd-abogki428889875-4k" \
     - -android15-8-g29d86c5fc9dd-abogki428889875-4k \
     "$REPO/external/port/secureguard-patch-device-2026-11-27/modules/oplus_secure_guard_new-retail.ko"
+
+one android17-6.18 \
+    "$REPO/external/android17-6.18" - \
+    "$REPO/external/port/cph2695-a5pro-2026-12-17/config-6.18.21-nobtf.txt" \
+    -android17-5-o-g4db87b1471c8-4k \
+    "$REPO/external/port/cph2695-a5pro-2026-12-17/modules/oplus_secure_guard_new.ko" \
+    keep "" 30c0eaeef78d5c19f687ad8418c27b76353ab261
 
 echo
 sha256sum "$ASSETS"/sgpatch-*.ko 2>/dev/null || true
