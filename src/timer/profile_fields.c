@@ -117,7 +117,7 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
         "init_task", "init_cred", "root_task_group", "empty_zero_page",
         "selinux_state", "selinux_blob_sizes", "security_hook_heads",
         "nf_logger", "loggers_0_1", "boot_id", "panic_on_warn", "root_user",
-        "init_user_ns", "init_ucounts", "init_groups",
+        "init_user_ns", "init_ucounts", "init_groups", "sig_enforce",
     };
     static const char *const struct_keys[] = {
         "task", "cred", "waiter", "rt_mutex", "selinux_state",

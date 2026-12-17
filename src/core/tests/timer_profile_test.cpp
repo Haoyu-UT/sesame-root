@@ -29,7 +29,8 @@ namespace {
       "root_user": "0x2000740",
       "init_user_ns": "0x20004b0",
       "init_ucounts": "0x2001fc8",
-      "init_groups": "0x2001a60"
+      "init_groups": "0x2001a60",
+      "sig_enforce": null
     },
     "struct": {
       "task": {
