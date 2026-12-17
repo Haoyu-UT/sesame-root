@@ -27,6 +27,7 @@ Usage:
     tools/ship_golden_profiles.py --check        # report unbundled goldens, exit 1
     tools/ship_golden_profiles.py --apply        # render + index the missing ones
     tools/ship_golden_profiles.py --refresh-all  # rewrite every store-derived asset
+    tools/ship_golden_profiles.py --refresh --force  # drop asset-only facts explicitly
 
 Paths default to this checkout; override with --store/--assets.
 """
@@ -313,7 +314,13 @@ def compose_document(entry):
 
 
 def fact_mismatches(entry, asset_path):
-    """The asset's facts that are absent or differ from the store's document."""
+    """The facts where the asset and the store's document disagree.
+
+    Symmetric on purpose: an asset-only key is a mismatch too (the store
+    would otherwise silently lose it on the next refresh), and a non-null
+    asset value over a store null is reported because the store cannot
+    assert it. Structural keys (FACT_SKIP) are ignored in both directions.
+    """
     expected = compose_document(entry)
     actual = _cleaned_asset(asset_path)
     if expected is None or actual is None:
@@ -321,20 +328,57 @@ def fact_mismatches(entry, asset_path):
     expected = flatten_facts(expected)
     actual = flatten_facts(actual)
     mismatched = []
-    for key in sorted(expected):
+    for key in sorted(set(expected) | set(actual)):
         if key in FACT_SKIP:
             continue
-        wanted = expected[key]
-        # A null in the store is not an opinion; presence is the fact the
-        # store can assert.
-        if wanted is None:
+        if key not in expected:
+            mismatched.append((key, "<absent in store>", actual[key]))
             continue
+        wanted = expected[key]
         got = actual.get(key, MISSING)
+        # A null in the store is not an opinion; a non-null asset value is
+        # still reported because a refresh from the store would erase it.
+        if wanted is None:
+            if got is not MISSING and got is not None:
+                mismatched.append((key, None, got))
+            continue
         if got is MISSING:
             mismatched.append((key, wanted, "<absent>"))
         elif got != wanted:
             mismatched.append((key, wanted, got))
     return mismatched
+
+
+def asset_only_facts(entry, asset_path):
+    """Asset facts a store refresh cannot assert: keys absent from the store
+    document, or non-null asset values where the store states null.
+
+    Refreshing an asset with such facts would erase them from the bundle; the
+    refresh paths refuse unless the operator passes --force.
+    """
+    expected = compose_document(entry)
+    actual = _cleaned_asset(asset_path)
+    if expected is None or actual is None:
+        return []
+    expected = flatten_facts(expected)
+    actual = flatten_facts(actual)
+    keys = []
+    for key in sorted(actual):
+        if key in FACT_SKIP:
+            continue
+        if key not in expected or (expected[key] is None and actual[key] is not None):
+            keys.append(key)
+    return keys
+
+
+def _refuse_drop_reason(keys):
+    shown = ", ".join(keys[:6])
+    if len(keys) > 6:
+        shown += f" (+{len(keys) - 6} more)"
+    return (
+        f"refusing to overwrite: asset has facts the store cannot assert ({shown}); "
+        "update the store or pass --force"
+    )
 
 
 def mm_struct_stride(directory, meta=None):
@@ -637,6 +681,11 @@ def main():
         "--only", action="append", default=[],
         help="limit to releases matching any given substring (debugging)",
     )
+    parser.add_argument(
+        "--force", action="store_true",
+        help="overwrite an asset even when it carries facts the store cannot assert "
+             "(explicitly dropping them)",
+    )
     args = parser.parse_args()
     if args.check and (args.apply or args.refresh or args.refresh_all):
         parser.error("--check is mutually exclusive with --apply/--refresh/--refresh-all")
@@ -667,6 +716,11 @@ def main():
             except PipelineChoiceRequired as error:
                 failed.append((release, str(error)))
                 continue
+            if not args.force:
+                lost = asset_only_facts(entry, asset_path)
+                if lost:
+                    failed.append((release, _refuse_drop_reason(lost)))
+                    continue
             try:
                 text = asset_text(entry)
             except Exception as error:  # noqa: BLE001 - report each entry, keep going
@@ -828,6 +882,11 @@ def main():
             if not first.startswith("# SHIPPED GOLDEN"):
                 failures.append((entry["release"], "asset is hand-finished; not overwritten"))
                 continue
+            if not args.force:
+                lost = asset_only_facts(entry, asset_path)
+                if lost:
+                    failures.append((entry["release"], _refuse_drop_reason(lost)))
+                    continue
         if "choice_pipeline_order" not in entry:
             try:
                 entry["choice_pipeline_order"] = choose_pipeline_order(
