@@ -1,11 +1,15 @@
 # Timer route — 6.18 GKI proxy execution disables the killable trigger unless `sched_proxy_exec=0`
 
 **Status: established in QEMU 2026-12-18 on the CPH2695 6.18.21 Image; extractor guard
-implemented 2026-12-18.** Applies to every 6.18 kernel built with `CONFIG_SCHED_PROXY_EXEC=y`
-(GKI `android17-6.18` has it; 5.10 / 5.15 / 6.1 / 6.6 do not). On the device the requirement is
-met by the bootloader: the CPH2695 vendor_boot embedded DTBO's `/chosen/bootargs` carries
-`sched_proxy_exec=0` (the `vendor_boot` header `cmdline` field itself only carries
-`bootopt=64S3,32N2,64N2 nohugevmalloc bootconfig buildvariant=user`).
+implemented 2026-12-18.** Applies to every kernel built with `CONFIG_SCHED_PROXY_EXEC=y` whose
+`__sched_proxy_exec` static key defaults **enabled** (`DEFINE_STATIC_KEY_TRUE`, the 6.18 GKI
+layout) when the timer trigger is `killable`. GKI 6.12 also sets `CONFIG_SCHED_PROXY_EXEC=y`,
+but its static key is `DEFINE_STATIC_KEY_FALSE` (default disabled; the QEMU 6.12.69 probe reads
+`/sys/kernel/sched_proxy_exec/enable = 0` without a token), so 6.12 profiles are unaffected
+unless a cmdline enables it. 5.10 / 5.15 / 6.1 / 6.6 do not carry the option. On the CPH2695
+device the requirement is met by the bootloader: the CPH2695 vendor_boot embedded DTBO's
+`/chosen/bootargs` carries `sched_proxy_exec=0` (the `vendor_boot` header `cmdline` field itself
+only carries `bootopt=64S3,32N2,64N2 nohugevmalloc bootconfig buildvariant=user`).
 
 ## What happens with proxy execution on
 
@@ -62,31 +66,39 @@ This is not a patched kernel and not a payload/offset problem: `begin_new_exec()
 
 ## Extractor guard (2026-12-18)
 
-The extractor now refuses to emit a timer block unless the 6.18 proxy-execution dependency is
-proven satisfied:
+The extractor now refuses to emit a timer block unless the proxy-execution dependency is proven
+satisfied:
 
-- **Condition:** the image's embedded IKCONFIG has `CONFIG_SCHED_PROXY_EXEC=y` and the timer
-  analysis derived `timer.trigger = killable`. (Older families and `core_state` triggers are
-  unaffected.)
+- **Condition:** the image's embedded IKCONFIG has `CONFIG_SCHED_PROXY_EXEC=y`, the timer
+  analysis derived `timer.trigger = killable`, and the effective state is enabled. The effective
+  state is the last valid cmdline token, else the image's static-key default, read from
+  `__sched_proxy_exec` (`enabled` word = 1 in `.data`; 0 in `.bss` — the 6.12 layout). The
+  initial word is read from the Image with the image-relative symbol offset; an unreadable or
+  non-0/1 key fails closed.
 - **Command-line sources:** the Android boot header `cmdline` (v3/v4 offset 44), the
   `vendor_boot` header `cmdline`, the `vendor_boot` embedded DTBO `/chosen/bootargs`, and
   `dtbo.img` `/chosen/bootargs`. The CPH2695 token is in the vendor_boot embedded DTBO.
 - **Parsing:** mirrors `setup_proxy_exec()` + `kstrtobool()` — the last valid
   `sched_proxy_exec=` token wins; `0`/`n`/`N`/`f`/`F`/`off` disable, `1`/`y`/`Y`/`t`/`T`/`on`
   or a bare token enable; malformed values are ignored (leaving the previous state); no token
-  leaves the GKI default enabled.
-- **Decision:** without a proven `sched_proxy_exec=0`, the timer fragment/evidence/pipeline is
-  omitted with a warning naming the reason. A missing command line (raw Image, no
-  vendor_boot/dtbo sidecars) fails closed. On a patched-native image (`facts_only`), the
-  extractor exits 6 with the guard reason instead of producing a timer-only profile; on an image
-  with a feasible native route, the native profile is still emitted without a timer block.
+  leaves the image's static-key default.
+- **Decision:** when the effective state is enabled (or the initial word cannot be read), the
+  timer fragment/evidence/pipeline is omitted with a warning naming the reason. A default-enabled
+  image with no supplied command line (raw Image, no vendor_boot/dtbo sidecars) fails closed. A
+  default-disabled image (6.12) with no enabling token passes without sidecars. On a
+  patched-native image (`facts_only`), the extractor exits 6 with the guard reason instead of
+  producing a timer-only profile; on an image with a feasible native route, the native profile
+  is still emitted without a timer block.
 - **Integration:** extracting the CPH2695 Image with
   `devices/OP5EBBL1/{vendor_boot.img,dtbo.img}` logs
   `info: timer: sched_proxy_exec=0 found in vendor_boot dtb /chosen/bootargs
   (sched_proxy_exec=0)` and emits the timer block; flipping the token in a copy to
-  `sched_proxy_exec=1` drops the timer block and exits 6 with the guard reason. Unit tests cover
-  the `kstrtobool` spellings, last-valid-wins, malformed tokens, absent/no-cmdline fail-closed,
-  boot/vendor_boot/DTBO cmdline extraction and the non-applicable cases.
+  `sched_proxy_exec=1` drops the timer block and exits 6 with the guard reason. Re-running the
+  full store derivation (all 72 option-bearing entries, baseline vs guarded extractor, on
+  temporary store copies) produces identical options for every entry. Unit tests cover the
+  `kstrtobool` spellings, last-valid-wins, malformed tokens, static-key default true/false/BSS/
+  unreadable, absent/no-cmdline cases, boot/vendor_boot/DTBO cmdline extraction and the
+  non-applicable cases.
 
 The runtime sysfs probe remains a useful complement (the timer tool currently does not read
 `/sys/kernel/sched_proxy_exec/enable`; a ROM's SELinux policy may deny a shell read). The

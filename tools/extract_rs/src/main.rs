@@ -585,7 +585,8 @@ fn run(cli: &Cli) -> Result<i32> {
             );
             return None;
         }
-        proxy_exec::timer_proxy_exec_block(config_proxy, trigger, &decision)
+        let default_enabled = proxy_exec::default_enabled_from_image(&ks.symbols, &boot.kernel);
+        proxy_exec::timer_proxy_exec_block(config_proxy, default_enabled, trigger, &decision)
     });
     let timer_fragment_json = if let Some(reason) = &proxy_guard {
         eprintln!("warning: timer: {reason}; timer block omitted");
