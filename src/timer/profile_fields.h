@@ -51,6 +51,10 @@ struct timer_profile
     int has_trace;
     unsigned timer_node_off; /* 0 = absent */
     unsigned trigger;        /* 1 = killable, 2 = core_state; 0 = missing */
+    /* selinux_state field bytes: enforcing 0 (5.4: 1), initialized 2
+     * (6.6+: 1). Profile values override the release defaults. */
+    unsigned selinux_enforcing_off;
+    unsigned selinux_initialized_off;
 };
 
 #define TIMER_PROFILE_MAX_BYTES (1u << 20)
