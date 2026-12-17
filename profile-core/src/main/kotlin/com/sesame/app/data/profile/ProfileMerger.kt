@@ -79,7 +79,7 @@ object ProfileMerger {
     private fun cleaned(layer: ValueMap?): ValueMap? {
         if (layer == null) return null
         require(ProfileResolver.isCleanedShape(layer)) {
-            "the profile is not the cleaned v3 layout; regenerate it with this build"
+            "the profile is not the cleaned v4 layout; regenerate it with this build"
         }
         val schema = (layer["schema_version"] as? Number)?.toInt()
         require(schema == ProfileResolver.ProfileSchemaVersion) {

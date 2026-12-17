@@ -9,7 +9,7 @@ import org.junit.Test
 
 class LockSourceEditTest {
     private val document = """
-        schema_version = 3
+        schema_version = 4
         release = "6.1.138-test"
         devices = null
         kernel {

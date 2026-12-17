@@ -19,7 +19,7 @@ class ProfileMergerTest {
 
     private fun document(release: String, overrides: Map<String, Any?> = emptyMap()): ValueMap =
         valueMapOf(
-            "schema_version" to 3L,
+            "schema_version" to 4L,
             "release" to release,
             "devices" to null,
             "kernel" to valueMapOf(
@@ -118,7 +118,7 @@ class ProfileMergerTest {
     }
 
     @Test
-    fun `an older schema layer is refused before the merge stamps v3`() {
+    fun `an older schema layer is refused before the merge stamps v4`() {
         val old = document(device).apply { put("schema_version", 2L) }
         val error = assertThrows(IllegalArgumentException::class.java) {
             ProfileMerger.resolveMerged(

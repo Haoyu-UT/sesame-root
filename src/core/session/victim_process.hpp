@@ -41,8 +41,18 @@ namespace ghostlock::session::victim {
 
     std::optional<VictimSpawn> spawn_victim(VictimContext &p);
 
+    /* Module-signature enforcement knob (`CONFIG_MODULE_SIG_FORCE` or the
+     * `module.sig_enforce` cmdline). Returns 1 when `/sys/module/module/parameters/
+     * sig_enforce` reads Y/1, 0 when N/0 or the file is absent (CONFIG_MODULE_SIG=n),
+     * -1 on any other read error. */
+    int32_t read_sig_enforce_state(void);
+
     /* Stage verification callbacks. */
     int32_t verify_selinux_stage(void *context);
+
+    /* Success (1) when the sig_enforce knob now reads 0/N; 0 still enforced;
+     * -1 when the knob cannot be read. */
+    int32_t verify_sig_enforce_stage(void *context);
 
     int32_t verify_w2_stage(void *context);
 

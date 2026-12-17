@@ -2,7 +2,7 @@ package com.sesame.app.data
 
 /**
  * The extractor's `--options-out` document: every route, anchor candidate and
- * page-free plan for one image, plus the cleaned v3 profile document. One
+ * page-free plan for one image, plus the cleaned v4 profile document. One
  * parse produces it; the generation flow writes its chosen anchor plan into the
  * document and leaves the route choice to the home picker.
  *
@@ -93,7 +93,7 @@ data class OptionSuperset(
     val release: String,
     val routes: List<OptionRoute>,
     val plans: List<RoutePlans>,
-    /** The cleaned v3 profile document the extractor rendered for this image:
+    /** The cleaned v4 profile document the extractor rendered for this image:
      * the route-superset form. Only the shared anchor is chosen here; the route
      * (and its carrier) is the home picker's at run time. Null when the image
      * has no feasible route. */

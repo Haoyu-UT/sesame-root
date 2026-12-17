@@ -117,7 +117,7 @@ class BuiltinProfilesTest {
                     rendered["ghostlock"].asValueMap()?.get("syscall"),
                 )
                 assertEquals(
-                    3L,
+                    4L,
                     (rendered["schema_version"] as Number).toLong(),
                 )
             }

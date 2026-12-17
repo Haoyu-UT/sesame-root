@@ -1,4 +1,4 @@
-# Kernel Profile Structure (schema v3)
+# Kernel Profile Structure (schema v4)
 
 One document describes one kernel image: the physical pair per device, the kernel
 structures and symbols the engines read, the GhostLock engine's syscall
@@ -29,7 +29,7 @@ error, and a missing key is an error too.
 
 ```
 boot.img ──ghostlock-extract──> options-<release>.json (store: analysis envelope
-                               + the v3 `document`)
+                               + the v4 `document`)
                                    │
                     timer-extract ─┘ merge the timer fragment
                                    │
@@ -53,7 +53,7 @@ export becomes an external profile when the user imports it.
 ## 2. Top level
 
 ```hocon
-schema_version = 3
+schema_version = 4
 release = "5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284"
 
 devices = null            # or devices { <codename> { phys { load = "0x…", offset = "0x…" } } }
@@ -64,7 +64,7 @@ timer = null              # the timer engine; null when the image has no timer b
 
 - `release` is the device's `uname -r` string verbatim. The app refuses a
   document whose release differs from the running kernel.
-- `schema_version` is fixed at `3`. v1/v2 documents are refused, not upgraded.
+- `schema_version` is fixed at `4`. v1/v2/v3 documents are refused, not upgraded.
 - `devices` is `null` or a map of **every** identity the document supports. A
   device the map does not name is refused (fail-closed); there is no neutral
   fallback. The running device's entry supplies
@@ -107,7 +107,7 @@ kernel {
 `image_base` is the image's link-time base (`_text`). Every symbol is an
 image-relative offset, quoted hex; the native adds the runtime KASLR slide.
 
-The fifteen keys are fixed:
+Sixteen required keys, fixed:
 
 | key | meaning | source |
 |---|---|---|
@@ -116,8 +116,15 @@ The fifteen keys are fixed:
 | `nf_logger`, `loggers_0_1` | the netfilter logger anchors (slide checks) | main extractor |
 | `boot_id` | the boot-id word | main extractor |
 | `panic_on_warn`, `root_user`, `init_user_ns`, `init_ucounts`, `init_groups` | the timer engine's symbol kit | timer analyzer |
+| `sig_enforce` | the module-signature enforcement bool; the W1s gate clears it with an 8-byte zero write when sysfs reports enforcement (`null` when absent or unsafe) | main extractor |
 
 `init_ucounts` is `null` on a kernel without ucounts (5.x).
+`sig_enforce` is always stated: the extractor emits an offset only when the
+symbol exists and the next symbol in kallsyms is at least 8 bytes away (the
+leaf write stores 8 bytes), and writes `null` otherwise (`CONFIG_MODULE_SIG_PROTECT`
+compiles the symbol out; hand-filled profiles state `null` until derived). The
+native skips W1s when the value is `null` or `/sys/module/module/parameters/sig_enforce`
+reads `N`.
 
 ### 3.2 `struct.task` (15 offsets)
 
@@ -314,7 +321,7 @@ time.
 ## 8. The store and the tools
 
 - `external/test-kernels/<release>/options-<release>.json` — the extractor's
-  analysis envelope (schema 3): the cleaned `document` (every device pair in
+  analysis envelope (schema 4): the cleaned `document` (every device pair in
   `devices.<codename>.phys`), the image-level `routes`, `pipelines`,
   `pipeline_facts`, `pipeline_order` and `image_base`, and `device_analysis[]`
   (per codename: the pair's `phys_source`, the anchor `candidates` and the

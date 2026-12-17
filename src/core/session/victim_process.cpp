@@ -363,11 +363,50 @@ namespace ghostlock::session::victim {
         stage.spin_armed = 0;
     }
 
+    int32_t read_sig_enforce_state(void) {
+        static constexpr const char *kPath =
+                "/sys/module/module/parameters/sig_enforce";
+        const int fd = open(kPath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            /* CONFIG_MODULE_SIG=n compiles the parameter out: not enforced. */
+            if (errno == ENOENT) return 0;
+            pr_warning("sig_enforce: open %s failed errno=%d\n", kPath, errno);
+            return -1;
+        }
+        char buf[8] = {};
+        errno = 0;
+        const ssize_t got = read(fd, buf, sizeof(buf) - 1);
+        const int32_t read_errno = errno;
+        close(fd);
+        if (got <= 0) {
+            pr_warning("sig_enforce: read %s got=%lld errno=%d\n", kPath,
+                       static_cast<long long>(got), read_errno);
+            return -1;
+        }
+        const char first = buf[0];
+        if (first == 'Y' || first == 'y' || first == '1') return 1;
+        if (first == 'N' || first == 'n' || first == '0') return 0;
+        pr_warning("sig_enforce: unexpected value byte=0x%02x\n",
+                   static_cast<unsigned>(static_cast<unsigned char>(first)));
+        return -1;
+    }
+
     int32_t verify_selinux_stage(void *context) {
         (void) context;
         if (!attack::check_selinux_off()) return 0;
         pr_success("SELinux permissive\n");
         return 1;
+    }
+
+    int32_t verify_sig_enforce_stage(void *context) {
+        (void) context;
+        const int32_t state = read_sig_enforce_state();
+        if (state < 0) return -1;
+        if (state == 0) {
+            pr_success("sig_enforce cleared\n");
+            return 1;
+        }
+        return 0;
     }
 
     int32_t verify_w2_stage(void *context) {

@@ -19,6 +19,7 @@ use-after-free。写入靠的是 rb-erase 的附带效果：一个没有子节�
 | 阶段 | 结果 |
 |---|---|
 | W1 | SELinux 切到 permissive（`enforcing = 0`，`initialized` 置位） |
+| W1s（条件） | 若 `/sys/module/module/parameters/sig_enforce` 读出 `Y` 且 profile 的 `sig_enforce` 不为 `null`，用一次 8 字节零写入在交接前清除模块签名门禁 |
 | W2 | 把一个活动子进程的凭据换成 `init_cred`（`child uid = 0`） |
 | W3 | 清除子进程的 `TIF_SECCOMP` 与 `seccomp.mode` |
 | 交接 | root 脚本以 `uid=0` 运行，并 late-load KernelSU |

@@ -8,7 +8,7 @@ import org.junit.Test
 
 /**
  * The document parser: text in, entries out, as authored. It does not convert
- * or upgrade a layout — schema v3 is enforced by the resolver, and a v1/v2 (or
+ * or upgrade a layout — schema v4 is enforced by the resolver, and a v1/v2/v3 (or
  * unversioned) document is refused there.
  */
 class ExternalProfileStoreTest {
@@ -20,7 +20,7 @@ class ExternalProfileStoreTest {
             [
               {
                 "release": "$release",
-                "schema_version": 3,
+                "schema_version": 4,
                 "route": { "select_stack": { "waiter_shift": -2 } }
               }
             ]
@@ -44,7 +44,7 @@ class ExternalProfileStoreTest {
         val text = """
             include "included.conf"
             release = "$release"
-            schema_version = 3
+            schema_version = 4
         """.trimIndent()
 
         val entries = ProfileDocumentParser.entries(text) { target ->

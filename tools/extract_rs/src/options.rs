@@ -26,7 +26,7 @@ use crate::analysis::RouteVerdict;
 use crate::anchor::{self, W1Scratch};
 use crate::pipeline::{PipelineFacts, PipelineOption};
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// An operator acceptance of a conditioned page-free pair
 /// (`--accept-conditioned`). The pair is named, never addressed: the anchor
@@ -91,7 +91,7 @@ pub struct Superset {
     /// the envelope's verdicts; the document carries no chain list.
     #[serde(default)]
     pub pipeline_order: Vec<String>,
-    /// The cleaned v3 profile document for this image: the route-superset form
+    /// The cleaned v4 profile document for this image: the route-superset form
     /// (every feasible syscall with its carriers, the shared anchor/scratch)
     /// and every device pair the entry derived, in the schema shape
     /// (`devices.<codename>.phys`). Null when the image has no feasible route.
@@ -597,7 +597,7 @@ fn page_free_plan(
     }
 }
 
-/// The cleaned v3 route-superset document for this image: every feasible
+/// The cleaned v4 route-superset document for this image: every feasible
 /// syscall with its carriers, the shared anchor/scratch, and the primary
 /// device's pair. The store records it; the CLI prints it and the ship reads
 /// it. Null when no route is feasible (the image yields no profile).

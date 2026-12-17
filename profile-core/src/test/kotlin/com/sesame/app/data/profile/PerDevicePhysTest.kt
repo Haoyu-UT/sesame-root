@@ -13,7 +13,7 @@ class PerDevicePhysTest {
         load: Any? = valueMapOf("diting" to "0xa8000000", "duchamp" to 0x40000000L),
         offset: Any? = valueMapOf("diting" to null, "duchamp" to 0x40000000L),
     ): ValueMap = valueMapOf(
-        "schema_version" to 3L,
+        "schema_version" to 4L,
         "release" to "6.1.138-android14-11-g44bda9e8f6e9-ab13792638",
         "devices" to devices(load, offset),
     )

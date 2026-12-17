@@ -11,7 +11,7 @@ import org.junit.Test
 
 class MeasuredOverlayTest {
     private fun document(stride: Long?): ValueMap = valueMapOf(
-        "schema_version" to 3L,
+        "schema_version" to 4L,
         "release" to "5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284",
         "devices" to null,
         "kernel" to valueMapOf(

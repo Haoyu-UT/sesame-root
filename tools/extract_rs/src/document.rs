@@ -1,4 +1,4 @@
-//! The cleaned v3 profile document: one tree builder and one HOCON renderer.
+//! The cleaned v4 profile document: one tree builder and one HOCON renderer.
 //!
 //! Every artifact that carries profile facts goes through this module — the
 //! runnable cut (`report::render_conf_with_device`), the route superset the
@@ -184,7 +184,7 @@ pub struct DocumentInput<'a> {
 /// Build the document tree.
 pub fn build(input: &DocumentInput<'_>) -> Node {
     let mut entries = vec![
-        ("schema_version", Node::Int(3)),
+        ("schema_version", Node::Int(4)),
         ("release", Node::Str(input.facts.release.to_string())),
         (
             "devices",
@@ -320,6 +320,7 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
         ("nf_logger", "slide_nfulnl_logger"),
         ("loggers_0_1", "slide_loggers_0_1"),
         ("boot_id", "slide_boot_id"),
+        ("sig_enforce", "sig_enforce"),
     ] {
         symbols.push((key, literal_hex(offset_value(source))));
     }

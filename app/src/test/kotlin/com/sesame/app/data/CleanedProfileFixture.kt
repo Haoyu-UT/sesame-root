@@ -1,7 +1,7 @@
 package com.sesame.app.data
 
 /**
- * A minimal cleaned v3 document for the tests that exercise merge/render.
+ * A minimal cleaned v4 document for the tests that exercise merge/render.
  * The caller states only what it cares about; the fixed shape is complete.
  */
 internal object CleanedProfileFixture {
@@ -12,7 +12,7 @@ internal object CleanedProfileFixture {
         anchor: Map<String, Any?>? = null,
         carrier: String? = null,
     ): ValueMap = valueMapOf(
-        "schema_version" to 3L,
+        "schema_version" to 4L,
         "release" to release,
         "devices" to null,
         "kernel" to valueMapOf(
@@ -33,6 +33,7 @@ internal object CleanedProfileFixture {
                 "init_user_ns" to null,
                 "init_ucounts" to null,
                 "init_groups" to null,
+                "sig_enforce" to null,
             ),
             "struct" to valueMapOf(
                 "task" to valueMapOf(

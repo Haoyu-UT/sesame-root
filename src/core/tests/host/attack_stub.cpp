@@ -40,6 +40,8 @@ namespace ghostlock::attack {
 
     uintptr_t perf_find_task(void) { return 0; }
 
+    PerfProbe perf_probe(void) { return PerfProbe{}; }
+
     void timer_reset(void) {}
 
     void timer_mark(const char *label) { (void) label; }

@@ -106,7 +106,7 @@ class OptionSupersetTest {
             ),
         )
         val envelope = valueMapOf(
-            "schema_version" to 3L,
+            "schema_version" to 4L,
             "release" to release,
             "kernel_major" to 6L,
             "routes" to valueListOf(

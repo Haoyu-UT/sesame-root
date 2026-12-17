@@ -195,7 +195,7 @@ class ProfileLayerPolicyTest {
          * closed — never a silent bundle fallback — and removing it is the
          * only way out. */
         external.imported = document(bundledRelease, routeWaitMs = 4242)
-            .replace("schema_version = 3", "schema_version = 2")
+            .replace("schema_version = 4", "schema_version = 2")
 
         val refused = controller.load(bundledRelease)
 
@@ -361,14 +361,14 @@ class ProfileLayerPolicyTest {
     fun `an older schema is refused, not upgraded`() = runBlocking {
         val text = document(bundledRelease, routeWaitMs = 4242)
         val variants = listOf(
-            text.replace("schema_version = 3", "schema_version = 2") to
+            text.replace("schema_version = 4", "schema_version = 2") to
                 ProfileResolver.schemaErrorMessage(2),
-            text.replace("schema_version = 3", "schema_version = 1") to
+            text.replace("schema_version = 4", "schema_version = 1") to
                 ProfileResolver.schemaErrorMessage(1),
-            text.replace(Regex("(?m)^schema_version = 3\n"), "") to
+            text.replace(Regex("(?m)^schema_version = 4\n"), "") to
                 ProfileResolver.schemaErrorMessage(null),
             /* A list-form document must be gated exactly like a single object. */
-            "[ { ${text.replace("schema_version = 3", "schema_version = 2")} } ]" to
+            "[ { ${text.replace("schema_version = 4", "schema_version = 2")} } ]" to
                 ProfileResolver.schemaErrorMessage(2),
         )
         for ((old, expected) in variants) {

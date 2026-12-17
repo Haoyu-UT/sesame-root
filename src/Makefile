@@ -260,7 +260,9 @@ HOST_ATTACK_DATAFLOW_SOURCES := \
   core/memory/address_space.cpp \
   core/race/pi_race.cpp \
   core/support/native_resource.cpp \
-  core/support/run_state.cpp
+  core/support/run_state.cpp \
+  core/support/cpu_alloc.c \
+  core/support/cpu_facts.c
 
 HOST_ATTACK_DATAFLOW_INCLUDES := -Icore/tests/host/include -Icore/tests/host -Icore \
   -DTARGET_CONFIG_H=\"$(TARGET_CONFIG)\"

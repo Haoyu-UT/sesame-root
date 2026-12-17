@@ -38,7 +38,7 @@ namespace {
         return condition;
     }
 
-    ghostlock::runtime::RunResult run_once() {
+    ghostlock::runtime::RunResult run_once(uint64_t sig_enforce_offset = 0) {
         ghostlock::profile::kernel_offsets decoded{};
         decoded.meta.kernel_major = 6;
         decoded.execution.w1_attempts = 3;
@@ -46,13 +46,14 @@ namespace {
         decoded.execution.w2_attempts = 4;
         decoded.execution.w3_chain_rounds = 2;
         decoded.execution.w3_attempts = 3;
+        decoded.offsets.sig_enforce = sig_enforce_offset;
         ghostlock::session::g_exploit_session.profile =
                 ghostlock::profile::TargetProfile::from(&decoded);
         return ghostlock::runtime::Pipeline<
             ghostlock::session::frontend::RootChildPolicy,
             ghostlock::session::backend::Cve2026_43499Policy,
             ghostlock::route::SelectPolicy>::run(
-            ghostlock::session::g_exploit_session, decoded, nullptr, true);
+            ghostlock::session::g_exploit_session, decoded, nullptr);
     }
 
     bool test_happy_path() {
@@ -126,6 +127,67 @@ namespace {
         return ok;
     }
 
+    bool test_sig_enforce_skipped_without_symbol() {
+        reset_script();
+        script().sig_enforce_state = 1;
+        const auto result = run_once(0);
+        bool ok = true;
+        ok &= expect(result.code == ghostlock::runtime::RunCode::Completed,
+                     "sig-skip: pipeline completes");
+        ok &= expect(count_calls("sig_enforce_state") == 0,
+                     "sig-skip: no sysfs read without the profile symbol");
+        ok &= expect(count_calls("verify_sig_enforce") == 0,
+                     "sig-skip: no verify without the profile symbol");
+        return ok;
+    }
+
+    bool test_sig_enforce_off_skips_write() {
+        reset_script();
+        script().sig_enforce_state = 0;
+        const auto result = run_once(0x245dc60);
+        bool ok = true;
+        ok &= expect(result.code == ghostlock::runtime::RunCode::Completed,
+                     "sig-off: pipeline completes");
+        ok &= expect(count_calls("sig_enforce_state") == 1,
+                     "sig-off: sysfs read once");
+        ok &= expect(count_calls("verify_sig_enforce") == 0,
+                     "sig-off: no write/verify when enforcement is off");
+        return ok;
+    }
+
+    bool test_sig_enforce_write_retries_then_verifies() {
+        reset_script();
+        script().sig_enforce_state = 1;
+        script().verify_sig_enforce = {0, 1};
+        const auto result = run_once(0x245dc60);
+        bool ok = true;
+        ok &= expect(result.code == ghostlock::runtime::RunCode::Completed,
+                     "sig-write: pipeline completes");
+        ok &= expect(count_calls("verify_sig_enforce") == 2,
+                     "sig-write: verify retried once then succeeded");
+        const auto &calls = script().calls;
+        const auto state = std::find(calls.begin(), calls.end(), "sig_enforce_state");
+        const auto verify_sig = std::find(calls.begin(), calls.end(), "verify_sig_enforce");
+        const auto verify_w2 = std::find(calls.begin(), calls.end(), "verify_w2");
+        ok &= expect(state != calls.end() && verify_sig != calls.end() &&
+                     verify_w2 != calls.end() && state < verify_sig && verify_sig < verify_w2,
+                     "sig-write: W1s runs before the credential chain");
+        return ok;
+    }
+
+    bool test_sig_enforce_miss_warns_and_continues() {
+        reset_script();
+        script().sig_enforce_state = 1;
+        script().verify_sig_enforce_default = 0;
+        const auto result = run_once(0x245dc60);
+        bool ok = true;
+        ok &= expect(result.code == ghostlock::runtime::RunCode::Completed,
+                     "sig-miss: best-effort stage still hands off");
+        ok &= expect(count_calls("verify_sig_enforce") >= 3,
+                     "sig-miss: stage retried its write");
+        return ok;
+    }
+
     bool test_w2_arms_spin_before_the_write() {
         reset_script();
         const auto result = run_once();
@@ -151,6 +213,10 @@ int main() {
     ok &= test_selinux_retry_then_w2();
     ok &= test_w2_victim_gone_stops();
     ok &= test_w2_arms_spin_before_the_write();
+    ok &= test_sig_enforce_skipped_without_symbol();
+    ok &= test_sig_enforce_off_skips_write();
+    ok &= test_sig_enforce_write_retries_then_verifies();
+    ok &= test_sig_enforce_miss_warns_and_continues();
     if (ok) {
         std::puts("backend_dataflow_test: ok");
         return 0;

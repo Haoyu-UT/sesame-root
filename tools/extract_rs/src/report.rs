@@ -143,6 +143,7 @@ pub(crate) const CONF_OFFSET_FIELDS: &[&str] = &[
     "slide_nfulnl_logger",
     "slide_loggers_0_1",
     "slide_boot_id",
+    "sig_enforce",
 ];
 
 
@@ -399,6 +400,7 @@ pub(crate) fn conf_offsets(
         ("slide_nfulnl_logger", symbol("off_slide_nfulnl_logger")),
         ("slide_boot_id", symbol("off_slide_boot_id")),
         ("slide_loggers_0_1", symbol("off_slide_loggers_0_1")),
+        ("sig_enforce", symbol("off_sig_enforce")),
     ]
     .into_iter()
     .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
@@ -458,7 +460,7 @@ pub fn render_conf(input: &ConfInputs<'_>) -> String {
 }
 
 /// Renders the profile with the physical pair under `devices.<device>.phys`
-/// (the v3 document). The option superset and every other render stay
+/// (the v4 document). The option superset and every other render stay
 /// device-neutral; this is the cut/runnable form, and the app resolves the map
 /// for the running device.
 pub fn render_conf_with_device(input: &ConfInputs<'_>, device: Option<&str>) -> String {
@@ -724,13 +726,13 @@ mod tests {
             image_base: None,
         };
         let device = render_conf_with_device(&inputs, Some("yunluo"));
-        assert!(device.contains("schema_version = 3"));
+        assert!(device.contains("schema_version = 4"));
         assert!(device.contains("devices {\n  yunluo {"));
         assert!(device.contains("load = \"0x40000000\""));
         assert!(device.contains("offset = \"0x40000000\""));
         assert!(device.contains("device=yunluo;"));
         let neutral = render_conf(&inputs);
-        assert!(neutral.contains("schema_version = 3"));
+        assert!(neutral.contains("schema_version = 4"));
         assert!(neutral.contains("devices = null"));
         assert!(!neutral.contains("device="));
     }
@@ -1674,6 +1676,7 @@ mod tests {
                             | "nf_logger"
                             | "loggers_0_1"
                             | "boot_id"
+                            | "sig_enforce"
                     ));
             if skip {
                 continue;
@@ -1691,7 +1694,8 @@ mod tests {
                 || key.starts_with("timer")
                 || key == "ghostlock.syscall"
                 || key == "ghostlock.carrier"
-                || key == "schema_version";
+                || key == "schema_version"
+                || key == "kernel.symbols.sig_enforce";
             if skip {
                 continue;
             }

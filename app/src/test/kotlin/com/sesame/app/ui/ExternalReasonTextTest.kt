@@ -19,7 +19,7 @@ class ExternalReasonTextTest {
     @Test
     fun `the canonical schema refusal is localized`() {
         assertEquals(
-            context.getString(R.string.external_reason_schema, "2", "3"),
+            context.getString(R.string.external_reason_schema, "2", "4"),
             externalReasonText(ProfileResolver.schemaErrorMessage(2), context),
         )
     }
@@ -27,7 +27,7 @@ class ExternalReasonTextTest {
     @Test
     fun `an absent schema is localized`() {
         assertEquals(
-            context.getString(R.string.external_reason_schema, "absent", "3"),
+            context.getString(R.string.external_reason_schema, "absent", "4"),
             externalReasonText(ProfileResolver.schemaErrorMessage(null), context),
         )
     }

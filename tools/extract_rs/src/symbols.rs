@@ -14,11 +14,12 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("off_security_hook_heads", "security_hook_heads"),
     ("off_slide_nfulnl_logger", "nfulnl_logger"),
     ("off_slide_boot_id", "sysctl_bootid"),
+    ("off_sig_enforce", "sig_enforce"),
 ];
 
 /// GKI kernels drop some data symbols; unresolved optionals emit 0 and the
 /// runtime falls back to target.h defaults.
-pub const OPTIONAL_SYMBOLS: &[&str] = &["off_security_hook_heads"];
+pub const OPTIONAL_SYMBOLS: &[&str] = &["off_security_hook_heads", "off_sig_enforce"];
 
 /// struct name -> (offset macro, BTF field)
 pub const STRUCT_FIELDS: &[(&str, &[(&str, &str)])] = &[
@@ -78,10 +79,33 @@ pub const STRUCT_FIELDS: &[(&str, &[(&str, &str)])] = &[
 
 pub type ResolvedSymbols = BTreeMap<String, Option<u64>>;
 
+/// `sig_enforce` is a one-byte bool, but the route's leaf write stores an
+/// 8-byte NULL. Emit the symbol only when the next symbol is at least 8 bytes
+/// away, so the store cannot clobber a neighbour; otherwise omit it (fail
+/// closed, the runtime skips the stage).
+fn resolve_sig_enforce(symbols: &BTreeMap<String, BTreeSet<u64>>) -> Option<u64> {
+    let address = unique(symbols, "sig_enforce")?;
+    let next = symbols
+        .values()
+        .flatten()
+        .copied()
+        .filter(|candidate| *candidate > address)
+        .min();
+    match next {
+        Some(next) if next - address >= 8 => Some(address),
+        _ => None,
+    }
+}
+
 pub fn resolve_symbols(symbols: &BTreeMap<String, BTreeSet<u64>>, base: u64) -> ResolvedSymbols {
     let mut result: ResolvedSymbols = BTreeMap::new();
     for (name, symbol) in SYMBOLS {
-        result.insert((*name).to_string(), unique(symbols, symbol));
+        let value = if *name == "off_sig_enforce" {
+            resolve_sig_enforce(symbols)
+        } else {
+            unique(symbols, symbol)
+        };
+        result.insert((*name).to_string(), value);
     }
     result.insert(
         "off_slide_loggers_0_1".to_string(),
@@ -221,7 +245,49 @@ pub fn resolve_structs(btf: Option<&Btf>) -> ResolvedStructs {
 
 #[cfg(test)]
 mod tests {
-    use super::{kernel_layout_verified, kernel_struct_macro, loggers_anchor_fallback};
+    use super::{
+        kernel_layout_verified, kernel_struct_macro, loggers_anchor_fallback, resolve_symbols,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn symbol_map(entries: &[(&str, u64)]) -> BTreeMap<String, BTreeSet<u64>> {
+        let mut map: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        for (name, address) in entries {
+            map.entry((*name).to_string())
+                .or_default()
+                .insert(*address);
+        }
+        map
+    }
+
+    #[test]
+    fn sig_enforce_requires_an_eight_byte_gap_to_the_next_symbol() {
+        let base = 0xffff_ffc0_0800_0000u64;
+        let sig = base + 0x245_dc60;
+        let padded = symbol_map(&[
+            ("sig_enforce", sig),
+            ("task_exit_notifier", sig + 8),
+        ]);
+        assert_eq!(
+            resolve_symbols(&padded, base).get("off_sig_enforce"),
+            Some(&Some(0x245_dc60))
+        );
+        let tight = symbol_map(&[("sig_enforce", sig), ("neighbour", sig + 4)]);
+        assert_eq!(
+            resolve_symbols(&tight, base).get("off_sig_enforce"),
+            Some(&None)
+        );
+        let last = symbol_map(&[("sig_enforce", sig)]);
+        assert_eq!(
+            resolve_symbols(&last, base).get("off_sig_enforce"),
+            Some(&None)
+        );
+        let missing = symbol_map(&[("_text", base)]);
+        assert_eq!(
+            resolve_symbols(&missing, base).get("off_sig_enforce"),
+            Some(&None)
+        );
+    }
 
     #[test]
     fn layout_template_and_verification_are_separate() {

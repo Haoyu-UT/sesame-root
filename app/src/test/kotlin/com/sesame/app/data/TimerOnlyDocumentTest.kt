@@ -59,7 +59,7 @@ class TimerOnlyDocumentTest {
         assertTrue(text, text.contains("release = \"$release\""))
         assertTrue(text, text.contains("timer {"))
         assertTrue(flat, flat.contains("ghostlock = null"))
-        assertTrue(flat, flat.contains("schema_version = 3"))
+        assertTrue(flat, flat.contains("schema_version = 4"))
         assertFalse(text, text.contains("task_struct"))
         assertFalse(text, text.contains("kernel_phys_load"))
         assertFalse(text, text.contains("lock_anchor"))

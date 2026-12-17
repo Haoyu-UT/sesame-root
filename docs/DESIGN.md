@@ -22,6 +22,7 @@ The chain is three writes and one handoff:
 | stage | result |
 |---|---|
 | W1 | SELinux switches to permissive (`enforcing = 0`, `initialized` set) |
+| W1s (conditional) | if `/sys/module/module/parameters/sig_enforce` reads `Y` and the profile's `sig_enforce` is not `null`, one 8-byte zero write clears the module-signature gate before handoff |
 | W2 | a live child's credentials are swapped for `init_cred` (`child uid = 0`) |
 | W3 | the child's `TIF_SECCOMP` and `seccomp.mode` are cleared |
 | handoff | a root script runs as `uid=0` and late-loads KernelSU |

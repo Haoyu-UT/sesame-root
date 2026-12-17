@@ -123,6 +123,8 @@ namespace ghostlock::profile {
         uint64_t root_task_group = 0, selinux_enforcing = 0;
         uint64_t selinux_blob_sizes = 0, security_hook_heads = 0;
         uint64_t slide_nfulnl_logger = 0, slide_loggers_0_1 = 0, slide_boot_id = 0;
+        /* Optional: 0 (absent) on kernels without CONFIG_MODULE_SIG. */
+        uint64_t sig_enforce = 0;
     };
 
     struct KernelMisc {
@@ -534,7 +536,7 @@ namespace ghostlock::profile {
 
         /* Consumption-site fail-close (2026-12-12): the routes stamp the fake
          * waiter from these per-image facts, and a missing fact must not
-         * become a default. Measured: a v3 document without the waiter block
+         * become a default. Measured: a v4 document without the waiter block
          * ran the node stamp on a compact-waiter kernel, and the walk read
          * waiter->lock (waiter+0x38) from the wrong stack word --
          * rt_mutex_adjust_prio_chain+0x188. The route entry refuses instead. */
