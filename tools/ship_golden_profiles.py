@@ -249,6 +249,43 @@ def _cleaned_asset(path):
     return document
 
 
+UMH_CARRIER_KEYS = (
+    "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
+    "debugfs_u64_set", "debugfs_u64_get", "default_llseek",
+    "miscdevice_minor", "miscdevice_fops", "miscdevice_list",
+    "simple_attr_set", "simple_attr_data", "simple_attr_fmt",
+    "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
+    "fops_write",
+)
+
+
+def umh_stage_complete(document):
+    """Mirror ProfileResolver.umhStageComplete: the KDP-safe stage is armed
+    only when its core facts, carrier and delivery probe are all present."""
+    ghostlock = document.get("ghostlock")
+    if not isinstance(ghostlock, dict):
+        return False
+    umh = ghostlock.get("umh")
+    if not isinstance(umh, dict):
+        return False
+    sub = umh.get("subprocess_info")
+    comp = umh.get("completion")
+    carrier = umh.get("carrier")
+    delivery = umh.get("delivery")
+    if not all(isinstance(x, dict) for x in (sub, comp, carrier, delivery)):
+        return False
+    if not all(umh.get(k) is not None for k in ("text_base_delta", "exec_work", "work_func")):
+        return False
+    if not all(sub.get(k) is not None
+               for k in ("complete", "path", "argv", "envp", "wait", "init", "cleanup")):
+        return False
+    if not all(comp.get(k) is not None for k in ("done", "wait", "task_list")):
+        return False
+    if not all(carrier.get(k) is not None for k in UMH_CARRIER_KEYS):
+        return False
+    return all(delivery.get(k) is not None for k in ("entry_data", "value"))
+
+
 def asset_pipeline_order(path):
     """The fixed ladder the cleaned asset's verdict derives, or None."""
     document = _cleaned_asset(path)
@@ -262,7 +299,15 @@ def asset_pipeline_order(path):
     if isinstance(ghostlock, dict) and ghostlock.get("module") is not None:
         return ["module"]
     if kernel.get("kdp") is True:
-        return ["dirtyfrag"]
+        # Mirrors ProfileResolver.pipelineOrder: on KDP the timer is null,
+        # DirtyFrag is feasible when the kernel says so, and GhostLock is the
+        # complete KDP-safe UMH stage.
+        order = []
+        if kernel.get("dirtyfrag") == "feasible":
+            order.append("dirtyfrag")
+        if umh_stage_complete(document):
+            order.append("ghostlock")
+        return order
     if kernel.get("dirtyfrag") == "feasible":
         return ["dirtyfrag", "ghostlock"]
     return ["ghostlock"]

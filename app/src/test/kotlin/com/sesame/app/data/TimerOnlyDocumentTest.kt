@@ -8,6 +8,7 @@ import com.sesame.app.domain.model.ProfileImportResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -63,6 +64,14 @@ class TimerOnlyDocumentTest {
         assertFalse(text, text.contains("task_struct"))
         assertFalse(text, text.contains("kernel_phys_load"))
         assertFalse(text, text.contains("lock_anchor"))
+    }
+
+    @Test
+    fun `a KDP document is not projected to timer only`() {
+        val a16 = AssetConfigLoader(context).load(
+            "kernel_profiles/6.12.23-android16-5-abA165MUBS6CYL1-4k.conf",
+        )
+        assertNull(TimerOnlyDocument.from(a16))
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.sesame.app.data
 import android.app.Application
 import com.sesame.app.data.profile.Timer98260
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,11 +41,19 @@ class BundledTimerBlocksTest {
 
         var blocks = 0
         var way2 = 0
+        var kdpBlocks = 0
         for ((release, file) in entries) {
             val authored = HoconSupport.parseValue(loader.load("kernel_profiles/$file"))
                 .asValueMap() ?: continue
             val document = authored
             val raw = document["timer"] ?: continue
+            if ((document["kernel"] as? Map<*, *>)?.get("kdp") == true) {
+                kdpBlocks++
+                val (_, errors) = Timer98260.parse(raw)
+                assertTrue("$release: $errors", errors.isEmpty())
+                assertFalse("$release: a KDP timer block must not be offered", Timer98260.fakeSupported(document))
+                continue
+            }
             blocks++
             val (config, errors) = Timer98260.parse(raw)
             assertTrue("$release: $errors", errors.isEmpty())
@@ -52,7 +61,8 @@ class BundledTimerBlocksTest {
             if (Timer98260.fakeSupported(document)) way2++
         }
 
-        assertTrue("no bundled timer blocks parsed", blocks > 0)
+        assertTrue("no non-KDP bundled timer blocks parsed", blocks > 0)
+        assertTrue("the KDP A16 block should be present to pin the rule", kdpBlocks > 0)
         /* Every bundled block is the complete way-2 group: a real-only block
          * parses but is inert (the picker never offers the timer from it), so
          * shipping one would be a silent no-op. */

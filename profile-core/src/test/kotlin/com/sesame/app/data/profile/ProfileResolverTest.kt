@@ -453,6 +453,30 @@ class ProfileResolverTest {
     }
 
     @Test
+    fun `a KDP document treats the timer block as null`() {
+        val kdp = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+        }
+        assertTrue(ProfileResolver.kdpEnabled(kdp))
+        assertFalse(Timer98260.fakeSupported(kdp))
+        /* A malformed timer block is ignored (treated as null) on KDP. */
+        val junkTimer = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            put("timer", "not-an-object")
+        }
+        assertEquals(emptyList<String>(), errorsOf(junkTimer).map { it.toString() })
+        assertFalse(Timer98260.fakeSupported(junkTimer))
+        /* A KDP document with no ghostlock selects no engine. */
+        val timerOnlyKdp = document().apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            put("devices", null)
+            put("ghostlock", null)
+        }
+        assertEquals(emptyList<String>(), ProfileResolver.pipelineOrder(timerOnlyKdp))
+        assertTrue(errorsOf(timerOnlyKdp).any { it.toString().contains("selects no engine") })
+    }
+
+    @Test
     fun `the fixed ladder is derived from the verdict`() {
         assertEquals(
             listOf("dirtyfrag", "ghostlock"),

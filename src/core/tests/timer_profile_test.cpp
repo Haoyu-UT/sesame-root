@@ -223,6 +223,7 @@ int32_t main(void) {
         std::string no_timer(kDocument);
         std::string bits(kDocument);
         std::string unknown(kDocument);
+        std::string kdp(kDocument);
 
         /* The timer block is the document's last member: replace its whole
          * object with null, leaving the root's braces intact. */
@@ -239,7 +240,8 @@ int32_t main(void) {
         no_timer.replace(key, timer_close - key + 1, "\"timer\": null");
         if (!replace_all(&bits, "\"match_bits\": 21", "\"match_bits\": 20") ||
             !replace_all(&unknown, "\"object_size\": 264",
-                         "\"object_size\": 264, \"bogus\": 1")) {
+                         "\"object_size\": 264, \"bogus\": 1") ||
+            !replace_all(&kdp, "\"kdp\": false", "\"kdp\": true")) {
             std::fputs("mutation did not apply\n", stderr);
             return 1;
         }
@@ -264,6 +266,13 @@ int32_t main(void) {
                                 sizeof(err)) == 0 ||
             err[0] == 0) {
             std::fputs("an unknown timer key was accepted\n", stderr);
+            return 1;
+        }
+        err[0] = 0;
+        if (timer_profile_parse(kdp.data(), kdp.size(), &other, err,
+                                sizeof(err)) == 0 ||
+            err[0] == 0) {
+            std::fputs("a KDP timer profile was accepted\n", stderr);
             return 1;
         }
     }

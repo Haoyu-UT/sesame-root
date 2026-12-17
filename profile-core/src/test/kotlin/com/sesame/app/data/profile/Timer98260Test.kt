@@ -120,6 +120,11 @@ class Timer98260Test {
     @Test
     fun `the fake group needs the shared kernel facts`() {
         assertTrue(Timer98260.fakeSupported(document()))
+        /* KDP blocks the fake endgame regardless of the other facts. */
+        val kdp = document().apply {
+            (this["kernel"].asValueMap()!!)["kdp"] = true
+        }
+        assertFalse(Timer98260.fakeSupported(kdp))
         /* No image base: the tool cannot reconstruct the VAs. */
         assertFalse(Timer98260.fakeSupported(document(imageBase = null)))
         /* A required symbol is absent. */

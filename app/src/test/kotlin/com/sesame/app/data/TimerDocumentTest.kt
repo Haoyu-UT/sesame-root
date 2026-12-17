@@ -73,6 +73,12 @@ class TimerDocumentTest {
     }
 
     @Test
+    fun `a KDP profile produces no timer document`() {
+        val a16 = "6.12.23-android16-5-abA165MUBS6CYL1-4k"
+        assertNull(controllerFor("$a16.conf").renderTimerDocument(a16))
+    }
+
+    @Test
     fun `a profile without a timer block produces no document`() {
         val entry = builtinEntries().firstOrNull { candidate ->
             candidate.file != ditingFile &&

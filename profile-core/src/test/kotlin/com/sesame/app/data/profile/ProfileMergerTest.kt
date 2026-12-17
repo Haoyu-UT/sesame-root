@@ -118,6 +118,49 @@ class ProfileMergerTest {
     }
 
     @Test
+    fun `a KDP document resolves with the timer block nulled`() {
+        val timerBlock = valueMapOf(
+            "trigger" to "killable",
+            "match_bits" to 21L,
+            "sites" to valueMapOf(
+                "timer" to valueMapOf("offset" to "0x191af8"),
+                "task_alloc" to valueMapOf("low_bits" to "0xab680"),
+            ),
+            "object_size" to 264L,
+            "task_alloc_size" to 4800L,
+            "node_offset" to 120L,
+            "cred" to valueMapOf("request_size" to 176L, "alloc_size" to 192L),
+            "trace" to valueMapOf("gfp" to valueMapOf("offset" to 24L, "size" to 8L)),
+        )
+        val kdp = document(device).apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            put("timer", timerBlock)
+        }
+        val resolved = ProfileMerger.resolveMerged(
+            deviceRelease = device,
+            builtin = kdp,
+            imported = null,
+            tuningExecution = null,
+            routePresets = emptyMap(),
+        )
+        assertEquals(null, resolved["timer"])
+        val timerOnly = document(device).apply {
+            (this["kernel"] as ValueMap)["kdp"] = true
+            put("ghostlock", null)
+            put("timer", timerBlock)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ProfileMerger.resolveMerged(
+                deviceRelease = device,
+                builtin = timerOnly,
+                imported = null,
+                tuningExecution = null,
+                routePresets = emptyMap(),
+            )
+        }
+    }
+
+    @Test
     fun `an older schema layer is refused before the merge stamps v4`() {
         val old = document(device).apply { put("schema_version", 2L) }
         val error = assertThrows(IllegalArgumentException::class.java) {

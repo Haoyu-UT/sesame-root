@@ -522,11 +522,36 @@ fn run(cli: &Cli) -> Result<i32> {
         );
     }
 
+    /* The shared template's scope is the series that produced it. The image's
+     * own embedded IKCONFIG is authoritative; the KDP fact is read before the
+     * timer pass because a KDP image has no usable timer endgame. */
+    let kernel_config = match ikconfig::KernelConfig::from_image(&boot.kernel) {
+        Ok(config) => Some(config),
+        Err(err) => {
+            eprintln!("warning: embedded IKCONFIG unavailable: {err}");
+            None
+        }
+    };
+    let kdp_source = ikconfig::kdp_source(kernel_config.as_ref(), &ks.symbols);
+
     /* The 98260 timer analysis runs on the same parse: one pass, one document.
      * It is the only engine a CVE-2026-43499-refused image can still use, and
      * its fragment joins the shared kernel facts below. A timer failure is
-     * logged and never fails the native derivation. */
-    let timer_analysis = analyze_timer(&boot, &ks, btf.as_ref(), cli)?;
+     * logged and never fails the native derivation.
+     *
+     * A KDP image has no timer endgame: the fake cred panics in
+     * security_integrity_current and the real uid write targets the KDP/RKP
+     * read-only cred jar. Suppress the block (and every timer pipeline/evidence
+     * artifact) so the profile cannot advertise a route KDP blocks. */
+    let timer_analysis = if kdp_source.is_some() {
+        eprintln!(
+            "info: timer: KDP is enabled; the timer route cannot bypass KDP; \
+             timer block omitted"
+        );
+        None
+    } else {
+        analyze_timer(&boot, &ks, btf.as_ref(), cli)?
+    };
     let timer_endgame = timer::report::Endgame::parse(&cli.timer_endgame).ok_or_else(|| {
         ExtractError::new(format!(
             "--timer-endgame {}: expected real, fake or real,fake",
@@ -613,10 +638,17 @@ fn run(cli: &Cli) -> Result<i32> {
         Err(err) => eprintln!("warning: {err}"),
     }
     if facts_only && timer_fragment.is_none() {
-        eprintln!(
-            "error: no engine can run: the native route is patched and the timer \
-             block is not derivable"
-        );
+        if kdp_source.is_some() {
+            eprintln!(
+                "error: no engine can run: the native route is patched and the \
+                 timer route cannot bypass KDP"
+            );
+        } else {
+            eprintln!(
+                "error: no engine can run: the native route is patched and the timer \
+                 block is not derivable"
+            );
+        }
         return Ok(6);
     }
     if facts_only {
@@ -626,16 +658,8 @@ fn run(cli: &Cli) -> Result<i32> {
         );
     }
 
-    // The shared template's scope is the series that produced it. The image's
-    // own embedded IKCONFIG is authoritative; the patch range is only the
-    // lowest-priority fallback for a blob-less image.
-    let kernel_config = match ikconfig::KernelConfig::from_image(&boot.kernel) {
-        Ok(config) => Some(config),
-        Err(err) => {
-            eprintln!("warning: embedded IKCONFIG unavailable: {err}");
-            None
-        }
-    };
+    // The patch range is only the lowest-priority fallback for a blob-less
+    // image; the embedded IKCONFIG was read before the timer pass.
     let series = release
         .as_deref()
         .map(|release| ikconfig::series_5_10(kernel_config.as_ref(), release))
@@ -644,9 +668,8 @@ fn run(cli: &Cli) -> Result<i32> {
         });
     let series_matched = series.matched();
     /* Samsung KDP is a positive image fact (config or the signature's entry
-     * point). The app refuses the credential stage when the profile says
-     * `kdp = 1`; absence is every pre-KDP kernel. */
-    let kdp_source = ikconfig::kdp_source(kernel_config.as_ref(), &symbols);
+     * point; read before the timer pass). The app refuses the credential stage
+     * when the profile says `kdp = 1`; absence is every pre-KDP kernel. */
     /* The KDP-safe stage's facts. Emitted for a KDP image, or forced by
      * `--umh` for the diting stage-only test profile. A failure leaves the
      * block absent, which disables the stage (fail closed); the app refuses

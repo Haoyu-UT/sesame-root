@@ -114,6 +114,10 @@ object ProfileResolver {
     fun isCleanedShape(document: Map<String, Any?>): Boolean =
         document[KernelKey] is Map<*, *>
 
+    /** True when the kernel block declares Samsung KDP (`kdp = true`). */
+    fun kdpEnabled(document: Map<*, *>): Boolean =
+        (document[KernelKey] as? Map<*, *>)?.get("kdp") == true
+
     // ---- validation -------------------------------------------------------
 
     /**
@@ -134,13 +138,16 @@ object ProfileResolver {
         validateDevices(document, errors)
         val kernel = block(document, KernelKey, KernelKey, errors)
         if (kernel != null) validateKernel(kernel, errors)
+        val kdp = (kernel?.get("kdp") as? Boolean) == true
         val ghostlock = block(document, GhostlockKey, GhostlockKey, errors)
         if (ghostlock != null) validateGhostlock(ghostlock, kernel, document["release"] as? String, errors)
-        validateTimerBlock(block(document, TimerKey, TimerKey, errors), errors)
-        if (document[GhostlockKey] == null && document[TimerKey] == null) {
+        /* A KDP image has no timer endgame: the block is treated as null, so an
+         * old or hand-authored KDP document does not validate or offer it. */
+        val timer = if (kdp) null else block(document, TimerKey, TimerKey, errors)
+        validateTimerBlock(timer, errors)
+        if (document[GhostlockKey] == null && timer == null) {
             errors += ConfigError(GhostlockKey, "the profile selects no engine")
         }
-        val kdp = (kernel?.get("kdp") as? Boolean) == true
         if (kdp) {
             val verdict = kernel?.get("dirtyfrag") as? String
             if (verdict != "feasible" && verdict != "unknown" &&
@@ -831,11 +838,13 @@ object ProfileResolver {
     /** The fixed ladder (decision 4), derived from the document. */
     fun pipelineOrder(document: Map<String, Any?>): List<String> {
         val ghostlock = document[GhostlockKey] as? Map<*, *>
-        val timer = document[TimerKey] as? Map<*, *>
         val kernel = document[KernelKey] as? Map<*, *>
+        val kdp = kernel?.get("kdp") == true
+        /* KDP treats the timer block as null: no timer-only pipeline, and the
+         * timer never participates in a KDP image's ladder. */
+        val timer = if (kdp) null else document[TimerKey] as? Map<*, *>
         if (ghostlock == null) return if (timer != null) listOf("timer") else emptyList()
         if (ghostlock["module"] is Map<*, *>) return listOf("module")
-        val kdp = kernel?.get("kdp") == true
         /* On a KDP image the full chain is the KDP-safe UMH stage: it runs the
          * kernel's own helper with init_cred, so it is viable when the stage's
          * facts (including the delivery probe) are complete. A KDP document

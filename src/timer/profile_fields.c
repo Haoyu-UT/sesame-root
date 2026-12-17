@@ -379,6 +379,28 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
                    sizeof(kernel_keys) / sizeof(kernel_keys[0]), "kernel", err,
                    errlen) != 0)
         goto done;
+    {
+        /* Fail closed on a KDP profile: the timer endgame has no KDP bypass
+         * (fake cred panics at the first LSM hook; the real uid write targets
+         * the read-only cred jar). */
+        const struct gl_json_value *kdp = get(kernel, "kdp");
+        int kdp_on = 0;
+
+        if (!is_null(kdp))
+        {
+            if (gl_json_bool(kdp, &kdp_on) != 0)
+            {
+                fail(err, errlen, "profile: kernel.kdp is not a boolean");
+                goto done;
+            }
+            if (kdp_on)
+            {
+                fail(err, errlen,
+                     "profile: kernel.kdp is true; the timer route cannot bypass KDP");
+                goto done;
+            }
+        }
+    }
     if (opt_u64(kernel, "image_base", "kernel", &image_base, &have_image_base,
                 err, errlen) != 0)
         goto done;

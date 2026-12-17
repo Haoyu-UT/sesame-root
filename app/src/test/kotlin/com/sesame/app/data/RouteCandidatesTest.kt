@@ -173,6 +173,17 @@ class RouteCandidatesTest {
     }
 
     @Test
+    fun `a KDP profile does not offer the timer route`() = runBlocking {
+        val a16 = "6.12.23-android16-5-abA165MUBS6CYL1-4k"
+        val controller = controllerFor("$a16.conf", "a16", "route-candidates-kdp")
+        val config = controller.load(a16)
+        assertTrue(config.routeCandidates.isNotEmpty())
+        assertTrue(config.routeCandidates.any { it.name == "select_stack" })
+        assertFalse(config.routeCandidates.any { it.timer })
+        assertFalse(controller.selectRoute(a16, "timer"))
+    }
+
+    @Test
     fun `the export keeps the timer block and the native route`() = runBlocking {
         val text = controller("route-candidates-e").renderResolved(release)
         assertNotNull(text)

@@ -82,6 +82,9 @@ object Timer98260 {
      * `kernel.image_base`), and the block's own sites and sizes.
      */
     fun fakeSupported(document: Map<String, Any?>): Boolean {
+        /* KDP blocks the timer endgame (the fake cred panics at the first LSM
+         * hook and the real uid write cannot land on the RO cred jar). */
+        if (ProfileResolver.kdpEnabled(document)) return false
         val kernel = document[ProfileResolver.KernelKey].asValueMap() ?: return false
         if (unsigned(kernel["image_base"]) == null) return false
         val symbols = kernel["symbols"].asValueMap() ?: return false
