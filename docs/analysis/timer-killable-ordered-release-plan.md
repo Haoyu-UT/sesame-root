@@ -48,6 +48,11 @@ lifecycle fixes it builds on are in
 The plan is written in plain words on purpose; a short glossary at the end maps the words to
 the usual names.
 
+**6.18 addendum (2026-12-18):** on a 6.18 kernel built with `CONFIG_SCHED_PROXY_EXEC=y` the
+killable trigger additionally requires boot cmdline `sched_proxy_exec=0`; with proxy execution
+on, the killed rwsem waiter's `blocked_on` keeps it from running its signal check and the exec
+succeeds. See [`timer-6.18-proxy-exec.md`](timer-6.18-proxy-exec.md).
+
 ## 1. The problem, and what the evidence says
 
 On the Xiaomi 15T Pro (`6.6.118`, killable) the payload HITs and the timer's page is captured,
