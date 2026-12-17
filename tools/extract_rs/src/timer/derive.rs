@@ -1153,7 +1153,11 @@ fn derive_btf_layout(
         user_ns_offset: btf.field("cred", "user_ns"),
         ucounts_offset: btf.field("cred", "ucounts"),
         group_info_offset,
-        sid_offset: btf.field("task_security_struct", "sid"),
+        /* 6.18 split the cred LSM blob into `cred_security_struct` (osid/sid/
+         * ...); older kernels store it in `task_security_struct`. */
+        sid_offset: btf
+            .field("cred_security_struct", "sid")
+            .or_else(|| btf.field("task_security_struct", "sid")),
     });
     for field in [
         "cred_usage_size",
