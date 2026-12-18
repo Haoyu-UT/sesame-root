@@ -1121,11 +1121,16 @@ namespace ghostlock::support {
         /* The leak scans a stride-agnostic grid (32 primary, 8 last resort;
          * 4 KiB outer). The measured stride sizes the spray only, so an
          * imprecise value shapes the heap slightly differently but cannot
-         * hide the mm from the leak. */
+         * hide the mm from the leak. In the generation probe (leak_only) the
+         * stride is what is being measured, so no stride is known: the
+         * placeholder default must not feed the scan-side geometry filter
+         * (object_stride 0 disables it) or the real mm object is rejected and
+         * the sweep never ends. */
+        const size_t scan_object_stride =
+                leak_only ? 0 : static_cast<size_t>(spray_stride);
         kernelsnitch::KernelSnitchOwner snitch = kernelsnitch::KernelSnitchOwner::create(
             kernelsnitch::SCAN_PRIMARY_INNER, 0, static_cast<size_t>(cpu_count),
-            ghostlock::profile::kernelsnitch_collisions(),
-            static_cast<size_t>(spray_stride), 0,
+            ghostlock::profile::kernelsnitch_collisions(), scan_object_stride, 0,
             static_cast<size_t>(config::runtime_config_snapshot().main_cpu));
         /* The forked leak child borrows the shared mmap context through this
          * compatibility alias; the owner remains the only releaser. */
@@ -1254,8 +1259,11 @@ namespace ghostlock::support {
         /* Fail closed on a structurally impossible leak: the slab-order vote
          * only reorders on a failed candidate. An address that cannot be an
          * mm object under any supported slab order must never become the
-         * insert target; a retryable prepare failure is the safe outcome. */
-        if (!kernelsnitch::slab_candidate_plausible(leaked, spray_stride)) {
+         * insert target; a retryable prepare failure is the safe outcome.
+         * The generation probe (leak_only) has no measured stride yet, so it
+         * cannot apply this gate against the placeholder default. */
+        if (!leak_only &&
+            !kernelsnitch::slab_candidate_plausible(leaked, spray_stride)) {
             pr_warning("[spray] leaked address fails the slab geometry; refusing "
                        "the run\n");
             snitch.reset();
