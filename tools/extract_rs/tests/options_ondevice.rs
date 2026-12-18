@@ -12,7 +12,7 @@
 //! attested plans, and the route-less common profile blocks. Ambiguous images
 //! exit 7 after writing it, so both exit codes are accepted.
 //!
-//! Family-specific behaviour that is not data (the BTF contradiction warnings
+//! Family-specific behaviour that is not data (the BTF cred-layout info lines
 //! and the no-disassembly leak control) stays asserted here, on top.
 
 mod common;
@@ -63,28 +63,40 @@ fn check_entry(binary: &str, meta: &common::Meta, checked: &AtomicUsize) {
     }
     assert_eq!(want, got, "{release}: superset differs");
 
-    /* Family behaviour that the document cannot carry. */
+    /* Family behaviour that the document cannot carry. The BTF cred layout
+     * differs from the hardcoded 6.x template on these kernels; the profile
+     * uses BTF, so the log states the layout at info level, not as a warning. */
     if release.starts_with("6.6.66-") {
         assert!(
-            run.stderr.contains("BTF cred.usage is 8"),
-            "{release}: missing the BTF-usage warning\n{}",
+            run.stderr.contains("cred layout from BTF"),
+            "{release}: missing the BTF cred-layout info line\n{}",
             run.stderr
         );
         assert!(
-            run.stderr.contains("BTF cred.uid is at +8"),
-            "{release}: missing the BTF-uid warning\n{}",
+            run.stderr.contains("usage.size=8"),
+            "{release}: missing the BTF usage.size=8 fact\n{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("uid=+8"),
+            "{release}: missing the BTF uid=+8 fact\n{}",
             run.stderr
         );
     }
     if release.starts_with("6.1.138-") {
         assert!(
-            run.stderr.contains("BTF cred.security is +120"),
-            "{release}: missing the BTF-security warning\n{}",
+            run.stderr.contains("cred layout from BTF"),
+            "{release}: missing the BTF cred-layout info line\n{}",
             run.stderr
         );
         assert!(
-            run.stderr.contains("BTF cred cap_inheritable is +40"),
-            "{release}: missing the BTF-caps warning\n{}",
+            run.stderr.contains("security=+120"),
+            "{release}: missing the BTF security=+120 fact\n{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("caps=+40"),
+            "{release}: missing the BTF caps=+40 fact\n{}",
             run.stderr
         );
     }

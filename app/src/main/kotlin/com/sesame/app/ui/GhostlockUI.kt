@@ -315,6 +315,12 @@ private fun GhostlockExecutionSheet(
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )
             }
+            Text(
+                text = stringResource(R.string.log_debug_hint),
+                modifier = Modifier.padding(bottom = 8.dp),
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
             LogPanel(
                 lines = state.run.logLines,
                 modifier = Modifier

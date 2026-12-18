@@ -191,6 +191,7 @@
     <string name="action_back">返回</string>
     <string name="copied">日志已复制</string>
     <string name="log_title">日志</string>
+    <string name="log_debug_hint">日志仅供调试使用。</string>
     <string name="kernel_supported">受支持</string>
     <string name="kernel_profile_required">需要加载配置</string>
     <string name="kernel_profile_ready">配置已就绪</string>

@@ -3480,7 +3480,14 @@ class GhostlockViewModel(
                 )
             }
         }
-        if (result.missing.isNotEmpty()) {
+        /* The timer route never reads the physical pair: a timer-only document
+         * (`ghostlock = null`) carries no devices map by design, so the
+         * missing-pair warning would be false for it. */
+        val documentMap = runCatching { HoconSupport.parseValue(document).asValueMap() }.getOrNull()
+        val timerOnly = documentMap != null &&
+            documentMap["ghostlock"] == null &&
+            documentMap["timer"] != null
+        if (result.missing.isNotEmpty() && !timerOnly) {
             appendLog(
                 "warning: missing ${result.missing.joinToString()}; " +
                     "attach the platform image or fill the fields manually",

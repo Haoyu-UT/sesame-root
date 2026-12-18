@@ -197,6 +197,7 @@
     <string name="action_back">Back</string>
     <string name="copied">Log copied</string>
     <string name="log_title">Log</string>
+    <string name="log_debug_hint">The log is only for debug purposes.</string>
     <string name="kernel_supported">Supported</string>
     <string name="kernel_profile_required">Profile required</string>
     <string name="kernel_profile_ready">Profile ready</string>

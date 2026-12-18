@@ -1682,14 +1682,6 @@ pub fn derive_pselect_layout(
             ),
         )
     })?;
-    if shift == max_pselect_shift(compact_waiter) {
-        eprintln!(
-            "warning: waiter fits at the last usable word (shift={shift}); \
-             the strip's last word lands at global word {} of {}",
-            PSELECT_TABLE_WORDS - 1,
-            PSELECT_TABLE_WORDS
-        );
-    }
     let chain = pselect_chain
         .iter()
         .map(|key| names.iter().find(|(k, _)| k == key).unwrap().1)

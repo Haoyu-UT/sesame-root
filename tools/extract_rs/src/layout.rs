@@ -122,7 +122,8 @@ pub fn derive(btf: Option<&Btf>, release: &str) -> LayoutFacts {
     if let Some(compact) = btf_compact {
         if compact != family_compact {
             eprintln!(
-                "warning: BTF says the rt_mutex_waiter is {}; the release predicate says {}",
+                "info: BTF rt_mutex_waiter is {}; the release predicate says {} \
+                 (BTF layout used)",
                 if compact { "compact" } else { "non-compact" },
                 if family_compact { "compact" } else { "non-compact" }
             );
@@ -137,7 +138,8 @@ pub fn derive(btf: Option<&Btf>, release: &str) -> LayoutFacts {
         Some(size) => {
             if size != family::ANCHOR_STRIDE as u32 {
                 eprintln!(
-                    "warning: BTF sizeof(rt_mutex) = {size}; the family constant is {}",
+                    "info: BTF sizeof(rt_mutex) = {size}; the family constant is {} \
+                     (BTF size used)",
                     family::ANCHOR_STRIDE
                 );
             }
@@ -203,31 +205,24 @@ pub fn derive(btf: Option<&Btf>, release: &str) -> LayoutFacts {
     let copy_size = security.map(|offset| offset + 8);
 
     // The hardcoded 6.x template: usage/uid 4 bytes, security at +128 (copy
-    // 136), the capability run at +48. It matches 6.6/6.12 and not 6.1; the
-    // warnings below are how that becomes visible.
+    // 136), the capability run at +48. It matches 6.6/6.12 and not 6.1. BTF is
+    // what the profile carries; a differing template is a provenance note and
+    // is reported once at info level, not as a warning.
     let template = (major == Some(6)).then_some((4u32, 4u32, 128u32, 48u32, 136u32));
     if let (Some(size), Some(uid_offset), Some(security_offset), Some(caps_offset), Some(copy)) =
         (usage_size, uid, security, caps, copy_size)
     {
         if let Some((t_usage, t_uid, t_security, t_caps, t_copy)) = template {
-            if size != t_usage {
+            if size != t_usage
+                || uid_offset != t_uid
+                || copy != t_copy
+                || security_offset != t_security
+                || caps_offset != t_caps
+            {
                 eprintln!(
-                    "warning: BTF cred.usage is {size} bytes; the 6.x template assumes {t_usage}"
-                );
-            }
-            if uid_offset != t_uid {
-                eprintln!(
-                    "warning: BTF cred.uid is at +{uid_offset}; the 6.x template assumes +{t_uid}"
-                );
-            }
-            if copy != t_copy || security_offset != t_security {
-                eprintln!(
-                    "warning: BTF cred.security is +{security_offset} (copy {copy}); the 6.x template uses +{t_security}/{t_copy}"
-                );
-            }
-            if caps_offset != t_caps {
-                eprintln!(
-                    "warning: BTF cred cap_inheritable is +{caps_offset}; the 6.x template uses +{t_caps}"
+                    "info: cred layout from BTF (usage.size={size}, uid=+{uid_offset}, \
+                     security=+{security_offset}, caps=+{caps_offset}, copy={copy}); \
+                     the built-in 6.x template is not used"
                 );
             }
         }
