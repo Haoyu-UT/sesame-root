@@ -23,6 +23,7 @@ fn fact_source(source: Option<&Source>) -> FactSource {
          * keeps that distinction visible in `--explain`. */
         Some(Source::BtfFallback) => FactSource::Btf,
         Some(Source::Slabinfo | Source::Runtime) => FactSource::RuntimeMeasurement,
+        Some(Source::Bootarg) => FactSource::Bootloader,
         Some(Source::Template) => FactSource::ReleaseTemplate,
         Some(Source::Explicit) => FactSource::Operator,
         Some(Source::Compile) => FactSource::CompiledDefault,

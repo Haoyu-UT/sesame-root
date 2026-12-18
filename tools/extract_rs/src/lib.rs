@@ -3,6 +3,7 @@ pub mod anchor;
 pub mod boot;
 pub mod btf;
 pub mod cache_sizes;
+pub mod cmdline;
 pub mod derive;
 pub mod document;
 pub mod disasm;

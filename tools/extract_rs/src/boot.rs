@@ -219,9 +219,13 @@ pub struct BootImage {
     pub kernel: Vec<u8>,
     pub mtk_lz4: bool,
     pub mtk_gzip: bool,
+    /// Android boot header version (3 or 4); `None` for a raw Image or gzip.
+    /// The v3/v4 layout splits the kernel command line across the boot header,
+    /// vendor_boot and the DTB `/chosen/bootargs`; see `cmdline`.
+    pub header_version: Option<u32>,
     /// Android boot v3/v4 header `cmdline` (None for a raw Image or gzip).
     /// The effective kernel command line is this plus the vendor_boot header
-    /// cmdline and the DTB `/chosen/bootargs`; see `proxy_exec`.
+    /// cmdline and the DTB `/chosen/bootargs`; see `cmdline`.
     pub cmdline: Option<String>,
 }
 
@@ -256,6 +260,7 @@ impl BootImage {
             kernel: raw,
             mtk_lz4: false,
             mtk_gzip: false,
+            header_version: None,
             cmdline: None,
         })
     }
@@ -285,6 +290,7 @@ impl BootImage {
                 kernel,
                 mtk_lz4: true,
                 mtk_gzip: false,
+                header_version: Some(version),
                 cmdline,
             });
         }
@@ -294,6 +300,7 @@ impl BootImage {
                 kernel,
                 mtk_lz4: false,
                 mtk_gzip: true,
+                header_version: Some(version),
                 cmdline,
             });
         }
@@ -301,6 +308,7 @@ impl BootImage {
             kernel: kernel.to_vec(),
             mtk_lz4: false,
             mtk_gzip: false,
+            header_version: Some(version),
             cmdline,
         })
     }
@@ -377,13 +385,6 @@ impl BootImage {
                             }
                         }
                         break;
-                    }
-                    if scan > str_end {
-                        eprintln!(
-                            "warning: BTF strings table extends past the declared \
-                             str_len by 0x{:x} bytes",
-                            scan - str_end
-                        );
                     }
                     total = total.max(scan - pos);
                 }

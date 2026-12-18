@@ -167,6 +167,15 @@ impl KernelConfig {
         &self.text
     }
 
+    /// A `KernelConfig` from raw `.config` text (tests and fixtures only).
+    #[cfg(test)]
+    pub(crate) fn from_text_for_tests(text: &str) -> Self {
+        KernelConfig {
+            values: parse(text),
+            text: text.to_string(),
+        }
+    }
+
     pub fn value(&self, key: &str) -> &str {
         self.values.get(key).map(String::as_str).unwrap_or("n")
     }

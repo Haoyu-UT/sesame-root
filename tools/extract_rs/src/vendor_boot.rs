@@ -72,6 +72,9 @@ pub struct VendorBootCmdline {
     pub header_cmdline: Option<String>,
     pub bootargs: Vec<String>,
     pub bootargs_error: Option<String>,
+    /// The header declares a `dtb` section (`dtb_size > 0`); when false the
+    /// base DTB comes from elsewhere (dtbo) and its bootargs are unseen here.
+    pub has_dtb: bool,
 }
 
 /// Reads only the header and the dtb section (or whatever the header says)
@@ -92,6 +95,7 @@ pub fn recover_cmdline_from_vendor_boot(path: &Path) -> Result<VendorBootCmdline
     if header.dtb_size == 0 {
         return Ok(VendorBootCmdline {
             header_cmdline: header.cmdline.clone(),
+            has_dtb: false,
             ..Default::default()
         });
     }
@@ -115,6 +119,7 @@ pub fn recover_cmdline_from_vendor_boot(path: &Path) -> Result<VendorBootCmdline
         header_cmdline: header.cmdline.clone(),
         bootargs,
         bootargs_error,
+        has_dtb: true,
     })
 }
 
@@ -124,6 +129,7 @@ pub fn parse_vendor_boot_cmdline(data: &[u8]) -> Result<VendorBootCmdline> {
     if header.dtb_size == 0 {
         return Ok(VendorBootCmdline {
             header_cmdline: header.cmdline.clone(),
+            has_dtb: false,
             ..Default::default()
         });
     }
@@ -146,6 +152,7 @@ pub fn parse_vendor_boot_cmdline(data: &[u8]) -> Result<VendorBootCmdline> {
         header_cmdline: header.cmdline.clone(),
         bootargs,
         bootargs_error,
+        has_dtb: true,
     })
 }
 

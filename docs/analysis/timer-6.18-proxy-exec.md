@@ -77,18 +77,27 @@ satisfied:
   non-0/1 key fails closed.
 - **Command-line sources:** the Android boot header `cmdline` (v3/v4 offset 44), the
   `vendor_boot` header `cmdline`, the `vendor_boot` embedded DTBO `/chosen/bootargs`, and
-  `dtbo.img` `/chosen/bootargs`. The CPH2695 token is in the vendor_boot embedded DTBO.
+  `dtbo.img` `/chosen/bootargs`; the Image's built-in `CONFIG_CMDLINE` is composed in kernel
+  order (`CONFIG_CMDLINE_FORCE` alone, `CONFIG_CMDLINE_EXTEND` prepended, otherwise the
+  bootloader line replaces it). The CPH2695 token is in the vendor_boot embedded DTBO.
 - **Parsing:** mirrors `setup_proxy_exec()` + `kstrtobool()` — the last valid
   `sched_proxy_exec=` token wins; `0`/`n`/`N`/`f`/`F`/`off` disable, `1`/`y`/`Y`/`t`/`T`/`on`
   or a bare token enable; malformed values are ignored (leaving the previous state); no token
   leaves the image's static-key default.
-- **Decision:** when the effective state is enabled (or the initial word cannot be read), the
-  timer fragment/evidence/pipeline is omitted with a warning naming the reason. A default-enabled
-  image with no supplied command line (raw Image, no vendor_boot/dtbo sidecars) fails closed. A
-  default-disabled image (6.12) with no enabling token passes without sidecars. On a
-  patched-native image (`facts_only`), the extractor exits 6 with the guard reason instead of
-  producing a timer-only profile; on an image with a feasible native route, the native profile
-  is still emitted without a timer block.
+- **Decision (updated 2026-12-19):** whenever `CONFIG_SCHED_PROXY_EXEC=y` and the trigger is
+  `killable`, the command line must be *settled* before the timer block is emitted — the
+  static-key default is not enough, because a bootloader token can flip it either way. With
+  boot header v3/v4 the carriers are complete only when `vendor_boot` is supplied and parsed
+  (its header cmdline and embedded DTB `/chosen/bootargs`; `dtbo` supplies the DTB when
+  `vendor_boot` has `dtb_size=0`), and the Image's IKCONFIG supplies `CONFIG_CMDLINE` — without
+  IKCONFIG the Image fails closed (the static key's symbol presence still says the config is
+  on). A `/proc/cmdline` reading is not part of the offline extractor. When the effective state
+  is enabled (or the initial word cannot be read), the timer fragment/evidence/pipeline is
+  omitted with a warning naming the reason. On a patched-native image (`facts_only`), the
+  extractor exits 6 with the guard reason instead of producing a timer-only profile; on an
+  image with a feasible native route, the native profile is still emitted without a timer
+  block. The same completeness rule now gates the dynamic `task_struct` size — see
+  [`timer-dynamic-task-struct-size.md`](timer-dynamic-task-struct-size.md).
 - **Integration:** extracting the CPH2695 Image with
   `devices/OP5EBBL1/{vendor_boot.img,dtbo.img}` logs
   `info: timer: sched_proxy_exec=0 found in vendor_boot dtb /chosen/bootargs

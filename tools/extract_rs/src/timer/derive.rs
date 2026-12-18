@@ -23,6 +23,7 @@ use regex::Regex;
 
 use crate::boot::BootImage;
 use crate::btf::Btf;
+use crate::cmdline::TaskStructBootarg;
 use crate::disasm::disassemble_range;
 use crate::error::{ExtractError, Result};
 use crate::timer::facts::{self, CredLayout, RuntimeFacts, Source, Template};
@@ -35,6 +36,7 @@ pub const LOW21_MASK: u64 = 0x1f_ffff;
 /// arm64 GKI data cache line: SLUB rounds `SLAB_HWCACHE_ALIGN` caches to it
 /// (`cred_jar` in kernel/cred.c, `task_struct_cachep` in kernel/fork.c).
 pub const CACHE_LINE: u64 = 64;
+
 /// Upper bound for one disassembled range, matching `disasm`'s own cap.
 const MAX_FUNC: u64 = 0x20_000;
 
@@ -752,6 +754,10 @@ pub struct Options {
     pub overrides: BTreeMap<String, u64>,
     /// Runtime facts (the QEMU/device fact file).
     pub runtime: Option<RuntimeFacts>,
+    /// The `android_arch_task_struct_size=` delta resolved from the kernel
+    /// command-line carriers (dynamic task_struct builds only). `None` when
+    /// the caller has no settled command line.
+    pub task_struct_bootarg: Option<TaskStructBootarg>,
 }
 
 #[derive(Debug)]
@@ -784,6 +790,13 @@ pub struct Analysis {
     pub layout: Option<Layout>,
     pub cred: Option<CredLayout>,
     pub sizes: Option<Sizes>,
+    /// `fork_init` loads `arch_task_struct_size` from a runtime variable
+    /// (CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE): the cache size is selected by
+    /// the kernel command line at boot.
+    pub task_struct_dynamic: bool,
+    /// `sizeof(struct task_struct)` (the base the dynamic vendor delta is
+    /// added to), when the image is dynamic.
+    pub task_struct_base: Option<u64>,
     pub timer_node_off: Option<u64>,
     pub trace_gfp_off: Option<u32>,
     pub trace_gfp_size: Option<u32>,
@@ -1334,6 +1347,8 @@ pub fn analyze(
         layout: None,
         cred: None,
         sizes: None,
+        task_struct_dynamic: false,
+        task_struct_base: None,
         timer_node_off: None,
         trace_gfp_off: None,
         trace_gfp_size: None,
@@ -1498,19 +1513,71 @@ pub fn analyze(
         /* The init-function shapes are handled for the 5.x and 6.x stores
          * (CFI thunk vs body, `add x0` vs `add xN; mov x0, xN`). */
         let image = crate::cache_sizes::derive(kernel, &syms.rel_map(), syms.sorted());
-        if image.task_struct_dynamic {
+        let config_dynamic = analysis
+            .config
+            .get("CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE")
+            .map(String::as_str)
+            == Some("y");
+        /* The task_struct cache size comes from the boot command line when
+         * the config says the cache takes arch_task_struct_size at run time,
+         * or when fork_init loads the variable (the disassembly fact). An
+         * immediate found by the derivation wins over a config that disagrees. */
+        let dynamic =
+            image.task_struct_dynamic || (config_dynamic && image.task_struct.is_none());
+        analysis.task_struct_dynamic = dynamic;
+        if config_dynamic && image.task_struct.is_some() {
+            analysis.warnings.push(format!(
+                "timer: task_alloc_size: CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y but \
+                 fork_init passes the immediate {}; using the image immediate",
+                image.task_struct.unwrap_or(0)
+            ));
+        }
+        if image.task_struct_dynamic && analysis.has_ikconfig && !config_dynamic {
             analysis.warnings.push(
-                "timer: task_alloc_size: the image loads arch_task_struct_size from a \
-                 runtime variable; BTF (or the labelled template) is the fallback"
+                "timer: task_alloc_size: fork_init loads arch_task_struct_size but \
+                 CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE is not y"
                     .to_string(),
             );
         }
         let mut sizes_now = sizes.take().unwrap_or_else(Sizes::zero);
+        if dynamic {
+            if let Some(bootarg) = options.task_struct_bootarg.as_ref() {
+                if sizes_now.task_bytes != 0 {
+                    let base = sizes_now.task_bytes;
+                    let value = base.wrapping_add(bootarg.delta);
+                    analysis.task_struct_base = Some(base);
+                    sizes_now.task_bytes = value;
+                    sources.insert("task_alloc_size".to_string(), Source::Bootarg);
+                    analysis.notes.push(format!(
+                        "timer: task_alloc_size: dynamic task_struct: sizeof {base} + \
+                         android_arch_task_struct_size={} -> {value} ({})",
+                        bootarg.delta,
+                        bootarg.token.as_deref().unwrap_or("default, no token"),
+                    ));
+                    if let Some(source) = &bootarg.source {
+                        analysis.notes.push(format!(
+                            "timer: task_alloc_size: android_arch_task_struct_size \
+                             carried by {source}"
+                        ));
+                    }
+                }
+            } else if image.task_struct_dynamic {
+                analysis.warnings.push(
+                    "timer: task_alloc_size: the image loads arch_task_struct_size from a \
+                     runtime variable; BTF (or the labelled template) is the fallback"
+                        .to_string(),
+                );
+            }
+        }
         for (field, label, image_value, slot) in [
             ("timer_object_size", "k_itimer", image.posix_timers, &mut sizes_now.timer_alloc),
             ("task_alloc_size", "task_struct", image.task_struct, &mut sizes_now.task_bytes),
             ("cred_request_size", "cred", image.cred, &mut sizes_now.cred_req),
         ] {
+            if field == "task_alloc_size" && dynamic && options.task_struct_bootarg.is_some() {
+                /* Already resolved from the boot command line above. */
+                continue;
+            }
             let Some(value) = image_value else {
                 if sources.get(field) == Some(&Source::Btf) {
                     analysis.warnings.push(format!(
@@ -1564,6 +1631,12 @@ pub fn analyze(
             }
             sizes_now.cred_alloc = value;
             sources.insert("cred_alloc_size".to_string(), Source::Image);
+        }
+        if dynamic
+            && analysis.task_struct_base.is_none()
+            && sizes_now.task_bytes != 0
+        {
+            analysis.task_struct_base = Some(sizes_now.task_bytes);
         }
         /* An image-only sizes object is useful; an all-zero one is not (the
          * block stays underived, as before). */
@@ -1679,6 +1752,51 @@ pub fn analyze(
     Ok(analysis)
 }
 
+/// How a runtime `task_struct` slab line reconciles with the dynamic size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskSlabOutcome {
+    Corroborated,
+    Overridden(u64),
+}
+
+/// Validate a runtime `/proc/slabinfo` `task_struct` objsize (`s->size`, the
+/// allocation side) against a dynamic `arch_task_struct_size`.
+///
+/// `base` is `sizeof(struct task_struct)`; `derived` is the current
+/// `task_alloc_size` (the bootarg-derived size when `from_bootarg` is true,
+/// else the sizeof fallback). SLUB rounds the request up to the 64-byte cache
+/// line.
+fn reconcile_dynamic_task_slab(
+    base: u64,
+    derived: u64,
+    from_bootarg: bool,
+    slab: u64,
+    vendor_max: u64,
+) -> Result<TaskSlabOutcome> {
+    let upper = align_up(base.saturating_add(vendor_max), CACHE_LINE);
+    if slab < base || slab > upper {
+        return Err(ExtractError::new(format!(
+            "task_struct slab size {slab} is outside the dynamic range [{base}, {upper}] \
+             (sizeof + CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX={vendor_max})"
+        )));
+    }
+    if from_bootarg {
+        let aligned = align_up(derived, CACHE_LINE);
+        if slab != derived && slab != aligned {
+            return Err(ExtractError::new(format!(
+                "task_struct slab size {slab} disagrees with the boot command line's \
+                 dynamic size {derived} (sizeof {base} + android_arch_task_struct_size)"
+            )));
+        }
+        return Ok(TaskSlabOutcome::Corroborated);
+    }
+    if derived == 0 || slab != derived {
+        Ok(TaskSlabOutcome::Overridden(slab))
+    } else {
+        Ok(TaskSlabOutcome::Corroborated)
+    }
+}
+
 /// Fold the runtime fact file into the analysis, refusing disagreements.
 fn verify_runtime(analysis: &mut Analysis, runtime: &RuntimeFacts) -> Result<()> {
     if let (Some(expected), Some(measured)) = (analysis.release.as_deref(), runtime.uname.as_deref())
@@ -1729,23 +1847,72 @@ fn verify_runtime(analysis: &mut Analysis, runtime: &RuntimeFacts) -> Result<()>
                 .insert("cred_alloc_size".to_string(), Source::Slabinfo);
         }
         if let Some(slab) = runtime.slab_size("task_struct") {
-            if sizes.task_bytes != 0 && slab < sizes.task_bytes {
-                return Err(ExtractError::new(format!(
-                    "task_struct objsize {slab} is below the derived size {}",
-                    sizes.task_bytes
-                )));
-            }
-            if sizes.task_bytes == 0 {
-                sizes.task_bytes = slab;
-                analysis
-                    .sources
-                    .insert("task_alloc_size".to_string(), Source::Slabinfo);
-            } else if sizes.task_bytes == slab {
-                // The slab's objsize is the allocation side; it equals the
-                // struct size only when SLUB does not round.
-                analysis
-                    .corroborated
-                    .insert("task_alloc_size".to_string(), Source::Slabinfo);
+            if analysis.task_struct_dynamic {
+                /* The cache size is sizeof + the boot command line's
+                 * android_arch_task_struct_size delta. `/proc/slabinfo`'s
+                 * objsize is SLUB's s->size (the trace's bytes_alloc), so it
+                 * may round the request up to the 64-byte cache line. */
+                let base = analysis.task_struct_base.ok_or_else(|| {
+                    ExtractError::new(
+                        "task_struct is dynamic but the sizeof base was not derived; \
+                         cannot validate the runtime slab size",
+                    )
+                })?;
+                let max = analysis
+                    .config
+                    .get("CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        ExtractError::new(
+                            "task_struct is dynamic but CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX \
+                             is absent from the image config; cannot validate the runtime slab",
+                        )
+                    })?;
+                let from_bootarg =
+                    analysis.sources.get("task_alloc_size") == Some(&Source::Bootarg);
+                match reconcile_dynamic_task_slab(
+                    base,
+                    sizes.task_bytes,
+                    from_bootarg,
+                    slab,
+                    max,
+                )? {
+                    TaskSlabOutcome::Corroborated => {
+                        analysis
+                            .corroborated
+                            .insert("task_alloc_size".to_string(), Source::Slabinfo);
+                    }
+                    TaskSlabOutcome::Overridden(value) => {
+                        analysis.warnings.push(format!(
+                            "timer: task_alloc_size: runtime slab size {value} supersedes the \
+                             dynamic default {} (no settled boot command line)",
+                            sizes.task_bytes
+                        ));
+                        sizes.task_bytes = value;
+                        analysis
+                            .sources
+                            .insert("task_alloc_size".to_string(), Source::Slabinfo);
+                    }
+                }
+            } else {
+                if sizes.task_bytes != 0 && slab < sizes.task_bytes {
+                    return Err(ExtractError::new(format!(
+                        "task_struct objsize {slab} is below the derived size {}",
+                        sizes.task_bytes
+                    )));
+                }
+                if sizes.task_bytes == 0 {
+                    sizes.task_bytes = slab;
+                    analysis
+                        .sources
+                        .insert("task_alloc_size".to_string(), Source::Slabinfo);
+                } else if sizes.task_bytes == slab {
+                    // The slab's objsize is the allocation side; it equals the
+                    // struct size only when SLUB does not round.
+                    analysis
+                        .corroborated
+                        .insert("task_alloc_size".to_string(), Source::Slabinfo);
+                }
             }
         }
     }
@@ -1928,6 +2095,39 @@ mod tests {
         let check = trigger_in(&body, &syms, "exec_mmap").unwrap();
         assert_eq!(check.shape, TriggerShape::CoreState);
         assert_eq!(check.core_state_test, Some(0x100c));
+    }
+
+    #[test]
+    fn dynamic_task_slab_runtime_reconciliation() {
+        // Bootarg says sizeof 4736 + 512 = 5248; the device slab agrees or
+        // rounds up to the cache line.
+        assert_eq!(
+            reconcile_dynamic_task_slab(4736, 5248, true, 5248, 1280).unwrap(),
+            TaskSlabOutcome::Corroborated
+        );
+        assert_eq!(
+            reconcile_dynamic_task_slab(4736, 4736 + 100, true, 4864, 1280).unwrap(),
+            TaskSlabOutcome::Corroborated
+        );
+        // A slab smaller than the bootarg-derived size (the QEMU run without
+        // the bootarg) is refused, not silently overridden.
+        let err = reconcile_dynamic_task_slab(4736, 5248, true, 4736, 1280).unwrap_err();
+        assert!(err.to_string().contains("disagrees"), "{err}");
+        // No settled cmdline: a measured slab above sizeof is adopted.
+        assert_eq!(
+            reconcile_dynamic_task_slab(4736, 4736, false, 5248, 1280).unwrap(),
+            TaskSlabOutcome::Overridden(5248)
+        );
+        // No settled cmdline and the measured slab equals sizeof: default ok.
+        assert_eq!(
+            reconcile_dynamic_task_slab(4736, 4736, false, 4736, 1280).unwrap(),
+            TaskSlabOutcome::Corroborated
+        );
+        // Out of the configured dynamic range on either side.
+        let err = reconcile_dynamic_task_slab(4736, 4736, false, 4735, 1280).unwrap_err();
+        assert!(err.to_string().contains("outside the dynamic range"), "{err}");
+        let err = reconcile_dynamic_task_slab(4736, 4736, false, 6017, 1280).unwrap_err();
+        assert!(err.to_string().contains("outside the dynamic range"), "{err}");
     }
 
     #[test]

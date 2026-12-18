@@ -14,6 +14,7 @@ use ghostlock_extract::derive::{
     PSELECT_ROUTE_NFDS, derive_cred_5x, derive_nf_logger_registration, derive_pselect_layout,
     ensure_rtmutex_43499_unpatched, relative_symbols,
 };
+use ghostlock_extract::cmdline::{self, BuiltinCmdline, CmdlineEvidence};
 use ghostlock_extract::document;
 use ghostlock_extract::dtbo;
 use ghostlock_extract::error::{ExtractError, Result};
@@ -62,13 +63,17 @@ struct Cli {
     /// memory-map table when xbl_config carries no FDT memory map
     #[arg(long)]
     uefi: Option<PathBuf>,
-    /// optional vendor_boot.img (MediaTek only); derive kernel physical load
-    /// from its header kernel_addr and the offset from its embedded DTB
+    /// vendor_boot.img: carries the kernel command line (header cmdline +
+    /// embedded DTB /chosen/bootargs; required with boot header v3/v4 when
+    /// the Image has command-line-dependent values) and, on MediaTek, the
+    /// kernel physical load from its header kernel_addr and the offset from
+    /// its embedded DTB
     #[arg(long)]
     vendor_boot: Option<PathBuf>,
-    /// optional dtbo.img (MediaTek only); derive kernel_phys_offset from its
-    /// DTBs' /memory node when vendor_boot.img carries no embedded DTB (or is
-    /// not supplied)
+    /// dtbo.img: the DTB fallback for the kernel command line
+    /// (/chosen/bootargs) and, on MediaTek, kernel_phys_offset from its DTBs'
+    /// /memory node when vendor_boot.img carries no embedded DTB (or is not
+    /// supplied)
     #[arg(long)]
     dtbo: Option<PathBuf>,
     /// kernel physical load address (hex or decimal); overrides defaults
@@ -414,7 +419,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 kernel_phys_load = Some(phys);
             }
             Err(err) => {
-                eprintln!("warning: xbl_config FDT parse failed: {err}; trying the uefi memory map")
+                eprintln!("info: xbl_config FDT parse failed: {err}; trying the uefi memory map")
             }
         }
     }
@@ -495,7 +500,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 }
                 vendor_boot_phys_offset = info.phys_offset;
             }
-            Err(err) => eprintln!("warning: vendor_boot parse failed: {err}; trying other sources"),
+            Err(err) => eprintln!("info: vendor_boot parse failed: {err}; trying other sources"),
         }
     }
     if vendor_boot_phys_offset.is_none() {
@@ -520,8 +525,8 @@ fn run(cli: &Cli) -> Result<i32> {
     let btf = btf_raw.as_deref().map(Btf::new).transpose()?;
     if btf.is_none() {
         eprintln!(
-            "warning: embedded BTF not found; symbols come from kallsyms \
-             and struct offsets fall back to target.h defaults"
+            "info: no embedded BTF; symbols from kallsyms, struct layout from image \
+             derivation and labelled templates"
         );
     }
 
@@ -531,7 +536,7 @@ fn run(cli: &Cli) -> Result<i32> {
     let kernel_config = match ikconfig::KernelConfig::from_image(&boot.kernel) {
         Ok(config) => Some(config),
         Err(err) => {
-            eprintln!("warning: embedded IKCONFIG unavailable: {err}");
+            eprintln!("info: embedded IKCONFIG unavailable: {err}");
             None
         }
     };
@@ -546,6 +551,10 @@ fn run(cli: &Cli) -> Result<i32> {
      * security_integrity_current and the real uid write targets the KDP/RKP
      * read-only cred jar. Suppress the block (and every timer pipeline/evidence
      * artifact) so the profile cannot advertise a route KDP blocks. */
+    /* The kernel command-line carriers (boot header, vendor_boot, DTB
+     * /chosen/bootargs, built-in CONFIG_CMDLINE): the proxy-execution guard
+     * and the dynamic task_struct size both depend on the merged line. */
+    let cmdline_evidence = collect_cmdline_evidence(&boot, cli, kernel_config.as_ref());
     let timer_analysis = if kdp_source.is_some() {
         eprintln!(
             "info: timer: KDP is enabled; the timer route cannot bypass KDP; \
@@ -553,7 +562,14 @@ fn run(cli: &Cli) -> Result<i32> {
         );
         None
     } else {
-        analyze_timer(&boot, &ks, btf.as_ref(), cli)?
+        analyze_timer(
+            &boot,
+            &ks,
+            btf.as_ref(),
+            cli,
+            &cmdline_evidence,
+            kernel_config.as_ref(),
+        )?
     };
     let timer_endgame = timer::report::Endgame::parse(&cli.timer_endgame).ok_or_else(|| {
         ExtractError::new(format!(
@@ -563,20 +579,42 @@ fn run(cli: &Cli) -> Result<i32> {
     })?;
     /* 6.18 proxy-execution guard: the timer route's killable trigger needs
      * mmap_read_lock_killable() to fail with -EINTR after de_thread(), which
-     * proxy execution defeats unless the boot cmdline carries
+     * proxy execution defeats unless the effective boot command line carries
      * sched_proxy_exec=0. Emit no timer block unless that switch is proven. */
     let proxy_guard: Option<String> = timer_analysis.as_ref().and_then(|analysis| {
-        let config_proxy = analysis
-            .config
-            .get("CONFIG_SCHED_PROXY_EXEC")
-            .map(String::as_str)
-            .unwrap_or("n");
         let trigger = analysis.trigger.as_ref().map(|check| check.shape);
+        let config_proxy = if analysis.has_ikconfig {
+            analysis
+                .config
+                .get("CONFIG_SCHED_PROXY_EXEC")
+                .map(String::as_str)
+                .unwrap_or("n")
+        } else if ks.symbols.contains_key("__sched_proxy_exec") {
+            /* The static key exists only when CONFIG_SCHED_PROXY_EXEC=y; the
+             * symbol is the compiled-in fact when IKCONFIG is unavailable. */
+            "y"
+        } else {
+            "n"
+        };
         if config_proxy != "y" || trigger != Some(timer::derive::TriggerShape::Killable) {
             return None;
         }
-        let cmdline_sources = collect_cmdline_sources(&boot, cli);
-        let decision = proxy_exec::sched_proxy_exec_decision(&cmdline_sources);
+        if !analysis.has_ikconfig {
+            return Some(
+                "CONFIG_SCHED_PROXY_EXEC=y (the __sched_proxy_exec static key is in \
+                 the image) but the image carries no IKCONFIG: the built-in \
+                 CONFIG_CMDLINE (FORCE/EXTEND) is unreadable, so the effective \
+                 proxy-execution state cannot be settled"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = cmdline_evidence.require_complete_reason() {
+            return Some(format!(
+                "CONFIG_SCHED_PROXY_EXEC=y and the timer trigger is killable; the \
+                 kernel command line cannot be settled: {reason}"
+            ));
+        }
+        let decision = proxy_exec::sched_proxy_exec_decision(&cmdline_evidence.effective());
         if decision.state == Some(false) {
             eprintln!(
                 "info: timer: sched_proxy_exec=0 found in {} ({})",
@@ -588,7 +626,75 @@ fn run(cli: &Cli) -> Result<i32> {
         let default_enabled = proxy_exec::default_enabled_from_image(&ks.symbols, &boot.kernel);
         proxy_exec::timer_proxy_exec_block(config_proxy, default_enabled, trigger, &decision)
     });
-    let timer_fragment_json = if let Some(reason) = &proxy_guard {
+    /* Dynamic task_struct size (CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE): the
+     * cache is sizeof(struct task_struct) + the boot command line's
+     * android_arch_task_struct_size. Emit no timer block unless the command
+     * line is settled (or a runtime slabinfo measurement supplied the size). */
+    let task_size_guard: Option<String> = timer_analysis.as_ref().and_then(|analysis| {
+        if !matches!(analysis.verdict, timer::Verdict::Vulnerable) {
+            return None;
+        }
+        let config_dynamic = analysis
+            .config
+            .get("CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE")
+            .map(String::as_str)
+            == Some("y");
+        if !analysis.task_struct_dynamic && !config_dynamic {
+            return None;
+        }
+        let runtime_slab = analysis
+            .runtime
+            .as_ref()
+            .and_then(|facts| facts.slab_size("task_struct"))
+            .is_some();
+        let measured = analysis.sources.get("task_alloc_size")
+            == Some(&timer::facts::Source::Slabinfo)
+            || analysis.corroborated.get("task_alloc_size")
+                == Some(&timer::facts::Source::Slabinfo);
+        if runtime_slab && measured {
+            return None;
+        }
+        if !analysis.has_ikconfig {
+            return Some(
+                "the image's task_struct size is dynamic (arch_task_struct_size) but \
+                 the image carries no IKCONFIG: CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX \
+                 and the built-in CONFIG_CMDLINE are unreadable; supply \
+                 --timer-runtime-facts or an image with IKCONFIG"
+                    .to_string(),
+            );
+        }
+        if cmdline::vendor_size_max(kernel_config.as_ref()).is_none() {
+            return Some(
+                "CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y but \
+                 CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX is missing from the image \
+                 config; android_arch_task_struct_size cannot be bounded"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = cmdline_evidence.require_complete_reason() {
+            return Some(format!(
+                "the image's task_struct size is dynamic \
+                 (CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y); the kernel command line \
+                 (android_arch_task_struct_size=) cannot be settled: {reason}"
+            ));
+        }
+        if analysis.sources.get("task_alloc_size") != Some(&timer::facts::Source::Bootarg) {
+            return Some(
+                "the image's task_struct size is dynamic but timer.task_alloc_size \
+                 could not be derived (sizeof base missing or \
+                 android_arch_task_struct_size not resolved)"
+                    .to_string(),
+            );
+        }
+        None
+    });
+    let timer_guard: Option<String> = match (&proxy_guard, &task_size_guard) {
+        (Some(proxy), Some(size)) => Some(format!("{proxy}; {size}")),
+        (Some(proxy), None) => Some(proxy.clone()),
+        (None, Some(size)) => Some(size.clone()),
+        (None, None) => None,
+    };
+    let timer_fragment_json = if let Some(reason) = &timer_guard {
         eprintln!("warning: timer: {reason}; timer block omitted");
         None
     } else {
@@ -667,7 +773,7 @@ fn run(cli: &Cli) -> Result<i32> {
     let facts_only = cve_fixed && !cli.analysis;
     match &primitive {
         Ok(remove_waiter) => eprintln!(
-            "info: (CVE-2026-43499 primitive present \
+            "info: CVE-2026-43499 primitive present \
              (remove_waiter@{remove_waiter:#x} still uses current)"
         ),
         Err(err) => eprintln!("warning: {err}"),
@@ -682,6 +788,11 @@ fn run(cli: &Cli) -> Result<i32> {
             eprintln!(
                 "error: no engine can run: the native route is patched and the \
                  timer route is blocked by the proxy-execution guard: {reason}"
+            );
+        } else if let Some(reason) = &task_size_guard {
+            eprintln!(
+                "error: no engine can run: the native route is patched and the \
+                 timer route is blocked by the dynamic task_struct size guard: {reason}"
             );
         } else {
             eprintln!(
@@ -904,11 +1015,11 @@ fn run(cli: &Cli) -> Result<i32> {
                 analysis::PselectOutcome::Derived(Box::new(layout))
             }
             Err(ExtractError::Infeasible { message, numbers }) => {
-                eprintln!("warning: pselect route not feasible on this kernel: {message}");
+                eprintln!("info: pselect route not feasible on this kernel: {message}");
                 analysis::PselectOutcome::Infeasible { message, numbers }
             }
             Err(err) => {
-                eprintln!("warning: pselect_waiter_shift derivation failed: {err}");
+                eprintln!("info: pselect_waiter_shift derivation failed: {err}");
                 analysis::PselectOutcome::Failed(err.to_string())
             }
         }
@@ -966,7 +1077,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 ulog.unwrap_or(0) as u64 * 8
             ),
             "heuristic-5.10" => {
-                eprintln!("warning: nf_logger anchor uses the measured 5.10 heuristic loggers+0x10")
+                eprintln!("info: nf_logger anchor uses the measured 5.10 heuristic loggers+0x10")
             }
             _ => eprintln!("warning: nf_logger anchor omitted; no BTF enum and no family fallback"),
         }
@@ -979,7 +1090,7 @@ fn run(cli: &Cli) -> Result<i32> {
             let shift = report::pselect_waiter_shift_for(release.as_deref());
             if let Some(shift) = shift {
                 eprintln!(
-                    "warning: using verified-family pselect_waiter_shift={shift}; \
+                    "info: using verified-family pselect_waiter_shift={shift}; \
                      image-specific disassembly derivation was unavailable"
                 );
             } else {
@@ -1066,8 +1177,8 @@ fn run(cli: &Cli) -> Result<i32> {
         for (name, template_value) in family::TASK_FIELDS {
             match struct_offsets.get(*name).copied().flatten() {
                 Some(derived) if derived != *template_value => eprintln!(
-                    "warning: derived {name}={derived} differs from the measured-series \
-                     template {template_value}; using derived"
+                    "info: derived {name}={derived} overrides the series template \
+                     {template_value}"
                 ),
                 Some(_) => {}
                 None => {
@@ -1195,10 +1306,17 @@ fn run(cli: &Cli) -> Result<i32> {
             continue;
         }
         symbol_offsets.insert(key.clone(), Some(0));
-        eprintln!(
-            "warning: {key} not found in kallsyms; emitted 0x00000000 (runtime \
-             falls back to target.h default)"
-        );
+        if report::optional_symbols().contains(key.as_str()) {
+            let display = key.strip_prefix("off_").unwrap_or(&key);
+            eprintln!(
+                "info: optional field {display} absent from kallsyms; emitted 0 (unused)"
+            );
+        } else {
+            eprintln!(
+                "warning: {key} not found in kallsyms; emitted 0x00000000 (runtime \
+                 falls back to target.h default)"
+            );
+        }
     }
     // A conf candidate carries whatever the image yielded; the app's
     // pre-execution validation reports the gaps. Every other format keeps the
@@ -1228,12 +1346,15 @@ fn run(cli: &Cli) -> Result<i32> {
         }
     }
     if let Some(mm_size) = struct_offsets.get("struct_mm_struct").copied().flatten() {
+        let note = if mm_size > 0x500 {
+            "; exceeds the compiled 0x500 default"
+        } else {
+            ""
+        };
         eprintln!(
-            "info: sizeof(mm_struct)=0x{mm_size:X} (native spray default MM_STRUCT_SZ=0x500)"
+            "info: sizeof(mm_struct)=0x{mm_size:X} (BTF{note}); the spray uses the \
+             measured kernel.heap.stride, not sizeof"
         );
-        if mm_size > 0x500 {
-            eprintln!("warning: sizeof(mm_struct) exceeds the native MM_STRUCT_SZ default (0x500)");
-        }
     }
 
     let btf_size = btf_raw.as_ref().map(|b| b.len()).unwrap_or(0);
@@ -1271,6 +1392,10 @@ fn run(cli: &Cli) -> Result<i32> {
          * facts so the superset can carry a cuttable profile; it exits 7 after
          * writing the document instead of returning here. */
         let mut ambiguous = false;
+        /* True when the conf superset pass leaves the route choice deferred to
+         * the app: the route-less render already carries every feasible route
+         * and the anchor, so the no-route warnings below would be false. */
+        let mut route_deferred = false;
         let route = if let Some(forced) = cli.route.as_deref() {
             match route_verdicts
                 .iter()
@@ -1338,6 +1463,7 @@ fn run(cli: &Cli) -> Result<i32> {
                             "info: more than one feasible route ({}); writing the superset",
                             routes.join(", ")
                         );
+                        route_deferred = true;
                         None
                     } else {
                         eprintln!(
@@ -1617,10 +1743,18 @@ fn run(cli: &Cli) -> Result<i32> {
                                                 == Some(anchor.image)
                                         })
                                         .map(|candidate| {
+                                            /* The log states the scan result in
+                                             * plain words; the raw verdict token
+                                             * (`needs-review`) stays in the
+                                             * options superset only. */
+                                            let verdict = match candidate.verdict.as_str() {
+                                                "needs-review" => "live-read region, accepted",
+                                                other => other,
+                                            };
                                             format!(
                                                 "{} ({}{})",
                                                 candidate.name,
-                                                candidate.verdict,
+                                                verdict,
                                                 if candidate.conditioned {
                                                     ", conditioned"
                                                 } else {
@@ -1679,9 +1813,9 @@ fn run(cli: &Cli) -> Result<i32> {
                             }
                         }
                         Some(route) => eprintln!(
-                            "warning: --anchor: route {route} does not use a lock anchor; \
-                             nothing emitted"
+                            "info: route {route} uses no lock anchor; no anchor emitted"
                         ),
+                        None if route_deferred => {}
                         None => {
                             eprintln!("warning: --anchor: no route selected; nothing emitted")
                         }
@@ -1699,6 +1833,7 @@ fn run(cli: &Cli) -> Result<i32> {
                  candidate route branch"
             ),
             Some(_) => {}
+            None if route_deferred => {}
             None => eprintln!(
                 "warning: no route could be inferred; writing release/common fields only \
                  (pass --route to select one)"
@@ -2159,60 +2294,153 @@ fn run(cli: &Cli) -> Result<i32> {
         .filter(|(_, value)| value.is_none())
         .map(|(key, _)| key.clone())
         .collect();
-    if !remaining.is_empty() {
+    /* The conf document is the profile contract; its missing fields are the
+     * app's validation input, not a raw key dump for the user's log. */
+    if cli.format != "conf" && !remaining.is_empty() {
         eprintln!("missing: {}", remaining.join(", "));
     }
     Ok(0)
 }
 
-/// Kernel command-line fragments for the 6.18 proxy-execution guard. The
-/// bootloader concatenates the boot header cmdline, the vendor_boot header
-/// cmdline and the DT `/chosen/bootargs`; CPH2695's `sched_proxy_exec=0` lives
-/// in the vendor_boot embedded DTBO's `/chosen/bootargs`.
-fn collect_cmdline_sources(boot: &BootImage, cli: &Cli) -> Vec<CmdlineSource> {
-    let mut sources: Vec<CmdlineSource> = Vec::new();
+/// The kernel command-line carriers for the boot-time parameters (the
+/// proxy-execution guard and the dynamic task_struct size), plus whether the
+/// supplied carriers cover every place the boot format can carry a token.
+///
+/// Boot header v3/v4 splits the kernel command line across the boot image
+/// header `cmdline`, the `vendor_boot` header `cmdline` and the DTB
+/// `/chosen/bootargs` (vendor_boot's embedded DTBO, or dtbo overlays); the
+/// Image's built-in `CONFIG_CMDLINE` is merged per FORCE/EXTEND. The
+/// bootloader concatenates them and the kernel parses the merged line with
+/// the last valid token winning.
+fn collect_cmdline_evidence(
+    boot: &BootImage,
+    cli: &Cli,
+    config: Option<&ikconfig::KernelConfig>,
+) -> CmdlineEvidence {
+    let builtin = BuiltinCmdline::from_config(config);
+    let mut bootloader: Vec<CmdlineSource> = Vec::new();
     if let Some(cmdline) = boot.cmdline.as_deref() {
-        sources.push(CmdlineSource {
+        bootloader.push(CmdlineSource {
             label: "boot image header cmdline",
             text: cmdline.to_string(),
         });
     }
+    let mut vendor_ok = false;
+    let mut vendor_has_dtb = false;
+    let mut vendor_error: Option<String> = None;
     if let Some(vb) = &cli.vendor_boot {
         match recover_cmdline_from_vendor_boot(vb) {
             Ok(info) => {
+                vendor_ok = true;
+                vendor_has_dtb = info.has_dtb;
                 if let Some(cmdline) = info.header_cmdline {
-                    sources.push(CmdlineSource {
+                    bootloader.push(CmdlineSource {
                         label: "vendor_boot header cmdline",
                         text: cmdline,
                     });
                 }
                 for bootargs in info.bootargs {
-                    sources.push(CmdlineSource {
+                    bootloader.push(CmdlineSource {
                         label: "vendor_boot dtb /chosen/bootargs",
                         text: bootargs,
                     });
                 }
                 if let Some(err) = info.bootargs_error {
                     eprintln!("warning: vendor_boot dtb bootargs unavailable: {err}");
+                    vendor_error = Some(format!(
+                        "vendor_boot DTB /chosen/bootargs unreadable ({err}); supply a \
+                         vendor_boot whose DTB parses"
+                    ));
                 }
             }
-            Err(err) => eprintln!("warning: vendor_boot cmdline parse failed: {err}"),
+            Err(err) => {
+                eprintln!("warning: vendor_boot cmdline parse failed: {err}");
+                vendor_error = Some(format!("vendor_boot cmdline parse failed: {err}"));
+            }
         }
     }
+    let mut dtbo_ok = false;
+    let mut dtbo_error: Option<String> = None;
     if let Some(dtbo_path) = &cli.dtbo {
         match dtbo::chosen_bootargs_from_path(dtbo_path) {
             Ok(values) => {
+                dtbo_ok = true;
                 for bootargs in values {
-                    sources.push(CmdlineSource {
+                    bootloader.push(CmdlineSource {
                         label: "dtbo /chosen/bootargs",
                         text: bootargs,
                     });
                 }
             }
-            Err(err) => eprintln!("warning: dtbo bootargs parse failed: {err}"),
+            Err(err) => {
+                eprintln!("warning: dtbo bootargs parse failed: {err}");
+                dtbo_error = Some(format!("dtbo bootargs parse failed: {err}"));
+            }
         }
     }
-    sources
+    let (complete, incomplete_reason) = if builtin.known && builtin.force {
+        /* CONFIG_CMDLINE_FORCE: the built-in replaces every bootloader carrier. */
+        (true, None)
+    } else if boot.header_version.is_none() {
+        (
+            false,
+            Some(
+                "the input has no Android boot header (raw Image or gzip), so the \
+                 boot header cmdline and the v3/v4 layout are unreadable; supply \
+                 boot.img and --vendor-boot"
+                    .to_string(),
+            ),
+        )
+    } else if cli.vendor_boot.is_none() {
+        (
+            false,
+            Some(
+                "boot header v3/v4: the kernel command line is also assembled from \
+                 vendor_boot (its header cmdline and embedded DTB /chosen/bootargs \
+                 can override the boot header cmdline); supply --vendor-boot"
+                    .to_string(),
+            ),
+        )
+    } else if !vendor_ok {
+        (
+            false,
+            Some(vendor_error.unwrap_or_else(|| {
+                "vendor_boot command line could not be read".to_string()
+            })),
+        )
+    } else if let Some(err) = vendor_error {
+        (false, Some(err))
+    } else if !vendor_has_dtb {
+        if cli.dtbo.is_none() {
+            (
+                false,
+                Some(
+                    "vendor_boot carries no DTB (dtb_size=0): the base DTB and its \
+                     /chosen/bootargs come from dtbo; supply --dtbo"
+                        .to_string(),
+                ),
+            )
+        } else if !dtbo_ok {
+            (
+                false,
+                Some(dtbo_error.unwrap_or_else(|| {
+                    "dtbo /chosen/bootargs could not be read".to_string()
+                })),
+            )
+        } else {
+            (true, None)
+        }
+    } else if let Some(err) = dtbo_error {
+        (false, Some(err))
+    } else {
+        (true, None)
+    };
+    CmdlineEvidence {
+        bootloader,
+        builtin,
+        complete,
+        incomplete_reason,
+    }
 }
 
 /// Run the CVE-2026-98260 analysis over the image already parsed by this pass.
@@ -2223,6 +2451,8 @@ fn analyze_timer(
     ks: &Kallsyms,
     btf: Option<&Btf>,
     cli: &Cli,
+    cmdline_evidence: &CmdlineEvidence,
+    kernel_config: Option<&ikconfig::KernelConfig>,
 ) -> Result<Option<timer::Analysis>> {
     if cli.no_timer {
         return Ok(None);
@@ -2240,9 +2470,30 @@ fn analyze_timer(
         layout_template: timer_layout_template(boot, btf, cli),
         overrides: parse_timer_layout(&cli.timer_layout)?,
         runtime,
+        task_struct_bootarg: cmdline::resolve_task_struct_bootarg(
+            cmdline_evidence,
+            kernel_config,
+        ),
     };
     match timer::derive::analyze(&boot.kernel, boot.release(), ks, btf, &options) {
-        Ok(analysis) => Ok(Some(analysis)),
+        Ok(analysis) => {
+            if analysis.sources.get("task_alloc_size")
+                == Some(&timer::facts::Source::Bootarg)
+            {
+                if let (Some(base), Some(sizes)) =
+                    (analysis.task_struct_base, &analysis.sizes)
+                {
+                    eprintln!(
+                        "info: timer: task_alloc_size: dynamic task_struct: sizeof \
+                         {base} + android_arch_task_struct_size={} -> {} (boot command \
+                         line)",
+                        sizes.task_bytes.wrapping_sub(base),
+                        sizes.task_bytes
+                    );
+                }
+            }
+            Ok(Some(analysis))
+        }
         Err(err) => {
             eprintln!("warning: timer: analysis failed: {err}");
             Ok(None)
