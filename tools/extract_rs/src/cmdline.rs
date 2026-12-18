@@ -122,6 +122,19 @@ impl CmdlineEvidence {
         }
     }
 
+    /// The bootloader-carried command line in concatenation order, without the
+    /// Image's built-in `CONFIG_CMDLINE`: what a bootloader would hand the
+    /// kernel (and what a QEMU `-append` line needs, since the guest kernel
+    /// applies its own built-in command line).
+    pub fn bootloader_cmdline(&self) -> String {
+        self.bootloader
+            .iter()
+            .map(|source| source.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// `Some(reason)` when the cmdline-dependent facts cannot be settled from
     /// the supplied carriers.
     pub fn require_complete_reason(&self) -> Option<String> {
@@ -132,6 +145,16 @@ impl CmdlineEvidence {
                 "the kernel command-line carriers are incomplete".to_string()
             }))
         }
+    }
+}
+
+/// The QEMU CPU model an Image needs: `CONFIG_ARM64_BTI_KERNEL=y` images
+/// execute BTI and need `-cpu max` on virt; the older GKI Images boot on the
+/// default `cortex-a57`. Callers may override it explicitly.
+pub fn qemu_cpu_model(config: Option<&KernelConfig>) -> &'static str {
+    match config {
+        Some(config) if config.value("CONFIG_ARM64_BTI_KERNEL") == "y" => "max",
+        _ => "cortex-a57",
     }
 }
 
@@ -441,6 +464,38 @@ mod tests {
         let effective = evidence.effective();
         assert_eq!(effective.len(), 1);
         assert_eq!(effective[0].text, "console=ttynull");
+    }
+
+    #[test]
+    fn bootloader_cmdline_joins_the_fragments_without_the_builtin() {
+        let evidence = CmdlineEvidence {
+            bootloader: sources(&[
+                ("boot image header cmdline", "  "),
+                ("vendor_boot header cmdline", " buildvariant=user "),
+                ("vendor_boot dtb /chosen/bootargs", "sched_proxy_exec=0  android_arch_task_struct_size=512"),
+            ]),
+            builtin: BuiltinCmdline {
+                known: true,
+                text: Some("console=ttynull".to_string()),
+                force: false,
+                extend: true,
+            },
+            complete: true,
+            incomplete_reason: None,
+        };
+        assert_eq!(
+            evidence.bootloader_cmdline(),
+            "buildvariant=user sched_proxy_exec=0  android_arch_task_struct_size=512"
+        );
+    }
+
+    #[test]
+    fn qemu_cpu_model_follows_the_bti_kernel_config() {
+        let bti = config("CONFIG_ARM64_BTI_KERNEL=y\n");
+        assert_eq!(qemu_cpu_model(Some(&bti)), "max");
+        let plain = config("CONFIG_ARM64_BTI_KERNEL=n\n");
+        assert_eq!(qemu_cpu_model(Some(&plain)), "cortex-a57");
+        assert_eq!(qemu_cpu_model(None), "cortex-a57");
     }
 
     #[test]

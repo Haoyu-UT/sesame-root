@@ -110,6 +110,16 @@ struct Cli {
     /// page/auto/attested plans -- as JSON
     #[arg(long)]
     options_out: Option<PathBuf>,
+    /// write the v4 profile document as JSON to PATH (the timer backend input)
+    #[arg(long, value_name = "PATH")]
+    document_out: Option<PathBuf>,
+    /// write the decoded arm64 kernel Image to PATH (for QEMU -kernel)
+    #[arg(long, value_name = "PATH")]
+    kernel_out: Option<PathBuf>,
+    /// write the QEMU boot inputs derived from the image to PATH as JSON:
+    /// the bootloader-carried command line and the CPU model
+    #[arg(long, value_name = "PATH")]
+    qemu_info_out: Option<PathBuf>,
     /// derive the route's lock-anchor region and emit it in --format conf.
     /// Any family; the profile carries it only when the route uses an anchor,
     /// and the app asks page-vs-anchor before export.
@@ -410,6 +420,15 @@ fn run(cli: &Cli) -> Result<i32> {
     }
 
     let boot = BootImage::load(&boot_path)?;
+    if let Some(path) = &cli.kernel_out {
+        std::fs::write(path, &boot.kernel)
+            .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?;
+        eprintln!(
+            "info: kernel Image written to {} ({} bytes)",
+            path.display(),
+            boot.kernel.len()
+        );
+    }
     let mut phys_source = "unset";
     let mut kernel_phys_load: Option<u64> = None;
     if let Some(xbl) = &xbl_path {
@@ -555,6 +574,33 @@ fn run(cli: &Cli) -> Result<i32> {
      * /chosen/bootargs, built-in CONFIG_CMDLINE): the proxy-execution guard
      * and the dynamic task_struct size both depend on the merged line. */
     let cmdline_evidence = collect_cmdline_evidence(&boot, cli, kernel_config.as_ref());
+    if let Some(path) = &cli.qemu_info_out {
+        let cpu = cmdline::qemu_cpu_model(kernel_config.as_ref());
+        let effective_cmdline = cmdline_evidence
+            .effective()
+            .iter()
+            .map(|source| source.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let info = serde_json::json!({
+            "release": boot.release(),
+            "boot_cmdline": cmdline_evidence.bootloader_cmdline(),
+            "effective_cmdline": effective_cmdline,
+            "cmdline_complete": cmdline_evidence.complete,
+            "incomplete_reason": cmdline_evidence.incomplete_reason,
+            "cpu": cpu,
+            "bti_kernel": cpu == "max",
+            "builtin_cmdline": cmdline_evidence.builtin.text,
+            "builtin_force": cmdline_evidence.builtin.force,
+            "builtin_extend": cmdline_evidence.builtin.extend,
+        });
+        let text = serde_json::to_string_pretty(&info)
+            .map_err(|err| ExtractError::new(format!("cannot serialize QEMU info: {err}")))?;
+        std::fs::write(path, text + "\n")
+            .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?;
+        eprintln!("info: QEMU boot info written to {}", path.display());
+    }
     let timer_analysis = if kdp_source.is_some() {
         eprintln!(
             "info: timer: KDP is enabled; the timer route cannot bypass KDP; \
@@ -1363,6 +1409,9 @@ fn run(cli: &Cli) -> Result<i32> {
     }
     if cli.options_out.is_some() && cli.format != "conf" {
         eprintln!("warning: --options-out is only meaningful with --format conf; ignoring");
+    }
+    if cli.document_out.is_some() && cli.format != "conf" {
+        eprintln!("warning: --document-out is only meaningful with --format conf; ignoring");
     }
     if cli.device.is_some() && cli.format != "conf" {
         eprintln!("warning: --device is only meaningful with --format conf; ignoring");
@@ -2210,6 +2259,14 @@ fn run(cli: &Cli) -> Result<i32> {
                 std::fs::write(path, text + "\n")
                     .map_err(|err| ExtractError::new(format!("{err}")))?;
                 eprintln!("info: options superset written to {}", path.display());
+            }
+            if let Some(path) = &cli.document_out {
+                let text = serde_json::to_string_pretty(&superset.document).map_err(|err| {
+                    ExtractError::new(format!("cannot serialize profile document: {err}"))
+                })?;
+                std::fs::write(path, text + "\n")
+                    .map_err(|err| ExtractError::new(format!("{err}")))?;
+                eprintln!("info: profile document written to {}", path.display());
             }
             superset
         };

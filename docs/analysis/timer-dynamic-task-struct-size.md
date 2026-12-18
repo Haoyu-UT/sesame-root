@@ -211,10 +211,17 @@ were refreshed with `ship_golden_profiles.py --refresh-all --only …`.
 
 ## Open
 
-- **QEMU harness**: pass the device's boot args (at least
-  `android_arch_task_struct_size=512` and `sched_proxy_exec=0`) and re-gate on
-  the `.101` Image; discussed separately. Until then the token is supplied via
-  `EXTRA="android_arch_task_struct_size=…"` (the table above).
+- **QEMU harness (image-derived mode implemented 2026-12-19):** `scripts/qemu-timer-run.sh
+  --entry <store-entry>` (or `--boot <boot.img> --vendor-boot <vendor_boot.img> --dtbo
+  <dtbo.img> --device <codename>`) runs `ghostlock-extract` with `--kernel-out`,
+  `--document-out` and `--qemu-info-out`, passes the image's own bootloader command
+  line (`sched_proxy_exec=0`, `android_arch_task_struct_size=512`, …) while the
+  kernel applies its built-in `CONFIG_CMDLINE` itself, and chooses `-cpu max` from
+  `CONFIG_ARM64_BTI_KERNEL=y` (else `cortex-a57`). Verified on the CPH2695 6.18.21
+  entry with no manual `EXTRA`/`CPU`: guest `task_struct` 5248, leak `task_recs=1`
+  and fake mode starts; the full `/proc/cmdline` is printed in the guest markers.
+  The legacy explicit `<Image> <document.json>` mode and its `sched_proxy_exec=0`
+  default are unchanged. Re-gating the `.101` Image is still open.
 - **App**: the "recommended images" prompt still prompts for `vendor_boot`
   only to fill the physical pair; with `CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y`
   or `CONFIG_SCHED_PROXY_EXEC=y` + killable it must also prompt when the
