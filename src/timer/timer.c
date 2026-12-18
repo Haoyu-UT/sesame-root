@@ -107,10 +107,6 @@ static unsigned long g_vma_count = VMA_COUNT_DEFAULT;
 #define LOCKERS 3
 #define PAGE 4096UL
 #define SOCKBUF 8192
-/* task_struct_cachep allocation size seen on some point releases of this
- * family where the allocator reports 0x1440 rounded up; accepted next to the
- * profile's BTF size. */
-#define TASK_ALLOC_ALT 0x1640ULL
 
 /* Per-build values (trace anchors, link-time data symbols, BTF layout, SLUB
  * sizes) live in kbuilds.h and are selected from `uname -r` at startup. */
@@ -1267,10 +1263,10 @@ static int scan_task_allocs(const unsigned char *b, size_t n, int pid,
         alloc2 = u64(b, i + 32);
         if (!is_kernel_ptr(ptr))
             continue;
+        /* The profile's task_alloc_size is the only accepted task_struct
+         * allocation size: a mismatch fails the leak closed (no fallback). */
         if (req != TASK_ALLOC_BYTES && alloc != TASK_ALLOC_BYTES &&
-            req != TASK_ALLOC_ALT && alloc != TASK_ALLOC_ALT &&
-            req2 != TASK_ALLOC_BYTES && alloc2 != TASK_ALLOC_BYTES &&
-            req2 != TASK_ALLOC_ALT && alloc2 != TASK_ALLOC_ALT)
+            req2 != TASK_ALLOC_BYTES && alloc2 != TASK_ALLOC_BYTES)
             continue;
         *out = ptr;
         found++;
@@ -1322,8 +1318,7 @@ static void diag_task_scan(const unsigned char *b, size_t n, int pid)
             logf("[diag-task] low21=%#llx req=%llu alloc=%llu ptr=%#llx%s%s\n",
                  low, req, alloc, ptr,
                  low == COPY_PROCESS_LOW21 ? " low-match" : "",
-                 (req == TASK_ALLOC_BYTES || alloc == TASK_ALLOC_BYTES ||
-                  req == TASK_ALLOC_ALT || alloc == TASK_ALLOC_ALT) ? " size-match" : "");
+                 (req == TASK_ALLOC_BYTES || alloc == TASK_ALLOC_BYTES) ? " size-match" : "");
             shown++;
         }
     }
