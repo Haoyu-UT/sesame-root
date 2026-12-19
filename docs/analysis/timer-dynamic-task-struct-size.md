@@ -1,7 +1,7 @@
 # Timer route — the dynamic `task_struct` size (`android_arch_task_struct_size`) and the boot command line
 
-**Status: extractor fix and timer-tool fail-closed fallback removal implemented 2026-12-19;
-QEMU harness defaults and app prompts not yet updated.**
+**Status: extractor fix, timer-tool fail-closed fallback removal and app prompts implemented
+2026-12-19; QEMU harness defaults updated.**
 Found on the OPPO A5 Pro 5G (`CPH2695`, `6.18.21-android17-5-o-g4db87b1471c8-4k`, issue #21).
 
 ## Problem
@@ -222,8 +222,24 @@ were refreshed with `ship_golden_profiles.py --refresh-all --only …`.
   and fake mode starts; the full `/proc/cmdline` is printed in the guest markers.
   The legacy explicit `<Image> <document.json>` mode and its `sched_proxy_exec=0`
   default are unchanged. Re-gating the `.101` Image is still open.
-- **App**: the "recommended images" prompt still prompts for `vendor_boot`
-  only to fill the physical pair; with `CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y`
-  or `CONFIG_SCHED_PROXY_EXEC=y` + killable it must also prompt when the
-  command-line carriers are missing (on any SoC), and payload extraction
-  should pull `vendor_boot`/`dtbo` alongside `xbl_config`/`uefi`.
+- **App (prompt done 2026-12-19)**: when a cmdline-dependent timer guard
+  (`CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y` or `CONFIG_SCHED_PROXY_EXEC=y` +
+  killable) is blocked on the carriers, the extractor emits
+  `info: sidecar_required=vendor_boot` (then `dtbo` if vendor_boot has no
+  DTB; `boot` for a raw Image), and the app raises a required-image prompt on
+  any SoC — before the timer-only decision on a patched-native image (where
+  the pass otherwise exits 6 as "kernel already fixed the vulnerability") and
+  before the phys prompt on a vulnerable one. Skipping proceeds with the
+  extractor's verdict.
+- **OTA path unified (2026-12-19)**: the app's outdated pure-Kotlin OTA
+  extractor (boot + xbl_config only) is no longer used for OTA URLs; the URL
+  goes straight to `ghostlock-extract` (the Android build enables the
+  `payload-extract/http-rustls` `http` feature), the same code path as local
+  `payload.bin` / OTA ZIP inputs. `payload::analysis_partition_names` now
+  pulls `vendor_boot` and `dtbo` alongside `xbl_config`/`uefi` when the
+  payload carries them, and the extractor removes its `--work-dir` temp tree
+  when the pass ends. On the issue #49 OTA URL, one pass now extracts
+  `boot`, `vendor_boot`, `dtbo`, derives the 4800-byte dynamic task_struct
+  size from the vendor_boot cmdline, and emits the timer-only profile with
+  no prompt. The old Kotlin `data/ota` package is unreferenced (left in
+  place pending removal).

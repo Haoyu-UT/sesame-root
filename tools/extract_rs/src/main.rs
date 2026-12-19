@@ -372,6 +372,16 @@ fn selinux_layout(
     Some((enforcing, initialized, source))
 }
 
+/// Removes the payload extraction directory when the pass ends (success or
+/// error), so `--work-dir` (the app's filesDir) does not collect the images.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn run(cli: &Cli) -> Result<i32> {
     let accepted = match cli.accept_conditioned.as_deref() {
         Some(text) => Some(options::Acceptance::parse(text).map_err(ExtractError::new)?),
@@ -385,10 +395,20 @@ fn run(cli: &Cli) -> Result<i32> {
     let mut boot_path = cli.image.clone();
     let mut xbl_path = cli.xbl_config.clone();
     let mut uefi_path = cli.uefi.clone();
+    let mut vendor_boot_path = cli.vendor_boot.clone();
+    let mut dtbo_path = cli.dtbo.clone();
     let work_root = cli.work_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let payload_work_dir = payload::looks_like_payload(cli.image.to_string_lossy().as_ref())
+        .then(|| work_root.join(format!("ghostlock-payload-{}", std::process::id())));
+    /* Lives for the whole pass: the extracted boot/sidecar paths are read
+     * after the payload block, so the directory must survive until `run`
+     * returns. */
+    let _payload_work_guard = payload_work_dir
+        .as_ref()
+        .map(|dir| TempDirGuard(dir.clone()));
 
-    if payload::looks_like_payload(cli.image.to_string_lossy().as_ref()) {
-        let work_dir = work_root.join(format!("ghostlock-payload-{}", std::process::id()));
+    if let Some(work_dir) = &payload_work_dir {
+        let work_dir = work_dir.clone();
         let input = cli.image.to_string_lossy();
         // Header + manifest only, then selective download of the partitions
         // the analysis needs; an empty list would pull the whole payload.
@@ -399,23 +419,27 @@ fn run(cli: &Cli) -> Result<i32> {
         eprintln!("info: analyzing partitions: {}", want.join(", "));
         let payload_view = payload::open_payload_for(&input, &work_dir, &want, download_progress())
             .map_err(|err| ExtractError::new(format!("{err:#}")))?;
-        let (extracted_boot, extracted_xbl, extracted_uefi) =
-            payload::extract_analysis_inputs(&payload_view, &work_dir)
-                .map_err(|err| ExtractError::new(format!("{err:#}")))?;
-        boot_path = extracted_boot;
-        xbl_path = extracted_xbl;
-        uefi_path = extracted_uefi;
-        eprintln!(
-            "info: extracted boot={} xbl_config={} uefi={} from payload",
-            boot_path.display(),
-            xbl_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "none".to_string()),
-            uefi_path
-                .as_ref()
+        let inputs = payload::extract_analysis_inputs(&payload_view, &work_dir)
+            .map_err(|err| ExtractError::new(format!("{err:#}")))?;
+        /* The payload's own partitions are authoritative; an explicitly
+         * attached sidecar only fills a partition the payload lacks. */
+        boot_path = inputs.boot;
+        xbl_path = inputs.xbl_config.or(xbl_path);
+        uefi_path = inputs.uefi.or(uefi_path);
+        vendor_boot_path = inputs.vendor_boot.or(vendor_boot_path);
+        dtbo_path = inputs.dtbo.or(dtbo_path);
+        let show = |path: &Option<PathBuf>| {
+            path.as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none".to_string())
+        };
+        eprintln!(
+            "info: extracted boot={} xbl_config={} uefi={} vendor_boot={} dtbo={} from payload",
+            boot_path.display(),
+            show(&xbl_path),
+            show(&uefi_path),
+            show(&vendor_boot_path),
+            show(&dtbo_path)
         );
     }
 
@@ -467,7 +491,7 @@ fn run(cli: &Cli) -> Result<i32> {
     // is the fallback; dtbo.img names the same node when the bootloader takes
     // the DTB from elsewhere (dtb_size == 0).
     let mut vendor_boot_phys_offset: Option<u64> = None;
-    if let Some(vb) = &cli.vendor_boot {
+    if let Some(vb) = &vendor_boot_path {
         match recover_kernel_phys_from_vendor_boot(vb) {
             Ok(info) => {
                 if kernel_phys_load.is_none() {
@@ -523,8 +547,8 @@ fn run(cli: &Cli) -> Result<i32> {
         }
     }
     if vendor_boot_phys_offset.is_none() {
-        if let Some(dtbo_path) = &cli.dtbo {
-            match dtbo::memory_base_from_path(dtbo_path) {
+        if let Some(dtbo) = &dtbo_path {
+            match dtbo::memory_base_from_path(dtbo) {
                 Ok(base) => {
                     eprintln!("info: dtbo /memory; kernel_phys_offset=0x{base:x}");
                     vendor_boot_phys_offset = Some(base);
@@ -573,7 +597,16 @@ fn run(cli: &Cli) -> Result<i32> {
     /* The kernel command-line carriers (boot header, vendor_boot, DTB
      * /chosen/bootargs, built-in CONFIG_CMDLINE): the proxy-execution guard
      * and the dynamic task_struct size both depend on the merged line. */
-    let cmdline_evidence = collect_cmdline_evidence(&boot, cli, kernel_config.as_ref());
+    let (cmdline_evidence, missing_images) = collect_cmdline_evidence(
+        &boot,
+        vendor_boot_path.as_deref(),
+        dtbo_path.as_deref(),
+        kernel_config.as_ref(),
+    );
+    /* Set when a timer guard fails on the boot command-line carriers (not on
+     * an image fact): the missing sidecars then decide whether retrying with
+     * vendor_boot/dtbo can complete the pass. */
+    let cmdline_blocked = std::cell::Cell::new(false);
     if let Some(path) = &cli.qemu_info_out {
         let cpu = cmdline::qemu_cpu_model(kernel_config.as_ref());
         let effective_cmdline = cmdline_evidence
@@ -655,6 +688,7 @@ fn run(cli: &Cli) -> Result<i32> {
             );
         }
         if let Some(reason) = cmdline_evidence.require_complete_reason() {
+            cmdline_blocked.set(true);
             return Some(format!(
                 "CONFIG_SCHED_PROXY_EXEC=y and the timer trigger is killable; the \
                  kernel command line cannot be settled: {reason}"
@@ -718,6 +752,7 @@ fn run(cli: &Cli) -> Result<i32> {
             );
         }
         if let Some(reason) = cmdline_evidence.require_complete_reason() {
+            cmdline_blocked.set(true);
             return Some(format!(
                 "the image's task_struct size is dynamic \
                  (CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y); the kernel command line \
@@ -742,6 +777,11 @@ fn run(cli: &Cli) -> Result<i32> {
     };
     let timer_fragment_json = if let Some(reason) = &timer_guard {
         eprintln!("warning: timer: {reason}; timer block omitted");
+        if cmdline_blocked.get() && !missing_images.is_empty() {
+            /* Machine-readable for the app's prompt flow: the images that
+             * would complete the boot command-line carriers. */
+            eprintln!("info: sidecar_required={}", missing_images.join(","));
+        }
         None
     } else {
         match timer_analysis.as_ref() {
@@ -2371,9 +2411,10 @@ fn run(cli: &Cli) -> Result<i32> {
 /// the last valid token winning.
 fn collect_cmdline_evidence(
     boot: &BootImage,
-    cli: &Cli,
+    vendor_boot: Option<&Path>,
+    dtbo_path: Option<&Path>,
     config: Option<&ikconfig::KernelConfig>,
-) -> CmdlineEvidence {
+) -> (CmdlineEvidence, Vec<&'static str>) {
     let builtin = BuiltinCmdline::from_config(config);
     let mut bootloader: Vec<CmdlineSource> = Vec::new();
     if let Some(cmdline) = boot.cmdline.as_deref() {
@@ -2385,7 +2426,7 @@ fn collect_cmdline_evidence(
     let mut vendor_ok = false;
     let mut vendor_has_dtb = false;
     let mut vendor_error: Option<String> = None;
-    if let Some(vb) = &cli.vendor_boot {
+    if let Some(vb) = vendor_boot {
         match recover_cmdline_from_vendor_boot(vb) {
             Ok(info) => {
                 vendor_ok = true;
@@ -2418,7 +2459,7 @@ fn collect_cmdline_evidence(
     }
     let mut dtbo_ok = false;
     let mut dtbo_error: Option<String> = None;
-    if let Some(dtbo_path) = &cli.dtbo {
+    if let Some(dtbo_path) = dtbo_path {
         match dtbo::chosen_bootargs_from_path(dtbo_path) {
             Ok(values) => {
                 dtbo_ok = true;
@@ -2435,69 +2476,78 @@ fn collect_cmdline_evidence(
             }
         }
     }
-    let (complete, incomplete_reason) = if builtin.known && builtin.force {
-        /* CONFIG_CMDLINE_FORCE: the built-in replaces every bootloader carrier. */
-        (true, None)
-    } else if boot.header_version.is_none() {
-        (
-            false,
-            Some(
-                "the input has no Android boot header (raw Image or gzip), so the \
-                 boot header cmdline and the v3/v4 layout are unreadable; supply \
-                 boot.img and --vendor-boot"
-                    .to_string(),
-            ),
-        )
-    } else if cli.vendor_boot.is_none() {
-        (
-            false,
-            Some(
-                "boot header v3/v4: the kernel command line is also assembled from \
-                 vendor_boot (its header cmdline and embedded DTB /chosen/bootargs \
-                 can override the boot header cmdline); supply --vendor-boot"
-                    .to_string(),
-            ),
-        )
-    } else if !vendor_ok {
-        (
-            false,
-            Some(vendor_error.unwrap_or_else(|| {
-                "vendor_boot command line could not be read".to_string()
-            })),
-        )
-    } else if let Some(err) = vendor_error {
-        (false, Some(err))
-    } else if !vendor_has_dtb {
-        if cli.dtbo.is_none() {
+    let (complete, incomplete_reason, missing_images): (bool, Option<String>, Vec<&'static str>) =
+        if builtin.known && builtin.force {
+            /* CONFIG_CMDLINE_FORCE: the built-in replaces every bootloader carrier. */
+            (true, None, Vec::new())
+        } else if boot.header_version.is_none() {
             (
                 false,
                 Some(
-                    "vendor_boot carries no DTB (dtb_size=0): the base DTB and its \
-                     /chosen/bootargs come from dtbo; supply --dtbo"
+                    "the input has no Android boot header (raw Image or gzip), so the \
+                     boot header cmdline and the v3/v4 layout are unreadable; supply \
+                     boot.img and --vendor-boot"
                         .to_string(),
                 ),
+                vec!["boot", "vendor_boot"],
             )
-        } else if !dtbo_ok {
+        } else if vendor_boot.is_none() {
             (
                 false,
-                Some(dtbo_error.unwrap_or_else(|| {
-                    "dtbo /chosen/bootargs could not be read".to_string()
-                })),
+                Some(
+                    "boot header v3/v4: the kernel command line is also assembled from \
+                     vendor_boot (its header cmdline and embedded DTB /chosen/bootargs \
+                     can override the boot header cmdline); supply --vendor-boot"
+                        .to_string(),
+                ),
+                vec!["vendor_boot"],
             )
+        } else if !vendor_ok {
+            (
+                false,
+                Some(vendor_error.unwrap_or_else(|| {
+                    "vendor_boot command line could not be read".to_string()
+                })),
+                vec!["vendor_boot"],
+            )
+        } else if let Some(err) = vendor_error {
+            (false, Some(err), vec!["vendor_boot"])
+        } else if !vendor_has_dtb {
+            if dtbo_path.is_none() {
+                (
+                    false,
+                    Some(
+                        "vendor_boot carries no DTB (dtb_size=0): the base DTB and its \
+                         /chosen/bootargs come from dtbo; supply --dtbo"
+                            .to_string(),
+                    ),
+                    vec!["dtbo"],
+                )
+            } else if !dtbo_ok {
+                (
+                    false,
+                    Some(dtbo_error.unwrap_or_else(|| {
+                        "dtbo /chosen/bootargs could not be read".to_string()
+                    })),
+                    vec!["dtbo"],
+                )
+            } else {
+                (true, None, Vec::new())
+            }
+        } else if let Some(err) = dtbo_error {
+            (false, Some(err), vec!["dtbo"])
         } else {
-            (true, None)
-        }
-    } else if let Some(err) = dtbo_error {
-        (false, Some(err))
-    } else {
-        (true, None)
-    };
-    CmdlineEvidence {
-        bootloader,
-        builtin,
-        complete,
-        incomplete_reason,
-    }
+            (true, None, Vec::new())
+        };
+    (
+        CmdlineEvidence {
+            bootloader,
+            builtin,
+            complete,
+            incomplete_reason,
+        },
+        missing_images,
+    )
 }
 
 /// Run the CVE-2026-98260 analysis over the image already parsed by this pass.

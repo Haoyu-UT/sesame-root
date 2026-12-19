@@ -24,10 +24,11 @@ import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.ImportedEvidence
 import com.sesame.app.domain.model.KernelSnapshot
 import com.sesame.app.domain.model.physSourceFromLines
+import com.sesame.app.domain.model.requiredImagesFromLines
+import com.sesame.app.domain.model.requiresBootImageFromLines
 import com.sesame.app.domain.model.MeasuredFactInfo
 import com.sesame.app.domain.model.MeasuredKernelInfo
 import com.sesame.app.domain.model.MeasurementMergeRow
-import com.sesame.app.data.ota.OtaPayloadExtractor
 import com.sesame.app.data.profile.OverlayFact
 import com.sesame.app.data.profile.OverlayRecord
 import com.sesame.app.data.profile.ProfileResolver
@@ -431,30 +432,14 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         val parsedFile = File(filesDir, "offsets_parse.tmp")
         val feasibleFile = File(filesDir, FeasibleReportFileName)
         val optionsFile = File(filesDir, OptionsReportFileName)
-        var tempBootFile: File? = null
-        var tempXblFile: File? = null
         return try {
             val binary = File(appContext.applicationInfo.nativeLibraryDir, ExtractBinaryName)
             if (!binary.isFile) return ParseResult.Failed(1, "missing native binary: ${binary.absolutePath}")
 
-            /* Remote OTA URLs are resolved by the pure-Kotlin extractor so the
-             * Android binary ships without the http stack; local files keep
-             * going straight to the Rust extractor. */
-            val isRemoteUrl = input.startsWith("http://", ignoreCase = true) ||
-                input.startsWith("https://", ignoreCase = true)
-            val (effectiveInput, effectiveXblPath) = if (isRemoteUrl) {
-                val extracted = OtaPayloadExtractor.extractPartitions(
-                    url = input,
-                    workDir = filesDir,
-                    onLog = onLog,
-                )
-                tempBootFile = extracted.bootFile
-                tempXblFile = extracted.xblConfigFile
-                Pair(extracted.bootFile.absolutePath, extracted.xblConfigFile?.absolutePath ?: xblPath)
-            } else {
-                Pair(input, xblPath)
-            }
-
+            /* One extractor for every input: local images, payload.bin, OTA
+             * ZIPS and http(s) OTA URLs all go through the same payload
+             * extraction and analysis path (the Android build enables the
+             * extractor's http feature). */
             parsedFile.delete()
             feasibleFile.delete()
             optionsFile.delete()
@@ -474,10 +459,10 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 )
             }
             val args = buildList {
-                add(effectiveInput)
-                if (effectiveXblPath != null) {
+                add(input)
+                if (xblPath != null) {
                     add("--xbl-config")
-                    add(effectiveXblPath)
+                    add(xblPath)
                 }
                 if (uefiPath != null) {
                     add("--uefi")
@@ -536,7 +521,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     captured += line
                     archivedLog(line)
                 }
-                tee("<k> extract: $effectiveInput")
+                tee("<k> extract: $input")
                 val exit = runProcess(
                     ProcessBuilder(listOf(binary.absolutePath) + args).directory(filesDir).redirectErrorStream(true).apply {
                             environment()["GHOSTLOCK_HOME"] = filesDir.absolutePath
@@ -560,7 +545,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     "generation.meta",
                     generationMeta(
                         input = input,
-                        effectiveInput = effectiveInput,
+                        effectiveInput = input,
                         requestedRoute = route,
                         exit = exit,
                         report = report,
@@ -582,7 +567,13 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 }
                 return ParseResult.Ambiguous(routes, options)
             }
-            if (code != 0 || !parsedFile.isFile) return ParseResult.Failed(code)
+            if (code != 0 || !parsedFile.isFile) {
+                return ParseResult.Failed(
+                    code,
+                    requiredImages = requiredImagesFromLines(captured),
+                    requiresBootImage = requiresBootImageFromLines(captured),
+                )
+            }
             val document = parsedFile.readText()
             val fresh = parseEntries(document) ?: return ParseResult.Failed(code, "invalid extractor output")
             /* The document is returned, never stored: the app keeps no profile
@@ -616,6 +607,8 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 /* The one extractor states the timer block in the document it
                  * wrote; its presence is the derived fact. */
                 timerDerived = filtered.any { it["timer"] != null },
+                requiredImages = requiredImagesFromLines(captured),
+                requiresBootImage = requiresBootImageFromLines(captured),
                 documentText = document,
                 options = options,
             )
@@ -627,8 +620,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             parsedFile.delete()
             feasibleFile.delete()
             optionsFile.delete()
-            tempBootFile?.delete()
-            tempXblFile?.delete()
         }
     }
 

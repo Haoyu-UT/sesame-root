@@ -45,6 +45,7 @@ import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.nextPhysImage
+import com.sesame.app.domain.model.nextRequiredImage
 import com.sesame.app.domain.model.CrashEvidenceInfo
 import com.sesame.app.domain.model.RouteCandidate
 import com.sesame.app.domain.model.ShizukuStatus
@@ -192,7 +193,12 @@ private sealed interface ParseStep {
     data object Idle : ParseStep
     data object ModePick : ParseStep
     data object SourcePick : ParseStep
-    data class Phys(val image: PhysImage, val after: ParseResult.Parsed?) : ParseStep
+    data class Phys(
+        val image: PhysImage,
+        val after: ParseResult.Parsed?,
+        /** Set on the no-engine failure path: skipping reports this failure. */
+        val failed: ParseResult.Failed? = null,
+    ) : ParseStep
 
     data class Plan(
         val parse: ParseResult.Parsed,
@@ -2589,11 +2595,20 @@ class GhostlockViewModel(
                     }
                 } else {
                     val after = step.after
+                    val failed = step.failed
                     parseStep = ParseStep.Idle
-                    if (after != null) {
-                        viewModelScope.launch(Dispatchers.IO) { advancePhys(after) }
-                    } else {
-                        launchParse()
+                    when {
+                        after != null -> viewModelScope.launch(Dispatchers.IO) { advancePhys(after) }
+                        failed != null -> {
+                            appendLog(
+                                "result: skipped required ${physImageLogName(step.image)}; " +
+                                    "the boot command line is unknown, so the timer layout " +
+                                    "cannot be derived",
+                            )
+                            showNotice(R.string.parse_result_title, R.string.parse_required_skipped)
+                            markGenerationFailed()
+                        }
+                        else -> launchParse()
                     }
                 }
             }
@@ -3063,6 +3078,29 @@ class GhostlockViewModel(
 
                 is ParseResult.Failed -> {
                     result.reason?.let { appendLog("parse failed: $it") }
+                    if (result.requiresBootImage) {
+                        appendLog(
+                            "result: boot image header required; re-parse from boot.img " +
+                                "and attach vendor_boot.img",
+                        )
+                        showNotice(R.string.parse_result_title, R.string.parse_required_boot_header)
+                        markGenerationFailed()
+                        return
+                    }
+                    val required = nextRequiredImage(
+                        result.requiredImages,
+                        physVendorBootOffered,
+                        physDtboOffered,
+                    )
+                    if (required != null) {
+                        appendLog(
+                            "result: ${parseFailureResult(result.code)}; " +
+                                "${physImageLogName(required)} is required to settle the " +
+                                "boot command line",
+                        )
+                        showRequiredPhysPrompt(required, after = null, failed = result)
+                        return
+                    }
                     appendLog("result: ${parseFailureResult(result.code)}")
                     showNotice(R.string.parse_result_title, parseFailureToast(result.code))
                     markGenerationFailed()
@@ -3081,6 +3119,29 @@ class GhostlockViewModel(
      * one can still fill the physical pair, otherwise finish the pass.
      */
     private suspend fun advancePhys(result: ParseResult.Parsed) {
+        if (result.requiresBootImage) {
+            appendLog(
+                "warning: the input has no boot header; the timer layout needs boot.img " +
+                    "(re-parse from boot.img to derive it)",
+            )
+        }
+        /* A cmdline-dependent timer guard blocked on missing carriers: ask
+         * for the image that completes the boot command line before deciding
+         * the profile (on any SoC). Skipping continues with the profile the
+         * extractor could derive. */
+        val required = nextRequiredImage(
+            result.requiredImages,
+            physVendorBootOffered,
+            physDtboOffered,
+        )
+        if (required != null) {
+            appendLog(
+                "warning: ${physImageLogName(required)} is required to settle the boot " +
+                    "command line; the timer layout needs it",
+            )
+            showRequiredPhysPrompt(required, after = result, failed = null)
+            return
+        }
         /* A facts-only document (ghostlock = null) means the native route is
          * patched: the extractor emitted the shared kernel block only. The
          * 98260 timer is the engine this flow can still deliver; a
@@ -3174,6 +3235,56 @@ class GhostlockViewModel(
         uefiOffered = physUefiOffered,
         dtboOffered = physDtboOffered,
     )
+
+    /** The logical name used in logs for a sidecar image. */
+    private fun physImageLogName(image: PhysImage): String = when (image) {
+        PhysImage.VENDOR_BOOT -> "vendor_boot.img"
+        PhysImage.XBL -> "xbl_config.img"
+        PhysImage.UEFI -> "uefi.img"
+        PhysImage.DTBO -> "dtbo.img"
+    }
+
+    /** A required sidecar for the boot command-line carriers: attach or skip. */
+    private fun showRequiredPhysPrompt(
+        image: PhysImage,
+        after: ParseResult.Parsed?,
+        failed: ParseResult.Failed?,
+    ) {
+        parseStep = ParseStep.Phys(image, after, failed)
+        when (image) {
+            PhysImage.VENDOR_BOOT -> physVendorBootOffered = true
+            PhysImage.XBL -> physXblOffered = true
+            PhysImage.UEFI -> physUefiOffered = true
+            PhysImage.DTBO -> physDtboOffered = true
+        }
+        val title = when (image) {
+            PhysImage.DTBO -> R.string.parse_required_dtbo_title
+            else -> R.string.parse_required_vendor_boot_title
+        }
+        val message = when (image) {
+            PhysImage.DTBO -> R.string.parse_required_dtbo_message
+            else -> R.string.parse_required_vendor_boot_message
+        }
+        val attach = when (image) {
+            PhysImage.DTBO -> R.string.parse_required_attach_dtbo
+            else -> R.string.parse_required_attach_vendor_boot
+        }
+        val skip = if (failed != null) {
+            R.string.parse_required_skip_fail
+        } else {
+            R.string.parse_required_skip_timer
+        }
+        mutableState.update {
+            it.copy(
+                generation = it.generation.copy(step = GenerationStep.Confirm),
+                overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
+                    titleRes = title,
+                    messageRes = message,
+                    itemResIds = listOf(attach, skip),
+                )),
+            )
+        }
+    }
 
     /** One per-platform prompt: attach the recommended image or skip it. */
     private fun showPhysPrompt(image: PhysImage, after: ParseResult.Parsed?) {

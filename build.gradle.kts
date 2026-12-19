@@ -194,7 +194,10 @@ tasks.register<Exec>("buildGhostlockExtract") {
     val isOndk = useOndk()
     val command = mutableListOf(resolveCargoExecutable())
     if (isOndk) command += "+ondk"
-    command += listOf("build", "--release", "--target", "aarch64-linux-android")
+    /* The OTA URL path uses the extractor's own payload extraction (same code
+     * as local payload.bin / OTA ZIP inputs), so the Android build carries the
+     * http feature (payload-extract/http-rustls). */
+    command += listOf("build", "--release", "--target", "aarch64-linux-android", "--features", "http")
     if (isOndk) {
         command += listOf("-Z", "build-std=std,panic_abort")
         command += listOf("-Z", "build-std-features=optimize_for_size")

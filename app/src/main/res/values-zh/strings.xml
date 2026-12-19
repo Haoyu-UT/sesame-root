@@ -34,6 +34,16 @@
     <string name="parse_phys_required_hint">没有编译默认值；跳过则无法生成 GhostLock。</string>
     <string name="parse_phys_default_hint">本机有编译默认值；跳过仍使用默认值。</string>
     <string name="parse_phys_timer_hint">跳过则只生成 98260 定时器路线。</string>
+    <string name="parse_required_vendor_boot_title">需要提供 vendor_boot.img</string>
+    <string name="parse_required_dtbo_title">需要提供 dtbo.img</string>
+    <string name="parse_required_vendor_boot_message">该内核的定时器布局取决于启动命令行，而命令行由 vendor_boot 组装。请附加 vendor_boot.img 后重新解析。</string>
+    <string name="parse_required_dtbo_message">该内核的定时器布局取决于启动命令行，但 vendor_boot 不含所需的 DTB。请附加 dtbo.img 后重新解析。</string>
+    <string name="parse_required_attach_vendor_boot">附加 vendor_boot.img</string>
+    <string name="parse_required_attach_dtbo">附加 dtbo.img</string>
+    <string name="parse_required_skip_fail">跳过（无法生成配置）</string>
+    <string name="parse_required_skip_timer">跳过（定时器路线不可用）</string>
+    <string name="parse_required_skipped">已跳过：启动命令行未知，无法推导定时器布局，且该内核的原生路线已修复。</string>
+    <string name="parse_required_boot_header">该内核的定时器布局需要 boot 镜像头。请改用 boot.img 重新解析，并附加 vendor_boot.img。</string>
     <string name="parse_url_title">完整包链接</string>
     <string name="parse_url_hint">粘贴完整 OTA zip 链接</string>
     <string name="parse_start">开始解析</string>

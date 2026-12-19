@@ -51,9 +51,11 @@ pub fn open_payload_for(
 }
 
 /// Partitions the analysis needs: boot (kernel image; BTF/kallsyms source)
-/// plus xbl_config (FDT memory map) and uefi (platform memory-map table) when
-/// present. The GKI init_boot partition only carries the generic ramdisk and is
-/// not an analysis input.
+/// plus the sidecars: xbl_config (Qualcomm FDT memory map), uefi (platform
+/// memory-map table), vendor_boot (boot command-line carriers and MediaTek
+/// physical pair) and dtbo (DTB `/chosen/bootargs` and the MediaTek offset
+/// fallback) when present. The GKI init_boot partition only carries the
+/// generic ramdisk and is not an analysis input.
 pub fn analysis_partition_names(
     payload: &payload_extract::payload::PayloadView,
 ) -> anyhow::Result<Vec<String>> {
@@ -69,11 +71,10 @@ pub fn analysis_partition_names(
         );
     }
     let mut want: Vec<String> = vec!["boot".to_string()];
-    if available.iter().any(|n| n == "xbl_config") {
-        want.push("xbl_config".to_string());
-    }
-    if available.iter().any(|n| n == "uefi") {
-        want.push("uefi".to_string());
+    for name in ["xbl_config", "uefi", "vendor_boot", "dtbo"] {
+        if available.iter().any(|n| n == name) {
+            want.push(name.to_string());
+        }
     }
     Ok(want)
 }
@@ -116,14 +117,24 @@ pub fn extract_partitions(
     Ok(produced)
 }
 
+/// The analysis inputs extracted from a full OTA payload.
+#[derive(Debug, Clone)]
+pub struct AnalysisInputs {
+    pub boot: PathBuf,
+    pub xbl_config: Option<PathBuf>,
+    pub uefi: Option<PathBuf>,
+    pub vendor_boot: Option<PathBuf>,
+    pub dtbo: Option<PathBuf>,
+}
+
 /// Pick the analysis inputs from a full OTA payload: the boot partition
-/// (kernel image; BTF/kallsyms source) plus xbl_config (FDT memory map) and
-/// uefi (platform memory-map table) when present. The GKI init_boot partition
-/// only carries the generic ramdisk and is not an analysis input.
+/// (kernel image; BTF/kallsyms source) plus the sidecars present in the
+/// payload (`xbl_config`, `uefi`, `vendor_boot`, `dtbo`). The GKI init_boot
+/// partition only carries the generic ramdisk and is not an analysis input.
 pub fn extract_analysis_inputs(
     payload: &payload_extract::payload::PayloadView,
     out_dir: &Path,
-) -> anyhow::Result<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
+) -> anyhow::Result<AnalysisInputs> {
     let want = analysis_partition_names(payload)?;
     let produced = extract_partitions(payload, out_dir, &want)?;
     let pick = |prefix: &str| -> Option<PathBuf> {
@@ -139,9 +150,12 @@ pub fn extract_analysis_inputs(
             })
             .cloned()
     };
-    let boot_out =
-        pick("boot").ok_or_else(|| anyhow::anyhow!("boot partition output not found"))?;
-    let xbl_out = pick("xbl_config");
-    let uefi_out = pick("uefi");
-    Ok((boot_out, xbl_out, uefi_out))
+    let boot = pick("boot").ok_or_else(|| anyhow::anyhow!("boot partition output not found"))?;
+    Ok(AnalysisInputs {
+        boot,
+        xbl_config: pick("xbl_config"),
+        uefi: pick("uefi"),
+        vendor_boot: pick("vendor_boot"),
+        dtbo: pick("dtbo"),
+    })
 }

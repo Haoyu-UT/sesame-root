@@ -423,6 +423,11 @@ sealed interface ParseResult {
         val physOffsetPresent: Boolean = false,
         /** The image's `timer` block was derived and validated. */
         val timerDerived: Boolean = false,
+        /** Sidecar images the extractor needs to settle the boot command line
+         * (empty unless a cmdline-dependent timer guard was blocked). */
+        val requiredImages: List<PhysImage> = emptyList(),
+        /** The input carried no boot header; the cmdline needs boot.img. */
+        val requiresBootImage: Boolean = false,
         /**
          * The generated document itself. The app stores no profile: the caller
          * probes it, applies the chosen stride in memory and requires an export
@@ -448,5 +453,12 @@ sealed interface ParseResult {
 
     data object AlreadyPresent : ParseResult
 
-    data class Failed(val code: Int, val reason: String? = null) : ParseResult
+    data class Failed(
+        val code: Int,
+        val reason: String? = null,
+        /** Sidecar images the extractor needs to settle the boot command line. */
+        val requiredImages: List<PhysImage> = emptyList(),
+        /** The input carried no boot header; the cmdline needs boot.img. */
+        val requiresBootImage: Boolean = false,
+    ) : ParseResult
 }

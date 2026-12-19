@@ -59,3 +59,50 @@ internal fun physSourceFromLines(lines: List<String>): String? =
         ?.substringAfter("phys_source=")
         ?.trim()
         ?.takeIf { it.isNotEmpty() && it != "unset" }
+
+/** Tokens of the extractor's `info: sidecar_required=…` marker, or empty. */
+private fun requiredTokensFromLines(lines: List<String>): List<String> =
+    lines.firstOrNull { it.contains("sidecar_required=") }
+        ?.substringAfter("sidecar_required=")
+        ?.trim()
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        .orEmpty()
+
+/**
+ * Sidecar images the extractor reported as needed to complete the boot
+ * command-line carriers (`vendor_boot`, `dtbo`). A missing boot header
+ * (`boot` token) cannot be attached as a sidecar and is reported separately.
+ */
+internal fun requiredImagesFromLines(lines: List<String>): List<PhysImage> =
+    requiredTokensFromLines(lines)
+        .mapNotNull { token ->
+            when (token) {
+                "vendor_boot" -> PhysImage.VENDOR_BOOT
+                "dtbo" -> PhysImage.DTBO
+                else -> null
+            }
+        }
+        .distinct()
+
+/** True when the marker names `boot`: the input carried no boot header. */
+internal fun requiresBootImageFromLines(lines: List<String>): Boolean =
+    requiredTokensFromLines(lines).any { it == "boot" }
+
+/**
+ * The first required sidecar that has not been offered yet. Once every
+ * required image has been offered (attached or skipped), the pass proceeds
+ * with whatever verdict the extractor produced.
+ */
+internal fun nextRequiredImage(
+    required: List<PhysImage>,
+    vendorBootOffered: Boolean,
+    dtboOffered: Boolean,
+): PhysImage? = required.firstOrNull { image ->
+    when (image) {
+        PhysImage.VENDOR_BOOT -> !vendorBootOffered
+        PhysImage.DTBO -> !dtboOffered
+        else -> false
+    }
+}
