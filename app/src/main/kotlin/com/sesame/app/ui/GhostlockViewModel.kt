@@ -19,41 +19,34 @@ import com.sesame.app.data.BundledModule
 import com.sesame.app.data.CarrierNodes
 import com.sesame.app.data.ManagerScanner
 import com.sesame.app.data.MeasuredProfileStore
-import com.sesame.app.data.OptionDecision
-import com.sesame.app.data.OptionPlan
-import com.sesame.app.data.OptionSuperset
-import com.sesame.app.data.RoutePlans
 import com.sesame.app.data.ScratchInAnchor
 import com.sesame.app.data.HoconSupport
 import com.sesame.app.data.asValueMap
-import com.sesame.app.data.TimerOnlyDocument
-import com.sesame.app.data.decision
 import com.sesame.app.domain.model.RunLogState
-import com.sesame.app.domain.model.generationPhysComplete
-import com.sesame.app.domain.model.physRule
 import com.sesame.app.domain.model.isMediaTekSoc
 import com.sesame.app.domain.model.isQualcommSoc
 import com.sesame.app.domain.model.ImportedEvidence
 import com.sesame.app.domain.model.KernelSnapshot
 import com.sesame.app.domain.model.LogTone
 import com.sesame.app.domain.model.ParseResult
-import com.sesame.app.domain.model.PhysImage
-import com.sesame.app.domain.model.PhysPromptState
 import com.sesame.app.domain.model.PreflightFailure
 import com.sesame.app.domain.model.PreflightResult
 import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
 import com.sesame.app.domain.model.RootManagerCandidate
-import com.sesame.app.domain.model.nextPhysImage
-import com.sesame.app.domain.model.nextRequiredImage
 import com.sesame.app.domain.model.CrashEvidenceInfo
+import com.sesame.app.domain.model.ExtractAnswer
+import com.sesame.app.domain.model.ExtractPlanOption
+import com.sesame.app.domain.model.ExtractProbe
+import com.sesame.app.domain.model.ExtractQuestion
+import com.sesame.app.domain.model.ExtractRegionGrade
+import com.sesame.app.domain.model.GenerationResult
 import com.sesame.app.domain.model.RouteCandidate
 import com.sesame.app.domain.model.ShizukuStatus
 import com.sesame.app.data.profile.Timer98260
 import com.sesame.app.shizuku.RunVerdict
 import com.sesame.app.shizuku.TimerVerdict
 import com.sesame.app.domain.model.StrideProbe
-import com.sesame.app.domain.model.StrideProbeOutcome
 import com.sesame.app.domain.model.VrKoMode
 import com.sesame.app.domain.repository.CarrierSelectionHandler
 import com.sesame.app.domain.repository.GhostlockRepository
@@ -85,6 +78,7 @@ import com.sesame.app.ui.state.SessionState
 import com.sesame.app.ui.state.VrKoActions
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -176,41 +170,18 @@ enum class DocumentRequest {
     SelectProfile, BootImage, XblImage, PayloadImage, UefiImage, VendorBootImage, DtboImage,
 }
 
-/** The parse pass in flight: the input plus the images attached so far. */
-private data class ParseRequest(
-    val input: String,
-    val xblPath: String? = null,
-    val uefiPath: String? = null,
-    val vendorBootPath: String? = null,
-    val dtboPath: String? = null,
-)
-
-/**
- * The parse flow's step. Every pending choice travels with the step, so a
- * cancelled or completed dialog cannot leave a partial postback behind.
- */
-private sealed interface ParseStep {
-    data object Idle : ParseStep
-    data object ModePick : ParseStep
-    data object SourcePick : ParseStep
-    data class Phys(
-        val image: PhysImage,
-        val after: ParseResult.Parsed?,
-        /** Set on the no-engine failure path: skipping reports this failure. */
-        val failed: ParseResult.Failed? = null,
-        /** True when the image is required for the physical pair (non-Qualcomm
-         *  platform with no compiled default), not the timer cmdline. */
-        val physPair: Boolean = false,
-    ) : ParseStep
-
-    data class Plan(
-        val parse: ParseResult.Parsed,
-        val plans: RoutePlans,
-        val decision: OptionDecision.Offer,
-    ) : ParseStep
-
-    data class Lock(val parse: ParseResult.Parsed) : ParseStep
+/** The initial source-choice dialog (OTA URL vs local image). */
+private sealed interface SourcePickStep {
+    data object ModePick : SourcePickStep
+    data object SourcePick : SourcePickStep
 }
+
+/** A chosen stride kept until the backend reports success, then recorded. */
+private data class PendingStrideRecord(
+    val release: String,
+    val value: Int,
+    val evidence: String,
+)
 
 /** The native tone tag (`<b> `, `<k> `, …) in a stored log line. */
 private val ToneTag = Regex("<(b|k|s|-)> ")
@@ -413,7 +384,6 @@ class GhostlockViewModel(
     val effects = effectChannel.receiveAsFlow()
 
     private var kernelSnapshot: KernelSnapshot? = null
-    private var pendingParse: ParseRequest? = null
     /** The resolution every consumer uses: the UI facts and the run itself. */
     private var resolvedProfile: ProfileConfig? = null
     /* Post-W1 carrier-node prompt: one active request at a time; the responder
@@ -425,21 +395,18 @@ class GhostlockViewModel(
     private var carrierPromptJob: Job? = null
     /** The generated document waiting on the generation screen's save step. */
     private var pendingGeneratedProfile: PendingGeneratedProfile? = null
-    /** The platform's recommended images already offered this session. */
-    private var physVendorBootOffered = false
-    private var physXblOffered = false
-    private var physUefiOffered = false
-    private var physDtboOffered = false
-    /** The phys prompt on screen and the parsed result waiting behind it. */
-    private var parseStep: ParseStep = ParseStep.Idle
+    /** The initial source-choice dialog (ModePick / SourcePick). */
+    private var sourcePickStep: SourcePickStep? = null
 
-    /** The generated document and its stride evidence, held while the picker is up. */
-    private var pendingStrideParse: ParseResult.Parsed? = null
-    private var pendingStrideProbe: StrideProbe? = null
-    /** In-memory generated document; never stored until the user exports it. */
-    private var pendingStrideDocument: String? = null
-    private var pendingStrideName: String? = null
-    private var pendingStrideRelease: String? = null
+    /* One interactive generation session: the extractor owns the pass loop;
+     * the view model is only the CUI frontend that presents its questions. */
+    @Volatile private var generationJob: Job? = null
+    @Volatile private var generationEpoch = 0
+    @Volatile private var pendingQuestion: ExtractQuestion? = null
+    @Volatile private var pendingAnswer: CompletableDeferred<ExtractAnswer>? = null
+    /** The picker request opened for the pending sidecar attach answer. */
+    @Volatile private var pendingSidecarRequest: DocumentRequest? = null
+    @Volatile private var pendingStrideRecord: PendingStrideRecord? = null
 
     /** Root-manager picker: open flag and the scanned candidates. */
     private var managerPickerOpen = false
@@ -2284,13 +2251,14 @@ class GhostlockViewModel(
     }
 
     fun onOpenGeneration() {
-        resetParseSession()
+        cancelGenerationSession()
         pendingGeneratedProfile = null
         mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Idle)) }
         nav.push(Screen.Generation)
     }
 
     fun onCloseGeneration() {
+        cancelGenerationSession()
         nav.pop()
     }
 
@@ -2308,7 +2276,7 @@ class GhostlockViewModel(
     }
 
     fun onRestartGeneration() {
-        resetParseSession()
+        cancelGenerationSession()
         pendingGeneratedProfile = null
         mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Idle)) }
     }
@@ -2441,8 +2409,8 @@ class GhostlockViewModel(
     }
 
     fun parseOffsets() {
-        resetParseSession()
-        parseStep = ParseStep.ModePick
+        cancelGenerationSession()
+        sourcePickStep = SourcePickStep.ModePick
         mutableState.update {
             it.copy(
                 overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
@@ -2463,8 +2431,8 @@ class GhostlockViewModel(
      * format from the bytes).
      */
     fun promptParseSource() {
-        resetParseSession()
-        parseStep = ParseStep.SourcePick
+        cancelGenerationSession()
+        sourcePickStep = SourcePickStep.SourcePick
         mutableState.update {
             it.copy(
                 overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
@@ -2478,16 +2446,8 @@ class GhostlockViewModel(
         }
     }
 
-    private fun resetParseSession() {
-        pendingParse = null
-        parseStep = ParseStep.Idle
-        physVendorBootOffered = false
-        physXblOffered = false
-        physUefiOffered = false
-        physDtboOffered = false
-    }
-
     fun promptParseUrl() {
+        sourcePickStep = null
         mutableState.update {
             it.copy(
                 overlay = it.overlay.copy(dialog = AppDialog.Input(
@@ -2500,14 +2460,46 @@ class GhostlockViewModel(
     }
 
     fun onDocumentResult(request: DocumentRequest, uri: String) {
+        val question = pendingQuestion
+        if (question is ExtractQuestion.Sidecar && pendingSidecarRequest == request) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val name = sidecarFileName(question.image)
+                    val path = readDocumentUseCase.cache(uri, name)
+                    appendLog("$name ready: $path")
+                    pendingSidecarRequest = null
+                    answerExtract(ExtractAnswer.Attach(path))
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    appendLog("parse error: ${error.message}")
+                    pendingSidecarRequest = null
+                    showNonStrideQuestion(question)
+                }
+            }
+            return
+        }
         when (request) {
             DocumentRequest.SelectProfile -> selectExternalProfile(uri)
             DocumentRequest.BootImage -> stageBoot(uri)
-            DocumentRequest.XblImage -> stageXbl(uri)
-            DocumentRequest.UefiImage -> stageUefi(uri)
-            DocumentRequest.VendorBootImage -> stageVendorBoot(uri)
-            DocumentRequest.DtboImage -> stageDtbo(uri)
             DocumentRequest.PayloadImage -> stagePayload(uri)
+            /* A sidecar pick whose question is no longer pending is ignored. */
+            DocumentRequest.XblImage,
+            DocumentRequest.UefiImage,
+            DocumentRequest.VendorBootImage,
+            DocumentRequest.DtboImage -> Unit
+        }
+    }
+
+    /**
+     * The SAF picker returned nothing for [request]: if a sidecar question was
+     * waiting on it, show the question again instead of leaving it unanswered.
+     */
+    fun onDocumentPickCancelled(request: DocumentRequest) {
+        val question = pendingQuestion
+        if (question is ExtractQuestion.Sidecar && pendingSidecarRequest == request) {
+            pendingSidecarRequest = null
+            showNonStrideQuestion(question)
         }
     }
 
@@ -2571,132 +2563,68 @@ class GhostlockViewModel(
             dismissDialog()
             return
         }
+        val question = pendingQuestion
+        if (question != null) {
+            dismissDialog()
+            handleExtractSelection(question, index)
+            return
+        }
         dismissDialog()
-        when (val step = parseStep) {
-            ParseStep.ModePick -> when (index) {
+        when (sourcePickStep) {
+            SourcePickStep.ModePick -> when (index) {
                 0 -> pickPayload()
                 1 -> pickBoot()
             }
 
-            ParseStep.SourcePick -> {
-                parseStep = ParseStep.ModePick
+            SourcePickStep.SourcePick -> {
+                sourcePickStep = null
                 when (index) {
                     0 -> promptParseUrl()
                     1 -> parseOffsets()
                 }
             }
 
-            is ParseStep.Phys -> {
-                if (index > 1) {
-                    // no-op; keep the dialog state intact
-                } else if (index == 0) {
-                    when (step.image) {
-                        PhysImage.VENDOR_BOOT -> send(GhostlockEffect.PickDocument(DocumentRequest.VendorBootImage))
-                        PhysImage.XBL -> send(GhostlockEffect.PickDocument(DocumentRequest.XblImage))
-                        PhysImage.UEFI -> send(GhostlockEffect.PickDocument(DocumentRequest.UefiImage))
-                        PhysImage.DTBO -> send(GhostlockEffect.PickDocument(DocumentRequest.DtboImage))
+            null -> Unit
+        }
+    }
+
+    /** Routes one dialog row to the pending extractor question's answer. */
+    private fun handleExtractSelection(question: ExtractQuestion, index: Int) {
+        when (question) {
+            is ExtractQuestion.Sidecar -> {
+                if (index == 0) {
+                    val request = sidecarRequest(question.image)
+                    if (request == null) {
+                        answerExtract(ExtractAnswer.Skip)
+                    } else {
+                        pendingSidecarRequest = request
+                        send(GhostlockEffect.PickDocument(request))
                     }
                 } else {
-                    val after = step.after
-                    val failed = step.failed
-                    parseStep = ParseStep.Idle
-                    if (step.physPair) {
-                        val outcome = if (after?.timerDerived == true) {
-                            "only the 98260 timer route can be generated"
-                        } else {
-                            "no profile can be generated"
-                        }
-                        appendLog(
-                            "result: skipped required ${physImageLogName(step.image)}; " +
-                                "the physical layout is incomplete, so $outcome",
-                        )
-                        when {
-                            after != null -> viewModelScope.launch(Dispatchers.IO) {
-                                advancePhys(after)
-                            }
-                            failed != null -> {
-                                showNotice(
-                                    R.string.parse_result_title,
-                                    R.string.parse_required_skipped_phys,
-                                )
-                                markGenerationFailed()
-                            }
-                            else -> launchParse()
-                        }
-                    } else {
-                        when {
-                            after != null -> viewModelScope.launch(Dispatchers.IO) {
-                                advancePhys(after)
-                            }
-                            failed != null -> {
-                                appendLog(
-                                    "result: skipped required ${physImageLogName(step.image)}; " +
-                                        "the boot command line is unknown, so the timer layout " +
-                                        "cannot be derived",
-                                )
-                                showNotice(
-                                    R.string.parse_result_title,
-                                    R.string.parse_required_skipped,
-                                )
-                                markGenerationFailed()
-                            }
-                            else -> launchParse()
-                        }
-                    }
+                    answerExtract(ExtractAnswer.Skip)
                 }
             }
 
-            is ParseStep.Plan -> {
-                val parse = step.parse
-                val options = parse.options
-                val plans = step.plans
-                val pageOffered = step.decision.pageOffered
-                val choices = step.decision.options
-                parseStep = ParseStep.Idle
-                if (options == null) return
-                if (pageOffered && index == 0) {
-                    /* Page-based: the lock-source choice still applies when a
-                     * safe anchor exists. */
-                    if (plans.anchorOnly != null && showLockDialog(parse)) return
-                    val applied = options.withAnchor(plans.page)
-                        ?: return
-                    appendLog("option: page (no page-free)")
-                    viewModelScope.launch { continueParsed(parse, applied) }
-                    return
-                }
-                val plan = choices.getOrNull(index - if (pageOffered) 1 else 0) ?: return
-                val applied = options.withAnchor(plan)
-                    ?: return
-                appendLog(
-                    "option: " + plan.label + if (plan.conditioned) " (needs review)" else "",
-                )
-                viewModelScope.launch { continueParsed(parse, applied) }
-            }
-
-            is ParseStep.Lock -> {
-                val parse = step.parse
-                parseStep = ParseStep.Idle
-                val document = parse.documentText
-                if (document != null) {
-                    if (index == 1) {
-                        appendLog("lock source: anchor")
-                        viewModelScope.launch { continueParsed(parse, document) }
-                    } else {
-                        val page = repository.applyLockSourceToDocument(
-                            document,
-                            keepAnchor = false,
-                        )
-                        if (page == null) {
-                            appendLog("result: could not remove the lock anchor; export cancelled")
-                        } else {
-                            appendLog("lock source: page (lock anchor removed)")
-                            viewModelScope.launch { continueParsed(parse, page) }
-                        }
-                    }
+            is ExtractQuestion.LockPlan -> {
+                val offset = if (question.pageOffered) 1 else 0
+                if (question.pageOffered && index == 0) {
+                    answerExtract(ExtractAnswer.Pick("page"))
+                } else {
+                    val option = question.options.getOrNull(index - offset) ?: return
+                    answerExtract(ExtractAnswer.Pick(option.id))
                 }
             }
 
-            ParseStep.Idle -> Unit
+            is ExtractQuestion.LockSource -> {
+                answerExtract(ExtractAnswer.Pick(if (index == 0) "page" else "anchor"))
+            }
+
+            is ExtractQuestion.SocFamily -> {
+                val option = question.options.getOrNull(index) ?: return
+                answerExtract(ExtractAnswer.Pick(option))
+            }
+
+            is ExtractQuestion.Device, is ExtractQuestion.Stride -> Unit
         }
     }
 
@@ -2737,9 +2665,26 @@ class GhostlockViewModel(
         val dialog = state.value.overlay.dialog
         val selectUri = pendingSelectUri
         pendingSelectUri = null
+        val question = pendingQuestion
         dismissDialog()
         when {
             selectUri != null -> selectExternalProfile(selectUri)
+
+            question is ExtractQuestion.Device && dialog is AppDialog.Input -> {
+                val name = value.trim()
+                when {
+                    name.isEmpty() -> answerExtract(ExtractAnswer.Skip)
+                    name.any { it.isWhitespace() || it.isISOControl() } -> {
+                        send(GhostlockEffect.ToastText(application.getString(R.string.parse_device_invalid)))
+                        showNonStrideQuestion(question)
+                    }
+                    else -> answerExtract(ExtractAnswer.Text(name))
+                }
+            }
+
+            question is ExtractQuestion.Stride && dialog is AppDialog.Input ->
+                confirmStrideInput(question, value)
+
             dialog is AppDialog.Input -> parseUrl(value)
             dialog is AppDialog.NotificationPermission ->
                 send(GhostlockEffect.RequestNotificationPermission)
@@ -2758,6 +2703,9 @@ class GhostlockViewModel(
 
     fun onDialogDismiss() {
         val dialog = state.value.overlay.dialog
+        /* The probe progress dialog has no buttons: back/tap must not hide it
+         * while the backend is still probing. */
+        if (dialog is AppDialog.Progress) return
         if (dialog is AppDialog.AppListPermission || dialog is AppDialog.AppListSettings) {
             /* "Later" on either app-list dialog: no run retry, no re-open this
              * launch. The startup prompt asks again on the next launch. */
@@ -2766,29 +2714,350 @@ class GhostlockViewModel(
             dismissDialog()
             return
         }
-        when (parseStep) {
-            is ParseStep.Plan -> {
-                parseStep = ParseStep.Idle
-                appendLog("result: option choice cancelled")
+        when (val question = pendingQuestion) {
+            is ExtractQuestion.Sidecar,
+            is ExtractQuestion.LockPlan,
+            is ExtractQuestion.LockSource -> {
+                cancelGenerationSession("result: generation cancelled")
+                return
             }
 
-            is ParseStep.Lock -> {
-                parseStep = ParseStep.Idle
-                appendLog("result: lock source choice cancelled")
+            is ExtractQuestion.Device -> {
+                dismissDialog()
+                answerExtract(ExtractAnswer.Skip)
+                return
             }
 
-            ParseStep.SourcePick -> {
-                parseStep = ParseStep.Idle
-                appendLog("result: profile source choice cancelled")
+            is ExtractQuestion.SocFamily -> {
+                dismissDialog()
+                answerExtract(ExtractAnswer.Skip)
+                return
             }
 
-            else -> Unit
+            is ExtractQuestion.Stride -> {
+                /* The manual-stride input's cancel is the protocol's skip; the
+                 * backend's validation gate then states why no profile was
+                 * written. The picker sheet itself is not dismissible. */
+                dismissDialog()
+                answerExtract(ExtractAnswer.Skip)
+                return
+            }
+
+            null -> Unit
+        }
+        if (sourcePickStep != null) {
+            sourcePickStep = null
+            appendLog("result: profile source choice cancelled")
         }
         pendingSelectUri = null
         if (state.value.generation.step == GenerationStep.Confirm) {
             mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Idle)) }
         }
         dismissDialog()
+    }
+
+    /* ---- the extractor's interactive question frontend ---- */
+
+    /**
+     * The repository's question callback: publish the question to the UI and
+     * suspend until one of the dialog callbacks answers it.
+     */
+    private suspend fun askExtractQuestion(question: ExtractQuestion): ExtractAnswer {
+        pendingQuestion = question
+        val deferred = CompletableDeferred<ExtractAnswer>()
+        pendingAnswer = deferred
+        hideProbeProgress()
+        showExtractQuestion(question)
+        return try {
+            deferred.await()
+        } finally {
+            if (pendingQuestion === question) pendingQuestion = null
+            if (pendingAnswer === deferred) pendingAnswer = null
+        }
+    }
+
+    private suspend fun showExtractQuestion(question: ExtractQuestion) {
+        if (question is ExtractQuestion.Stride) {
+            showStrideQuestion(question)
+        } else {
+            showNonStrideQuestion(question)
+        }
+    }
+
+    private fun showNonStrideQuestion(question: ExtractQuestion) {
+        val dialog: AppDialog = when (question) {
+            is ExtractQuestion.Sidecar -> sidecarDialog(question)
+            is ExtractQuestion.LockPlan -> AppDialog.ListDialog(
+                titleRes = if (question.pageOffered) {
+                    R.string.parse_plan_title_conditional
+                } else {
+                    R.string.parse_plan_title
+                },
+                items = question.options.map(::planDisplayLabel),
+                grades = question.options.map { gradeChip(it.grade) },
+                leadingResId = if (question.pageOffered) R.string.parse_plan_page else null,
+            )
+            is ExtractQuestion.LockSource -> AppDialog.ListDialog(
+                titleRes = R.string.parse_lock_title,
+                itemResIds = listOf(
+                    R.string.parse_lock_page,
+                    R.string.parse_lock_anchor,
+                ),
+                grades = listOf(null, gradeChip(question.anchorGrade)),
+            )
+            is ExtractQuestion.Device -> AppDialog.Input(
+                titleRes = R.string.parse_device_title,
+                labelRes = R.string.parse_device_label,
+                value = "",
+                confirmLabelRes = R.string.parse_device_confirm,
+            )
+            is ExtractQuestion.SocFamily -> AppDialog.ListDialog(
+                titleRes = R.string.parse_soc_title,
+                items = question.options,
+            )
+            is ExtractQuestion.Stride -> return
+        }
+        mutableState.update {
+            it.copy(
+                generation = it.generation.copy(step = GenerationStep.Confirm),
+                overlay = it.overlay.copy(dialog = dialog),
+            )
+        }
+    }
+
+    private suspend fun showStrideQuestion(question: ExtractQuestion.Stride) {
+        val confirmed = rootMeasuredStride(question.release) ?: question.rootMeasured
+        val probe = question.probe?.toStrideProbe()
+        if (probe == null) {
+            appendLog("stride: no KernelSnitch evidence; enter the slab stride")
+            showStrideInput(question, confirmed?.toString().orEmpty())
+            return
+        }
+        val recommendation = recommendStride(probe, confirmedValue = confirmed)
+        appendLog(
+            "stride: ${probe.candidates.size} candidate(s), " +
+                "gcd=0x${probe.gcd.toString(16)}, " +
+                "rounds=${probe.rounds}, samples=${probe.samples}",
+        )
+        mutableState.update {
+            it.copy(
+                generation = it.generation.copy(step = GenerationStep.Confirm),
+                overlay = it.overlay.copy(
+                    dialog = null,
+                    stridePicker = StridePickerUiState(
+                        recommendation = recommendation,
+                        selectedValue = recommendation.recommendedValue,
+                        footerRes = R.string.stride_footer_export,
+                    ),
+                ),
+            )
+        }
+    }
+
+    private fun showStrideInput(question: ExtractQuestion.Stride, raw: String) {
+        mutableState.update {
+            it.copy(
+                generation = it.generation.copy(step = GenerationStep.Confirm),
+                overlay = it.overlay.copy(
+                    dialog = AppDialog.Input(
+                        titleRes = R.string.stride_title,
+                        labelRes = R.string.stride_manual_label,
+                        value = raw,
+                        confirmLabelRes = R.string.stride_manual_confirm,
+                    ),
+                ),
+            )
+        }
+    }
+
+    private fun confirmStrideInput(question: ExtractQuestion.Stride, raw: String) {
+        val value = raw.trim().toLongOrNull()
+        if (value == null || value < question.min || value > question.max) {
+            send(
+                GhostlockEffect.ToastText(
+                    application.getString(R.string.stride_invalid_value, question.min, question.max),
+                ),
+            )
+            showStrideInput(question, raw)
+            return
+        }
+        pendingStrideRecord = PendingStrideRecord(
+            release = question.release,
+            value = value.toInt(),
+            evidence = question.probe?.let { probe ->
+                val strideProbe = probe.toStrideProbe()
+                "probe gcd=0x${strideProbe.gcd.toString(16)} " +
+                    "rounds=${strideProbe.rounds} samples=${strideProbe.samples}"
+            } ?: "manual entry",
+        )
+        answerExtract(ExtractAnswer.Value(value))
+    }
+
+    private fun answerExtract(answer: ExtractAnswer) {
+        val deferred = pendingAnswer ?: return
+        pendingQuestion = null
+        pendingAnswer = null
+        pendingSidecarRequest = null
+        mutableState.update {
+            it.copy(
+                generation = it.generation.copy(step = GenerationStep.Parsing),
+                overlay = it.overlay.copy(dialog = null, stridePicker = null),
+            )
+        }
+        deferred.complete(answer)
+    }
+
+    private fun sidecarDialog(question: ExtractQuestion.Sidecar): AppDialog.ListDialog {
+        val titleRes: Int
+        val messageRes: Int
+        val attachRes: Int
+        val skipRes: Int
+        if (question.role == "required") {
+            titleRes = if (question.image == "dtbo") {
+                R.string.parse_required_dtbo_title
+            } else {
+                R.string.parse_required_vendor_boot_title
+            }
+            messageRes = when {
+                question.reason == "phys_pair" && question.image == "dtbo" ->
+                    R.string.parse_required_phys_dtbo_message
+                question.reason == "phys_pair" ->
+                    R.string.parse_required_phys_vendor_boot_message
+                question.image == "dtbo" -> R.string.parse_required_dtbo_message
+                else -> R.string.parse_required_vendor_boot_message
+            }
+            attachRes = if (question.image == "dtbo") {
+                R.string.parse_required_attach_dtbo
+            } else {
+                R.string.parse_required_attach_vendor_boot
+            }
+            skipRes = when (question.skipOutcome) {
+                "timer_only" -> R.string.parse_phys_skip_timer_only
+                "timer_omitted" -> R.string.parse_required_skip_timer
+                "default_phys" -> R.string.parse_phys_skip_default
+                else -> R.string.parse_required_skip_fail
+            }
+        } else {
+            titleRes = when (question.image) {
+                "xbl_config" -> R.string.parse_phys_xbl_title
+                "uefi" -> R.string.parse_phys_uefi_title
+                "dtbo" -> R.string.parse_phys_dtbo_title
+                else -> R.string.parse_phys_vendor_boot_title
+            }
+            messageRes = when (question.skipOutcome) {
+                "timer_only" -> R.string.parse_phys_timer_hint
+                "no_profile" -> R.string.parse_phys_required_hint
+                else -> R.string.parse_phys_default_hint
+            }
+            attachRes = when (question.image) {
+                "xbl_config" -> R.string.parse_phys_attach_xbl
+                "uefi" -> R.string.parse_phys_attach_uefi
+                "dtbo" -> R.string.parse_phys_attach_dtbo
+                else -> R.string.parse_phys_attach_vendor_boot
+            }
+            skipRes = when (question.skipOutcome) {
+                "default_phys" -> R.string.parse_phys_skip_default
+                "timer_only" -> R.string.parse_phys_skip_timer_only
+                "no_profile" -> R.string.parse_phys_skip_no_profile
+                else -> R.string.parse_phys_skip
+            }
+        }
+        return AppDialog.ListDialog(
+            titleRes = titleRes,
+            messageRes = messageRes,
+            itemResIds = listOf(attachRes, skipRes),
+        )
+    }
+
+    private fun sidecarFileName(image: String): String = when (image) {
+        "vendor_boot" -> "vendor_boot.img"
+        "dtbo" -> "dtbo.img"
+        "xbl_config" -> "xbl_config.img"
+        "uefi" -> "uefi.img"
+        else -> "$image.img"
+    }
+
+    private fun sidecarRequest(image: String): DocumentRequest? = when (image) {
+        "vendor_boot" -> DocumentRequest.VendorBootImage
+        "dtbo" -> DocumentRequest.DtboImage
+        "xbl_config" -> DocumentRequest.XblImage
+        "uefi" -> DocumentRequest.UefiImage
+        else -> null
+    }
+
+    private fun planDisplayLabel(plan: ExtractPlanOption): String {
+        val anchor = plan.anchorName ?: return plan.label
+        val scratch = plan.scratchSource?.takeIf { it != ScratchInAnchor }
+        return if (scratch == null) {
+            application.getString(R.string.parse_plan_label_same, anchor)
+        } else {
+            application.getString(R.string.parse_plan_label_pair, anchor, scratch)
+        }
+    }
+
+    private fun gradeChip(grade: ExtractRegionGrade): RegionSafety = when (grade) {
+        ExtractRegionGrade.SAFE -> RegionSafety.Safe
+        ExtractRegionGrade.REVIEW -> RegionSafety.Review
+        ExtractRegionGrade.UNSAFE -> RegionSafety.Unsafe
+    }
+
+    private fun ExtractProbe.toStrideProbe(): StrideProbe =
+        StrideProbe(candidates, rounds, samples, gcd, decided)
+
+    private fun showProbeProgress() {
+        if (pendingQuestion != null) return
+        send(GhostlockEffect.KeepScreenAwake(true))
+        mutableState.update {
+            it.copy(
+                overlay = it.overlay.copy(
+                    dialog = AppDialog.Progress(
+                        titleRes = R.string.gen_probing_title,
+                        messageRes = R.string.gen_probing_detail,
+                    ),
+                ),
+            )
+        }
+    }
+
+    private fun hideProbeProgress() {
+        send(GhostlockEffect.KeepScreenAwake(false))
+        mutableState.update { current ->
+            if (current.overlay.dialog is AppDialog.Progress) {
+                current.copy(overlay = current.overlay.copy(dialog = null))
+            } else {
+                current
+            }
+        }
+    }
+
+    /** Cancels the in-flight extractor session (kills the child process). */
+    private fun cancelGenerationSession(logLine: String? = null) {
+        val hadJob = generationJob != null
+        generationEpoch++
+        sourcePickStep = null
+        val answer = pendingAnswer
+        pendingAnswer = null
+        pendingQuestion = null
+        pendingSidecarRequest = null
+        pendingStrideRecord = null
+        answer?.completeExceptionally(CancellationException("generation cancelled"))
+        hideProbeProgress()
+        mutableState.update {
+            it.copy(
+                overlay = it.overlay.copy(dialog = null, stridePicker = null),
+                generation = it.generation.copy(
+                    step = if (it.generation.step == GenerationStep.Save) {
+                        it.generation.step
+                    } else {
+                        GenerationStep.Idle
+                    },
+                ),
+            )
+        }
+        generationJob?.cancel()
+        generationJob = null
+        if (logLine != null) appendLog(logLine)
+        if (hadJob && running) endOperation()
     }
 
     /* ---- the slab-stride decision sheet ---- */
@@ -2801,51 +3070,19 @@ class GhostlockViewModel(
     }
 
     fun onStrideUse() {
-        val value = state.value.overlay.stridePicker?.selectedValue ?: return
-        finishStride(value)
-    }
-
-    /**
-     * Applies the chosen stride to the in-memory generated document and asks
-     * where to export it — in the measured-db model the export is the save.
-     */
-    private fun finishStride(value: Int) {
-        val parse = pendingStrideParse
-        val document = pendingStrideDocument
-        val name = pendingStrideName
-        val release = pendingStrideRelease
-        val probe = pendingStrideProbe
-        pendingStrideParse = null
-        pendingStrideProbe = null
-        pendingStrideDocument = null
-        pendingStrideName = null
-        pendingStrideRelease = null
-        mutableState.update { it.copy(overlay = it.overlay.copy(stridePicker = null)) }
-        if (document == null || release == null) return
-        /* The export carries the value: a generated profile must not depend on
-         * this device's measured database to find its slab stride. */
-        val materialized = repository.materializeStride(document, value)
-        if (materialized == null) {
-            appendLog("result: could not write the stride into the document; export cancelled")
-            return
-        }
-        val evidence = probe?.let {
-            "probe gcd=0x${it.gcd.toString(16)} rounds=${it.rounds} samples=${it.samples}"
-        } ?: "generation probe"
-        viewModelScope.launch {
-            val recorded = runCatching {
-                repository.recordGenerationStride(release, value, evidence)
-            }.getOrDefault(false)
-            appendLog(
-                if (recorded) {
-                    "stride: $value written into the profile (recorded as evidence)"
-                } else {
-                    "stride: $value written into the profile (a root measurement is already stored)"
-                },
-            )
-            finishGeneratedProfile(materialized, name, release)
-            parse?.takeIf { it.missing.isNotEmpty() }?.let(::showMissingSidecarNotice)
-        }
+        val picker = state.value.overlay.stridePicker ?: return
+        val value = picker.selectedValue ?: return
+        val question = pendingQuestion as? ExtractQuestion.Stride ?: return
+        pendingStrideRecord = PendingStrideRecord(
+            release = question.release,
+            value = value,
+            evidence = question.probe?.let { probe ->
+                val strideProbe = probe.toStrideProbe()
+                "probe gcd=0x${strideProbe.gcd.toString(16)} " +
+                    "rounds=${strideProbe.rounds} samples=${strideProbe.samples}"
+            } ?: "generation probe",
+        )
+        answerExtract(ExtractAnswer.Value(value.toLong()))
     }
 
     /** The root-measured stride for this kernel, when the measured DB has one. */
@@ -2865,6 +3102,12 @@ class GhostlockViewModel(
     }
 
     override fun onCleared() {
+        generationEpoch++
+        pendingAnswer?.completeExceptionally(CancellationException("view model cleared"))
+        pendingAnswer = null
+        pendingQuestion = null
+        generationJob?.cancel()
+        generationJob = null
         repository.close()
         effectChannel.close()
         super.onCleared()
@@ -2935,21 +3178,12 @@ class GhostlockViewModel(
         send(GhostlockEffect.PickDocument(DocumentRequest.BootImage))
     }
 
-    /** The input image is staged; run the first pass on it alone.
-     *
-     * The image is all the analyzers need for the first pass: the 98260 timer
-     * analyzer never reads the physical pair, and the native extractor reports
-     * what the pair still needs. Prompting before any analysis asked for
-     * images the timer route does not require, and hid whether the timer was
-     * available (which decides whether those images are optional at all). */
-    private fun beginParseInput(input: String) {
-        pendingParse = ParseRequest(input)
-        launchParse()
-    }
-
-    private fun launchParse() {
-        val request = pendingParse ?: return
-        viewModelScope.launch(Dispatchers.IO) { runParse(request) }
+    /** Starts one interactive generation session on [input]. */
+    private fun beginGenerate(input: String) {
+        cancelGenerationSession()
+        if (running) return
+        val epoch = ++generationEpoch
+        generationJob = viewModelScope.launch(Dispatchers.IO) { runGeneration(input, epoch) }
     }
 
     private fun stageBoot(uri: String) {
@@ -2957,7 +3191,7 @@ class GhostlockViewModel(
             try {
                 val bootPath = readDocumentUseCase.cache(uri, "boot.img")
                 appendLog("boot.img ready: $bootPath")
-                beginParseInput(bootPath)
+                beginGenerate(bootPath)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -2967,47 +3201,13 @@ class GhostlockViewModel(
             }
         }
     }
-
-    /** Caches one recommended image and re-runs the pass with it attached. */
-    private fun stageSidecar(
-        uri: String,
-        name: String,
-        update: (ParseRequest, String) -> ParseRequest,
-    ) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val path = readDocumentUseCase.cache(uri, name)
-                appendLog("$name ready: $path")
-                pendingParse = pendingParse?.let { update(it, path) }
-                launchParse()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                appendLog("parse error: ${error.message}")
-                appendLog("result: parse failed")
-                showNotice(R.string.parse_result_title, R.string.parse_failed)
-            }
-        }
-    }
-
-    private fun stageXbl(uri: String) =
-        stageSidecar(uri, "xbl_config.img") { request, path -> request.copy(xblPath = path) }
-
-    private fun stageUefi(uri: String) =
-        stageSidecar(uri, "uefi.img") { request, path -> request.copy(uefiPath = path) }
-
-    private fun stageVendorBoot(uri: String) =
-        stageSidecar(uri, "vendor_boot.img") { request, path -> request.copy(vendorBootPath = path) }
-
-    private fun stageDtbo(uri: String) =
-        stageSidecar(uri, "dtbo.img") { request, path -> request.copy(dtboPath = path) }
 
     private fun stagePayload(uri: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val payloadPath = readDocumentUseCase.cache(uri, "payload.bin")
                 appendLog("payload.bin ready: $payloadPath")
-                beginParseInput(payloadPath)
+                beginGenerate(payloadPath)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -3028,15 +3228,9 @@ class GhostlockViewModel(
             return
         }
         appendLog("parse OTA: $url")
-        pendingParse = ParseRequest(url)
-        /* A remote payload's xbl_config is auto-extracted; a MediaTek payload's
-         * vendor_boot is not, so the follow-up asks for it. */
-        physXblOffered = isQualcomm()
-        launchParse()
+        beginGenerate(url)
     }
 
-    /** Confirm/notice popup for an extractor outcome; unlike a Toast it waits
-     * for the user and can link the matching documentation page. */
     private fun showNotice(titleRes: Int, messageRes: Int, docUrl: String? = null) {
         mutableState.update {
             it.copy(
@@ -3047,20 +3241,6 @@ class GhostlockViewModel(
                 )),
             )
         }
-    }
-
-    /** The sidecar warning deferred while the stride picker was up. */
-    private fun showMissingSidecarNotice(result: ParseResult.Parsed) {
-        val mediaTek = isMediaTek()
-        showNotice(
-            titleRes = R.string.parse_result_title,
-            messageRes = when {
-                mediaTek -> R.string.parse_missing_phys_mediatek
-                isQualcomm() -> R.string.parse_missing_phys_hint
-                else -> R.string.parse_missing_phys_platform
-            },
-            docUrl = if (mediaTek) mediatekDocUrl() else null,
-        )
     }
 
     /** The missing-physical-pair notice: MediaTek names its sidecars; any
@@ -3086,630 +3266,98 @@ class GhostlockViewModel(
         "https://github.com/YuKongA/ghostlock-app/blob/main/docs/kernel_profiles/" +
                 if (Locale.getDefault().language == "zh") "MEDIATEK_ZH.md" else "MEDIATEK.md"
 
-    private suspend fun runParse(request: ParseRequest) {
-        if (!beginOperation(showLogSheet = false)) return
+    /**
+     * One interactive generation session: the repository drives the extractor
+     * child process and answers its questions through [askExtractQuestion];
+     * this coroutine owns the UI step, the log and the final document.
+     */
+    private suspend fun runGeneration(input: String, epoch: Int) {
+        if (!beginOperation(showLogSheet = false)) {
+            if (epoch == generationEpoch) generationJob = null
+            return
+        }
+        if (epoch != generationEpoch) {
+            endOperation()
+            return
+        }
         clearLog()
+        pendingStrideRecord = null
         mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Parsing)) }
         try {
-            when (
-                val result = parseSourceUseCase(
-                    request.input, request.xblPath, request.uefiPath,
-                    request.vendorBootPath, request.dtboPath,
-                    null, ::appendLog,
-                )
-            ) {
-                is ParseResult.Ambiguous -> {
-                    val feasible = result.routes.filter { it.verdict == "feasible" }
-                    appendLog(
-                        "result: ${feasible.size} feasible route(s): " +
-                            feasible.joinToString(", ") { it.route },
-                    )
-                    /* The route picker is gone: the extractor writes the route
-                     * superset and the home picker chooses at run time. An
-                     * ambiguous parse now means the pipeline could not be
-                     * resolved. */
-                    appendLog(
-                        "result: the extractor could not resolve the profile " +
-                            "(no feasible pipeline)",
-                    )
-                    showNotice(R.string.parse_result_title, R.string.parse_failed)
-                    markGenerationFailed()
-                }
-
-                is ParseResult.Parsed -> advancePhys(result)
-
-                ParseResult.AlreadyPresent -> {
-                    appendLog("result: no profile entry for this kernel")
-                    showNotice(R.string.parse_result_title, R.string.offsets_already_exist)
-                    markGenerationFailed()
-                }
-
-                is ParseResult.Failed -> {
-                    result.reason?.let { appendLog("parse failed: $it") }
-                    if (result.requiresBootImage) {
+            when (val result = repository.generateProfile(input, ::askExtractQuestion, ::onGenerationLog)) {
+                is GenerationResult.Success -> {
+                    refreshSnapshot()
+                    pendingStrideRecord?.let { record ->
+                        val recorded = runCatching {
+                            repository.recordGenerationStride(
+                                record.release,
+                                record.value,
+                                record.evidence,
+                            )
+                        }.getOrDefault(false)
                         appendLog(
-                            "result: boot image header required; re-parse from boot.img " +
-                                "and attach vendor_boot.img",
+                            if (recorded) {
+                                "stride: ${record.value} written into the profile (recorded as evidence)"
+                            } else {
+                                "stride: ${record.value} written into the profile " +
+                                    "(a root measurement is already stored)"
+                            },
                         )
-                        showNotice(R.string.parse_result_title, R.string.parse_required_boot_header)
-                        markGenerationFailed()
-                        return
                     }
-                    val required = nextRequiredImage(
-                        result.requiredImages,
-                        physVendorBootOffered,
-                        physDtboOffered,
+                    appendLog("profile generated: ${result.releases.joinToString()}")
+                    appendLog("result: profile generated; export it to use it")
+                    finishGeneratedProfile(
+                        result.documentText,
+                        result.documentName,
+                        result.releases.firstOrNull() ?: kernelSnapshot?.kernelRelease ?: "profile",
                     )
-                    if (required != null) {
-                        if (result.physRequired) {
-                            appendLog(
-                                "warning: the physical layout is incomplete; " +
-                                    "${physImageLogName(required)} is required to settle " +
-                                    "the kernel physical pair",
-                            )
-                            showRequiredPhysPrompt(
-                                required,
-                                after = null,
-                                failed = result,
-                                physPair = true,
-                            )
-                        } else {
-                            appendLog(
-                                "result: ${parseFailureResult(result.code)}; " +
-                                    "${physImageLogName(required)} is required to settle the " +
-                                    "boot command line",
-                            )
-                            showRequiredPhysPrompt(required, after = null, failed = result)
-                        }
-                        return
-                    }
-                    if (result.physRequired) {
-                        appendLog(
-                            "error: physical layout incomplete; no GhostLock profile can be " +
-                                "generated on this platform without both physical fields",
-                        )
-                        showMissingPhysNotice()
-                        markGenerationFailed()
-                        return
-                    }
-                    appendLog("result: ${parseFailureResult(result.code)}")
-                    showNotice(R.string.parse_result_title, parseFailureToast(result.code))
-                    markGenerationFailed()
                 }
+
+                is GenerationResult.Failed -> handleGenerationFailure(result)
             }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            appendLog("parse error: ${error.message}")
+            appendLog("result: parse failed")
+            showNotice(R.string.parse_result_title, R.string.parse_failed)
+            markGenerationFailed()
         } finally {
-            endOperation()
+            if (epoch == generationEpoch) {
+                hideProbeProgress()
+                pendingStrideRecord = null
+                generationJob = null
+                endOperation()
+            }
         }
     }
 
-    /** The pipeline picker is retired: the extractor derives the order and the
-     * run path resolves it before W1. Kept out of the UI deliberately. */
+    private fun onGenerationLog(line: String) {
+        appendLog(line)
+        if (line.contains("running KernelSnitch probe")) {
+            showProbeProgress()
+        }
+    }
 
-    /**
-     * The platform's image advice: ask for the next recommended image while
-     * one can still fill the physical pair, otherwise finish the pass.
-     */
-    private suspend fun advancePhys(result: ParseResult.Parsed) {
-        if (result.requiresBootImage) {
-            appendLog(
-                "warning: the input has no boot header; the timer layout needs boot.img " +
-                    "(re-parse from boot.img to derive it)",
-            )
-        }
-        /* A cmdline-dependent timer guard blocked on missing carriers: ask
-         * for the image that completes the boot command line before deciding
-         * the profile (on any SoC). Skipping continues with the profile the
-         * extractor could derive. */
-        val required = nextRequiredImage(
-            result.requiredImages,
-            physVendorBootOffered,
-            physDtboOffered,
-        )
-        if (required != null) {
-            if (result.physRequired) {
-                appendLog(
-                    "warning: the physical layout is incomplete; " +
-                        "${physImageLogName(required)} is required to settle the kernel " +
-                        "physical pair",
-                )
-                showRequiredPhysPrompt(
-                    required,
-                    after = result,
-                    failed = null,
-                    physPair = true,
-                )
-            } else {
-                appendLog(
-                    "warning: ${physImageLogName(required)} is required to settle the boot " +
-                        "command line; the timer layout needs it",
-                )
-                showRequiredPhysPrompt(required, after = result, failed = null)
-            }
-            return
-        }
-        /* A facts-only document (ghostlock = null) means the native route is
-         * patched: the extractor emitted the shared kernel block only. The
-         * 98260 timer is the engine this flow can still deliver; a
-         * DirtyFrag-feasible image is noted, not refused, because a facts-only
-         * document cannot express its ladder. */
-        val documentMap = result.documentText?.let { text ->
-            runCatching { HoconSupport.parseValue(text).asValueMap() }.getOrNull()
-        }
-        if (documentMap != null && documentMap["ghostlock"] == null) {
-            val timerOnly = if (result.timerDerived) {
-                TimerOnlyDocument.from(result.documentText)
-            } else {
-                null
-            }
-            if (timerOnly != null) {
-                /* DirtyFrag can also be statically feasible (the ESP fix is
-                 * absent), but a facts-only document has no ghostlock block
-                 * and this flow cannot build its ladder. The timer route is
-                 * what this generation can deliver, so derive it and say so —
-                 * a working profile beats a refusal. */
-                if ((documentMap["kernel"].asValueMap()?.get("dirtyfrag") as? String) == "feasible") {
-                    appendLog(
-                        "note: DirtyFrag is statically feasible, but this facts-only " +
-                            "generation cannot build it; deriving the 98260 timer route",
-                    )
-                }
-                appendLog(
-                    if (result.physRequired) {
-                        "warning: the physical layout is incomplete; deriving the 98260 " +
-                            "timer route only"
-                    } else {
-                        "warning: the native route is patched; deriving the 98260 timer " +
-                            "route only"
-                    },
-                )
-                finishTimerOnly(result, timerOnly)
-                return
-            }
-            if (result.physRequired) {
-                appendLog(
-                    "error: the physical layout is incomplete and no timer block was " +
-                        "derived; no profile can be generated",
-                )
-                showMissingPhysNotice()
-                markGenerationFailed()
-                return
-            }
-            appendLog(
-                "error: the native route is patched and no timer block was derived; " +
-                    "no profile can be generated",
-            )
-            showNotice(R.string.parse_result_title, R.string.parse_failed)
-            markGenerationFailed()
-            return
-        }
-        val next = nextPhysImage(physState(result))
-        if (next != null) {
-            showPhysPrompt(next, after = result)
-            return
-        }
-        if (!generationPhysComplete(
-                kernelSnapshot?.socName.orEmpty(),
-                result.physLoadPresent,
-                result.physOffsetPresent,
-            )
-        ) {
-            /* Only MediaTek can reach this: its sidecars are the sole source
-             * of the pair and the runtime has no default to fall back on.
-             * Elsewhere the sidecar advice is optional. The 98260 timer route
-             * never reads the pair, so a derived block still yields a usable
-             * timer-only profile instead of a partial GhostLock one. */
-            val timerOnly = if (result.timerDerived) {
-                TimerOnlyDocument.from(result.documentText)
-            } else {
-                null
-            }
-            if (timerOnly != null) {
-                appendLog(
-                    "warning: the physical layout is incomplete; " +
-                        "deriving the 98260 timer route only",
-                )
-                finishTimerOnly(result, timerOnly)
-                return
-            }
-            appendLog(
-                "warning: the physical layout is incomplete; attach the missing image and re-parse",
-            )
+    private fun handleGenerationFailure(failure: GenerationResult.Failed) {
+        failure.reason?.takeIf { it.isNotBlank() }?.let { appendLog("parse failed: $it") }
+        appendLog("result: ${parseFailureResult(failure.exit)}")
+        if (failure.exit == 8) {
             showMissingPhysNotice()
-            markGenerationFailed()
-            return
-        }
-        finishParsed(result)
-    }
-
-    private fun physState(result: ParseResult.Parsed) = PhysPromptState(
-        mediaTek = isMediaTek(),
-        qualcomm = isQualcomm(),
-        physSource = result.physSource,
-        offsetPresent = result.physOffsetPresent,
-        vendorBootOffered = physVendorBootOffered,
-        xblOffered = physXblOffered,
-        uefiOffered = physUefiOffered,
-        dtboOffered = physDtboOffered,
-    )
-
-    /** The logical name used in logs for a sidecar image. */
-    private fun physImageLogName(image: PhysImage): String = when (image) {
-        PhysImage.VENDOR_BOOT -> "vendor_boot.img"
-        PhysImage.XBL -> "xbl_config.img"
-        PhysImage.UEFI -> "uefi.img"
-        PhysImage.DTBO -> "dtbo.img"
-    }
-
-    /** A required sidecar: attach or skip, with the skip outcome stated. */
-    private fun showRequiredPhysPrompt(
-        image: PhysImage,
-        after: ParseResult.Parsed?,
-        failed: ParseResult.Failed?,
-        physPair: Boolean = false,
-    ) {
-        parseStep = ParseStep.Phys(image, after, failed, physPair)
-        when (image) {
-            PhysImage.VENDOR_BOOT -> physVendorBootOffered = true
-            PhysImage.XBL -> physXblOffered = true
-            PhysImage.UEFI -> physUefiOffered = true
-            PhysImage.DTBO -> physDtboOffered = true
-        }
-        val title = when (image) {
-            PhysImage.DTBO -> R.string.parse_required_dtbo_title
-            else -> R.string.parse_required_vendor_boot_title
-        }
-        val message = when {
-            physPair && image == PhysImage.DTBO -> R.string.parse_required_phys_dtbo_message
-            physPair -> R.string.parse_required_phys_vendor_boot_message
-            image == PhysImage.DTBO -> R.string.parse_required_dtbo_message
-            else -> R.string.parse_required_vendor_boot_message
-        }
-        val attach = when (image) {
-            PhysImage.DTBO -> R.string.parse_required_attach_dtbo
-            else -> R.string.parse_required_attach_vendor_boot
-        }
-        val skip = when {
-            failed != null -> R.string.parse_required_skip_fail
-            physPair && after?.timerDerived == true -> R.string.parse_phys_skip_timer_only
-            physPair -> R.string.parse_required_skip_fail
-            else -> R.string.parse_required_skip_timer
-        }
-        mutableState.update {
-            it.copy(
-                generation = it.generation.copy(step = GenerationStep.Confirm),
-                overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
-                    titleRes = title,
-                    messageRes = message,
-                    itemResIds = listOf(attach, skip),
-                )),
-            )
-        }
-    }
-
-    /** One per-platform prompt: attach the recommended image or skip it. */
-    private fun showPhysPrompt(image: PhysImage, after: ParseResult.Parsed?) {
-        parseStep = ParseStep.Phys(image, after)
-        when (image) {
-            PhysImage.VENDOR_BOOT -> physVendorBootOffered = true
-            PhysImage.XBL -> physXblOffered = true
-            PhysImage.UEFI -> physUefiOffered = true
-            PhysImage.DTBO -> physDtboOffered = true
-        }
-        val title = when (image) {
-            PhysImage.VENDOR_BOOT -> R.string.parse_phys_vendor_boot_title
-            PhysImage.XBL -> R.string.parse_phys_xbl_title
-            PhysImage.UEFI -> R.string.parse_phys_uefi_title
-            PhysImage.DTBO -> R.string.parse_phys_dtbo_title
-        }
-        val attach = when (image) {
-            PhysImage.VENDOR_BOOT -> R.string.parse_phys_attach_vendor_boot
-            PhysImage.XBL -> R.string.parse_phys_attach_xbl
-            PhysImage.UEFI -> R.string.parse_phys_attach_uefi
-            PhysImage.DTBO -> R.string.parse_phys_attach_dtbo
-        }
-        val skip = when {
-            physRule(kernelSnapshot?.socName.orEmpty()).satisfiedByDefaults ->
-                R.string.parse_phys_skip_default
-            after?.timerDerived == true -> R.string.parse_phys_skip_timer_only
-            else -> R.string.parse_phys_skip_no_profile
-        }
-        mutableState.update {
-            it.copy(
-                generation = it.generation.copy(step = GenerationStep.Confirm),
-                overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
-                    titleRes = title,
-                    /* Say what the image determines and what skipping means on
-                     * this platform: without the pair MediaTek cannot derive
-                     * the GhostLock route at all, while the other families use
-                     * a compiled default and treat the image as calibration. */
-                    messageRes = physPromptMessage(after),
-                    itemResIds = listOf(attach, skip),
-                )),
-            )
-        }
-    }
-
-    /** The platform-specific meaning of the physical pair, for the image prompt. */
-    private fun physPromptMessage(after: ParseResult.Parsed?): Int {
-        val defaults = physRule(kernelSnapshot?.socName.orEmpty()).satisfiedByDefaults
-        return when {
-            !defaults && after?.timerDerived == true -> R.string.parse_phys_timer_hint
-            defaults -> R.string.parse_phys_default_hint
-            else -> R.string.parse_phys_required_hint
-        }
-    }
-
-    /** The timer-only outcome: no route, stride or lock plan applies. */
-    private suspend fun finishTimerOnly(result: ParseResult.Parsed, document: String) {
-        refreshSnapshot()
-        result.route?.let { appendLog("route: $it") }
-        appendLog("profile generated (98260 timer route only): ${result.releases.joinToString()}")
-        appendLog("result: profile generated; export it to use it")
-        continueParsed(result.copy(documentText = document), document, skipStride = true)
-    }
-
-    /** The Parsed branch once the image advice is satisfied. */
-    private suspend fun finishParsed(result: ParseResult.Parsed) {
-        val document = result.documentText
-        if (document == null) {
-            appendLog("result: the extractor produced no document")
-            showNotice(R.string.parse_result_title, R.string.parse_failed)
-            markGenerationFailed()
-            return
-        }
-        refreshSnapshot()
-        result.route?.let { appendLog("route: $it") }
-        result.anchor?.let {
-            appendLog(
-                "anchor: " + it.removePrefix("info: ").removePrefix("warning: "),
-            )
-        }
-        appendLog("profile generated: ${result.releases.joinToString()}")
-        appendLog("result: profile generated; export it to use it")
-        val options = result.options
-        val feasibleRoutes = options?.routes?.count { it.verdict == OptionSuperset.Feasible } ?: 0
-        /* The route stays a superset: every feasible branch is exported and the
-         * home picker chooses at run time. The anchor is not deferrable — the
-         * document schema carries one shared block — so the plan step below
-         * runs for a multi-route document too. Skipping it left multi-anchor
-         * images with the extractor's first pick and made a conditioned anchor
-         * impossible to choose. */
-        if (feasibleRoutes > 1) {
-            appendLog(
-                "result: route superset ($feasibleRoutes routes); " +
-                    "the home picker chooses at run time",
-            )
-        }
-        /* Page-free options first, per the operator rule: one safe option is
-         * taken automatically, several are offered without a page row, and
-         * page is offered only when no safe option exists. The plans are
-         * route-independent, so the step reads a route that can use an anchor
-         * regardless of which route the report named first. */
-        val plans = options?.anchorPlans()
-        if (options != null && plans != null) {
-            when (val decision = plans.decision()) {
-                is OptionDecision.Auto -> {
-                    /* The extractor already wrote this plan into the document;
-                     * export its own text so every route branch survives. */
-                    appendLog("option: ${decision.plan.label} (auto)")
-                    continueParsed(result, document)
-                    return
-                }
-                is OptionDecision.Offer -> {
-                    showPlanDialog(result, plans, decision)
-                    return
-                }
-                OptionDecision.NoPageFree -> Unit
-            }
-        }
-        /* No page-free option: the lock source remains the user's choice. */
-        if (showLockDialog(result)) return
-        continueParsed(result, document)
-    }
-
-    /** The page/anchor lock-source dialog; false when there is no anchor. */
-    private fun showLockDialog(result: ParseResult.Parsed): Boolean {
-        if (!result.hasAnchor) return false
-        parseStep = ParseStep.Lock(result)
-        val options = result.options
-        val anchorOnly = options?.anchorPlans()?.anchorOnly
-        val anchorSafety = anchorOnly?.let {
-            RegionSafety.classify(it.anchorName, it.scratchSource, Build.MANUFACTURER)
-        }
-        mutableState.update {
-            it.copy(
-                generation = it.generation.copy(step = GenerationStep.Confirm),
-                overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
-                    titleRes = R.string.parse_lock_title,
-                    itemResIds = listOf(
-                        R.string.parse_lock_page,
-                        R.string.parse_lock_anchor,
-                    ),
-                    grades = listOf(null, anchorSafety),
-                )),
-            )
-        }
-        return true
-    }
-
-    /**
-     * The plan row's user-facing text: both roles are named, because the same
-     * region can supply the lock and W1's value, or only one of them. The
-     * technical [OptionPlan.label] stays in the logs.
-     */
-    private fun planDisplayLabel(plan: OptionPlan): String {
-        val anchor = plan.anchorName ?: return plan.label
-        val scratch = plan.scratchSource?.takeIf { it != ScratchInAnchor }
-        return if (scratch == null) {
-            application.getString(R.string.parse_plan_label_same, anchor)
         } else {
-            application.getString(R.string.parse_plan_label_pair, anchor, scratch)
-        }
-    }
-
-    /** The page-free option list; the UI adds a page row only when offered. */
-    private fun showPlanDialog(
-        result: ParseResult.Parsed,
-        plans: RoutePlans,
-        decision: OptionDecision.Offer,
-    ) {
-        parseStep = ParseStep.Plan(result, plans, decision)
-        mutableState.update {
-            it.copy(
-                generation = it.generation.copy(step = GenerationStep.Confirm),
-                overlay = it.overlay.copy(dialog = AppDialog.ListDialog(
-                    titleRes = if (decision.pageOffered) {
-                        R.string.parse_plan_title_conditional
-                    } else {
-                        R.string.parse_plan_title
-                    },
-                    items = decision.options.map(::planDisplayLabel),
-                    /* A kernel region's safety is a property of the region, not
-                     * of the plan: the Samsung serial array is the one
-                     * conditional region (see RegionSafety). */
-                    grades = decision.options.map { plan ->
-                        RegionSafety.classify(plan.anchorName, plan.scratchSource, Build.MANUFACTURER)
-                    },
-                    leadingResId = if (decision.pageOffered) {
-                        R.string.parse_plan_page
-                    } else {
-                        null
-                    },
-                )),
-            )
-        }
-    }
-
-    /**
-     * The stride probe and the export are shared by the no-anchor path and the
-     * post-choice path: [document] is what will be exported (page mode has had
-     * the `lock_anchor_*` triple removed in memory).
-     */
-    private suspend fun continueParsed(
-        result: ParseResult.Parsed,
-        document: String,
-        skipStride: Boolean = false,
-    ) {
-        /* The live stride probe only makes sense for the running kernel; a
-         * profile generated for another image skips it. */
-        val runningRelease = kernelSnapshot?.kernelRelease
-        /* The cut is a whole document cloned from the (timer-merged) option
-         * superset, so the timer block travels with it. */
-        val exportDocument = document
-        val outcome: StrideProbeOutcome? = if (!skipStride && runningRelease != null &&
-            runningRelease in result.releases &&
-            repository.documentRequiresStride(exportDocument)
-        ) {
-            appendLog("stride: probing the mm_struct slab on the running kernel")
-            /* The probe blocks for seconds to minutes. This is the generation
-             * flow's own wait, not an attack run, so it gets a dedicated
-             * non-dismissible progress dialog rather than the run log sheet
-             * (which is a developer view and should stay one). */
+            val summary = application.getString(parseFailureToast(failure.exit))
+            val detail = failure.reason?.takeIf { it.isNotBlank() }
             mutableState.update {
                 it.copy(
-                    overlay = it.overlay.copy(
-                        dialog = AppDialog.Progress(
-                            titleRes = R.string.gen_probing_title,
-                            messageRes = R.string.gen_probing_detail,
-                        ),
-                    ),
-                )
-            }
-            if (!beginOperation(showLogSheet = false)) {
-                mutableState.update {
-                    it.copy(session = it.session.copy(run = it.session.run.copy(running = true)))
-                }
-            }
-            send(GhostlockEffect.KeepScreenAwake(true))
-            try {
-                runCatching {
-                    repository.probeStride(runningRelease, exportDocument, ::appendLog)
-                }.getOrElse { error ->
-                    if (error is CancellationException) throw error
-                    StrideProbeOutcome.Failed(error.message ?: "probe error")
-                }
-            } finally {
-                send(GhostlockEffect.KeepScreenAwake(false))
-                endOperation()
-                mutableState.update { current ->
-                    if (current.overlay.dialog is AppDialog.Progress) {
-                        current.copy(overlay = current.overlay.copy(dialog = null))
-                    } else {
-                        current
-                    }
-                }
-            }
-        } else {
-            null
-        }
-        when (val step = strideStep(outcome)) {
-            is StrideStep.Picker -> {
-                val strideProbe = step.probe
-                /* Probed implies the probe ran, which implies runningRelease. */
-                val release = requireNotNull(runningRelease)
-                pendingStrideParse = result
-                pendingStrideProbe = strideProbe
-                pendingStrideDocument = exportDocument
-                pendingStrideName = result.documentName
-                pendingStrideRelease = release
-                val recommendation = recommendStride(
-                    strideProbe,
-                    confirmedValue = rootMeasuredStride(release),
-                )
-                appendLog(
-                    "stride: ${strideProbe.candidates.size} candidate(s), " +
-                        "gcd=0x${strideProbe.gcd.toString(16)}, " +
-                        "rounds=${strideProbe.rounds}, samples=${strideProbe.samples}",
-                )
-                mutableState.update {
-                    it.copy(
-                        overlay = it.overlay.copy(stridePicker = StridePickerUiState(
-                            recommendation = recommendation,
-                            selectedValue = recommendation.recommendedValue,
-                            footerRes = R.string.stride_footer_export,
-                        )),
-                        session = it.session.copy(run = it.session.run.copy(sheetVisible = false)),
-                    )
-                }
-            }
-
-            is StrideStep.Fail -> {
-                /* The probe ran (the document targets the running kernel) and
-                 * failed. A profile saved without its measured stride cannot be
-                 * imported or run, so end on the failed step — never the save
-                 * step, which would hand the user a dead profile. */
-                appendLog("result: stride probe failed: ${step.reason}; no profile generated")
-                mutableState.update {
-                    it.copy(session = it.session.copy(run = it.session.run.copy(sheetVisible = false)))
-                }
-                markGenerationFailed()
-                return
-            }
-
-            StrideStep.Save -> {
-                /* No stride picker: the save prompt takes over. Close the probe
-                 * sheet first so the SAF activity is not left behind a modal. */
-                mutableState.update { it.copy(session = it.session.copy(run = it.session.run.copy(sheetVisible = false))) }
-                finishGeneratedProfile(
-                    exportDocument,
-                    result.documentName,
-                    runningRelease ?: result.releases.firstOrNull() ?: "profile",
+                    overlay = it.overlay.copy(dialog = AppDialog.Notice(
+                        titleRes = R.string.parse_result_title,
+                        messageRes = parseFailureToast(failure.exit),
+                        message = if (detail == null) summary else "$summary\n$detail",
+                    )),
                 )
             }
         }
-        /* The timer route never reads the physical pair: a timer-only document
-         * (`ghostlock = null`) carries no devices map by design, so the
-         * missing-pair warning would be false for it. */
-        val documentMap = runCatching { HoconSupport.parseValue(document).asValueMap() }.getOrNull()
-        val timerOnly = documentMap != null &&
-            documentMap["ghostlock"] == null &&
-            documentMap["timer"] != null
-        if (result.missing.isNotEmpty() && !timerOnly) {
-            appendLog(
-                "warning: missing ${result.missing.joinToString()}; " +
-                    "attach the platform image or fill the fields manually",
-            )
-        }
+        markGenerationFailed()
     }
 
     private fun dismissDialog() {

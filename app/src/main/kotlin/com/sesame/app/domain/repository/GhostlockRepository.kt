@@ -2,6 +2,9 @@ package com.sesame.app.domain.repository
 
 import com.sesame.app.domain.model.AppListPermissionState
 import com.sesame.app.domain.model.CrashEvidenceInfo
+import com.sesame.app.domain.model.ExtractAnswer
+import com.sesame.app.domain.model.ExtractQuestion
+import com.sesame.app.domain.model.GenerationResult
 import com.sesame.app.domain.model.DebugSettings
 import com.sesame.app.domain.model.HandoffResolution
 import com.sesame.app.domain.model.ImportedEvidence
@@ -16,7 +19,6 @@ import com.sesame.app.domain.model.ProfileDiffRow
 import com.sesame.app.domain.model.RunLogEntry
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.ShizukuStatus
-import com.sesame.app.domain.model.StrideProbeOutcome
 import com.sesame.app.domain.model.VrKoMode
 
 /**
@@ -86,16 +88,17 @@ interface GhostlockRepository {
     ): ParseResult
 
     /**
-     * Run the unprivileged mm_struct leak probe for an in-memory generated
-     * document. Called only when [release] is the running kernel, so the result
-     * is either the evidence table or a failure — never "skipped"; the caller
-     * must not fall through to the save step on a failure.
+     * Runs one interactive profile-generation session against the extractor
+     * (`--interactive --interactive-protocol json`). The backend owns the pass
+     * loop (sidecar re-runs, lock plan/source, stride probe, validation and the
+     * output write); this method only drives the process and asks [onQuestion]
+     * for each decision. Returns the generated document text on success.
      */
-    suspend fun probeStride(
-        release: String,
-        documentText: String,
+    suspend fun generateProfile(
+        input: String,
+        onQuestion: suspend (ExtractQuestion) -> ExtractAnswer,
         onLog: (String) -> Unit = {},
-    ): StrideProbeOutcome
+    ): GenerationResult
 
     /**
      * Records a generation probe's stride as the measured `kernel.heap.stride`
@@ -105,32 +108,6 @@ interface GhostlockRepository {
      * written (a root measurement exists, or the size is implausible).
      */
     suspend fun recordGenerationStride(release: String, value: Int, evidence: String): Boolean
-
-    /**
-     * Applies the user's lock-source choice to an in-memory generated document:
-     * `keepAnchor = false` removes the `lock_anchor_*` triple (page mode) and
-     * returns the rendered text; `true` returns the text unchanged.
-     */
-    fun applyLockSourceToDocument(
-        documentText: String,
-        keepAnchor: Boolean,
-    ): String?
-
-    /**
-     * Writes the generation flow's chosen slab stride into an in-memory
-     * generated document (`kernel.heap.stride`) so the exported profile
-     * carries it. The measured database keeps the probe as weaker evidence; a
-     * root `/proc/slabinfo` measurement still overrides the document at run
-     * time. Null when the document cannot be rewritten.
-     */
-    fun materializeStride(documentText: String, value: Int): String?
-
-    /**
-     * True when the document's ladder needs W1 (GhostLock or DirtyFrag), so
-     * its spray is sized by the stride and a null stride is not importable.
-     * Module-only and timer-only documents do not spray.
-     */
-    fun documentRequiresStride(documentText: String): Boolean
 
     /* ---- profile sources (import-copy storage model) ---- */
 

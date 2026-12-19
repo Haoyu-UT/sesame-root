@@ -46,7 +46,12 @@ class MainActivity : ComponentActivity() {
     private val documentPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         val request = pendingDocumentRequest
         pendingDocumentRequest = null
-        if (uri != null && request != null) viewModel.onDocumentResult(request, uri.toString())
+        if (request == null) return@registerForActivityResult
+        if (uri != null) {
+            viewModel.onDocumentResult(request, uri.toString())
+        } else {
+            viewModel.onDocumentPickCancelled(request)
+        }
     }
 
     private val profileDocumentCreator =

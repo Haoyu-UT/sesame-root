@@ -49,9 +49,10 @@ import com.sesame.app.domain.model.RootManager
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.RunLogState
 import com.sesame.app.domain.model.ShizukuStatus
-import com.sesame.app.domain.model.StrideCandidateOption
-import com.sesame.app.domain.model.StrideProbe
-import com.sesame.app.domain.model.StrideProbeOutcome
+import com.sesame.app.domain.model.ExtractAnswer
+import com.sesame.app.domain.model.ExtractFrame
+import com.sesame.app.domain.model.ExtractQuestion
+import com.sesame.app.domain.model.GenerationResult
 import com.sesame.app.domain.model.VrKoMode
 import com.sesame.app.domain.repository.CarrierSelectionHandler
 import com.sesame.app.domain.repository.GhostlockRepository
@@ -90,12 +91,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         const val MeasuredDbFileName = "measured_profiles.conf"
         const val SlabinfoCaptureFileName = ".ghostlock_slabinfo"
 
-        /* The probe runs up to ten leak rounds plus the spray setup. */
-        const val ProbeTimeoutSeconds = 900L
+        /* The interactive session's output document, read once and deleted. */
+        const val GeneratedProfileFileName = "generated_profile.conf"
         /* The export flow's Shizuku permission dialog: long enough for a human,
          * short enough that a denied/ignored dialog still falls through. */
         const val CRASH_SHIZUKU_TIMEOUT_MS = 20_000L
-        val AnsiEscape = Regex("\u001B\\[[0-9;]*m")
         /** Tri-state vr.ko choices, stored as auto/on/off. */
         const val PrefVrKoTagClear = "vr_ko_tag_clear"
         const val PrefVrKoSelinuxBlock = "vrko_selinux_block"
@@ -641,76 +641,217 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         }
     }
 
-    override suspend fun probeStride(
-        release: String,
-        documentText: String,
+    /**
+     * One interactive profile-generation session: spawn the extractor with the
+     * JSON-lines protocol, answer each ask frame through [onQuestion], and
+     * return the generated document text on exit 0. The backend owns the pass
+     * loop (sidecar restarts, lock plan/source, stride probe, validation and
+     * the output write); this method only drives the process and log archive.
+     */
+    override suspend fun generateProfile(
+        input: String,
+        onQuestion: suspend (ExtractQuestion) -> ExtractAnswer,
         onLog: (String) -> Unit,
-    ): StrideProbeOutcome {
-        /* The probe frame is the generated document, built in memory; nothing
-         * is selected or stored (measured-db-plan §1). */
-        val blob = profileController.nativeDocumentFor(documentText, release)
-            ?: return StrideProbeOutcome.Failed("the probe document could not be rendered")
-        val binary = File(appContext.applicationInfo.nativeLibraryDir, NativeBinaryName)
-        if (!binary.isFile) return StrideProbeOutcome.Failed("the native probe binary is missing")
-        val lines = mutableListOf<String>()
-        val exit = runProcess(
-            /* --enable-status-record selects the length-prefixed stdin frame
-             * (`read_profile_frame_stdin`); without it the native reads the
-             * bare document and blocks on the app's length prefix. */
-            ProcessBuilder(
-                listOf(
-                    binary.absolutePath,
-                    "--ghostlock-app-call",
-                    "--enable-status-record",
-                    "--probe-stride",
+    ): GenerationResult = withContext(Dispatchers.IO) {
+        val binary = File(appContext.applicationInfo.nativeLibraryDir, ExtractBinaryName)
+        if (!binary.isFile) {
+            return@withContext GenerationResult.Failed(1, "missing native binary: ${binary.absolutePath}")
+        }
+        val outputFile = File(filesDir, GeneratedProfileFileName)
+        outputFile.delete()
+        val feasibleFile = File(filesDir, FeasibleReportFileName)
+        feasibleFile.delete()
+        val deviceKey = DeviceIdentity.uniqueProfileKey()
+        if (deviceKey == null) {
+            val candidates = DeviceIdentity.candidates(Build.DEVICE, DeviceIdentity.aliases())
+            onLog(
+                "identity: all candidates are generic " +
+                    "(${candidates.joinToString(", ")}); " +
+                    "writing a device-less document (devices = null)",
+            )
+        }
+        val socName = resolveSocName()
+        val probeBinary = File(appContext.applicationInfo.nativeLibraryDir, NativeBinaryName)
+            .takeIf { it.isFile }
+        val args = buildList {
+            add(input)
+            if (deviceKey != null) {
+                add("--device")
+                add(deviceKey)
+            }
+            add("--soc-family")
+            add(
+                socFamilyOf(
+                    socName,
+                    DeviceIdentity.systemProperty("ro.board.platform"),
                 ),
             )
-                .directory(filesDir)
-                .redirectErrorStream(true)
-                .apply {
-                    environment()["GHOSTLOCK_HOME"] = filesDir.absolutePath
-                    environment()["TMPDIR"] = filesDir.absolutePath
-                    environment()["HOME"] = filesDir.absolutePath
-                },
-            onLog = { raw ->
-                val line = raw.replace(AnsiEscape, "")
-                lines += line
-                onLog(line)
-            },
-            timeoutSeconds = ProbeTimeoutSeconds,
-            /* captureOutput=true is what runs the reader that calls onLog; the
-             * run path uses false because it redirects stdout to a file and
-             * tails it instead. */
-            captureOutput = true,
-            stdin = blob,
-            frameStdin = true,
-        )
-        onLog("stride: probe exit=$exit captured=${lines.size}")
-        if (exit != 0) {
-            /* Any non-zero exit is a step failure, not a verdict: the probe is
-             * required whenever it runs (the W1 ladder is sized by the stride),
-             * so the caller must not fall through to the save step. */
-            return StrideProbeOutcome.Failed("the probe exited $exit")
+            addAll(
+                listOf(
+                    "--format",
+                    "conf",
+                    "--interactive",
+                    "--interactive-protocol",
+                    "json",
+                    "--anchor",
+                    "--work-dir",
+                    filesDir.absolutePath,
+                    "--out",
+                    outputFile.absolutePath,
+                    "--feasible-out",
+                    feasibleFile.absolutePath,
+                    /* The app overlays its own root-measured stride (the
+                     * measured database) on the picker; the backend must not
+                     * run `su` from an app process. */
+                    "--no-root-probe",
+                ),
+            )
+            if (probeBinary != null) {
+                add("--probe-binary")
+                add(probeBinary.absolutePath)
+            }
         }
-        val probe = parseStrideProbe(lines)
-        if (probe == null) {
-            onLog("stride: no candidate table")
-            return StrideProbeOutcome.Failed("the probe produced no candidate table")
+        var resultFrame: ExtractFrame.Result? = null
+        var failureReason: String? = null
+        val captured = mutableListOf<String>()
+        val code = try {
+            withDebugAttackLog("generate", onLog, completedCodes = setOf(0)) { archivedLog, _, _, writeSidecar ->
+                val tee: (String) -> Unit = { line ->
+                    synchronized(captured) { captured += line }
+                    archivedLog(line)
+                }
+                tee("<k> extract: $input")
+                val exit = try {
+                    runInteractiveProcess(
+                        binary = binary,
+                        args = args,
+                        onLog = tee,
+                        onQuestion = onQuestion,
+                        onResult = { resultFrame = it },
+                    )
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    failureReason = error.message ?: error.javaClass.simpleName
+                    tee("<k> extract session failed: ${failureReason}")
+                    1
+                }
+                tee("<k> extract exit code=$exit")
+                val lines = synchronized(captured) { captured.toList() }
+                val reportText = feasibleFile.takeIf { it.isFile }?.readText()
+                val report = reportText?.let(FeasibleReport::parse)
+                if (reportText != null) {
+                    writeSidecar("generation.json", reportText.toByteArray(StandardCharsets.UTF_8))
+                }
+                writeSidecar(
+                    "generation.meta",
+                    generationMeta(
+                        input = input,
+                        effectiveInput = input,
+                        requestedRoute = null,
+                        exit = exit,
+                        report = report,
+                        captured = lines,
+                    ).toByteArray(StandardCharsets.UTF_8),
+                )
+                exit
+            }
+        } catch (error: CancellationException) {
+            outputFile.delete()
+            feasibleFile.delete()
+            throw error
+        } catch (error: Exception) {
+            failureReason = error.message ?: error.javaClass.simpleName
+            1
         }
-        return StrideProbeOutcome.Probed(probe)
+        val documentText = if (code == 0 && outputFile.isFile) {
+            runCatching { outputFile.readText(StandardCharsets.UTF_8) }.getOrNull()
+        } else {
+            null
+        }
+        outputFile.delete()
+        feasibleFile.delete()
+        if (code == 0 && documentText != null) {
+            val entries = parseEntries(documentText).orEmpty()
+                .mapNotNull { it.asValueMap() }
+            val releases = freshReleases(entries)
+            val name = releases.firstOrNull()?.let { parsedDocumentName(listOf(it)) } ?: "profile.conf"
+            return@withContext GenerationResult.Success(documentText, releases, name)
+        }
+        val lines = synchronized(captured) { captured.toList() }
+        val reason = resultFrame?.error?.takeIf { it.isNotBlank() }
+            ?: failureReason?.takeIf { it.isNotBlank() }
+            ?: lines.lastOrNull { it.trimStart().startsWith("error:") }
+                ?.substringAfter("error:")
+                ?.trim()
+        GenerationResult.Failed(code, reason)
     }
 
-    override fun applyLockSourceToDocument(
-        documentText: String,
-        keepAnchor: Boolean,
-    ): String? = if (keepAnchor) documentText else stripLockAnchor(documentText)
-
-    override fun materializeStride(documentText: String, value: Int): String? =
-        materializeDocumentStride(documentText, value.toLong())
-
-    override fun documentRequiresStride(documentText: String): Boolean {
-        val document = HoconSupport.parseValue(documentText).asValueMap() ?: return false
-        return ProfileResolver.requiresW1(ProfileResolver.pipelineOrder(document))
+    /**
+     * Drive the extractor child process for one interactive session. stdout is
+     * the JSON-lines protocol (read on this coroutine); stderr is streamed to
+     * [onLog] on its own thread so a long probe log cannot block the frames.
+     */
+    private suspend fun runInteractiveProcess(
+        binary: File,
+        args: List<String>,
+        onLog: (String) -> Unit,
+        onQuestion: suspend (ExtractQuestion) -> ExtractAnswer,
+        onResult: (ExtractFrame.Result) -> Unit,
+    ): Int {
+        val process = ProcessBuilder(listOf(binary.absolutePath) + args)
+            .directory(filesDir)
+            .redirectErrorStream(false)
+            .apply {
+                environment()["GHOSTLOCK_HOME"] = filesDir.absolutePath
+                environment()["TMPDIR"] = filesDir.absolutePath
+                environment()["HOME"] = filesDir.absolutePath
+            }
+            .start()
+        synchronized(processes) { processes += process }
+        val stderrThread = Thread {
+            try {
+                process.errorStream.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
+                    lines.forEach(onLog)
+                }
+            } catch (_: IOException) {
+            }
+        }.apply {
+            name = "extract-stderr"
+            isDaemon = true
+            start()
+        }
+        val stdout = process.inputStream.bufferedReader(StandardCharsets.UTF_8)
+        try {
+            while (true) {
+                val line = stdout.readLine() ?: break
+                if (line.isBlank()) continue
+                when (val frame = ExtractProtocol.parseLine(line)) {
+                    is ExtractFrame.Ask -> {
+                        val answer = onQuestion(frame.question)
+                        val payload = (ExtractProtocol.encodeAnswer(frame.question.id, answer) + "\n")
+                            .toByteArray(StandardCharsets.UTF_8)
+                        process.outputStream.write(payload)
+                        process.outputStream.flush()
+                    }
+                    is ExtractFrame.Result -> onResult(frame)
+                    null -> Unit
+                }
+            }
+            val finished = process.waitFor(30, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroy()
+                if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly()
+            }
+            return if (finished) process.exitValue() else -1
+        } finally {
+            runCatching { stdout.close() }
+            runCatching { process.outputStream.close() }
+            if (process.isAlive) process.destroyForcibly()
+            runCatching { process.errorStream.close() }
+            runCatching { stderrThread.join(3000) }
+            synchronized(processes) { processes -= process }
+        }
     }
 
     override suspend fun recordGenerationStride(
@@ -719,39 +860,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         evidence: String,
     ): Boolean = withContext(Dispatchers.IO) {
         measuredProfiles.recordProbeStride(release, value.toLong(), evidence)
-    }
-
-    private fun parseStrideProbe(lines: List<String>): StrideProbe? {
-        val candidates = mutableListOf<StrideCandidateOption>()
-        var rounds = 0
-        var samples = 0
-        var gcd = 0L
-        var decided = false
-        val candidateLine = Regex(
-            """\[stride\] candidate value=(\d+) votes=(\d+)/(\d+) objects=(\d+)""",
-        )
-        val summaryLine = Regex(
-            """\[stride\] summary rounds=(\d+) samples=(\d+) gcd=0x([0-9a-fA-F]+) """ +
-                """candidates=\d+ decided=(\d+)""",
-        )
-        for (line in lines) {
-            candidateLine.find(line)?.let { match ->
-                candidates += StrideCandidateOption(
-                    value = match.groupValues[1].toInt(),
-                    votes = match.groupValues[2].toInt(),
-                    samples = match.groupValues[3].toInt(),
-                    objectsPerSlab = match.groupValues[4].toInt(),
-                )
-            }
-            summaryLine.find(line)?.let { match ->
-                rounds = match.groupValues[1].toInt()
-                samples = match.groupValues[2].toInt()
-                gcd = match.groupValues[3].toLong(16)
-                decided = match.groupValues[4] == "1"
-            }
-        }
-        if (candidates.isEmpty()) return null
-        return StrideProbe(candidates, rounds, samples, gcd, decided)
     }
 
     /** The extractor's first anchor decision line, or null when none ran. */

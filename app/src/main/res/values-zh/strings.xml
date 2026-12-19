@@ -128,6 +128,14 @@
     <string name="stride_details_gcd">公约数：0x%1$s</string>
     <string name="stride_details_candidate">%1$d 字节 — 匹配 %2$d/%3$d 次 · 每 slab %4$d 个对象</string>
     <string name="stride_confirmed_line">✓ root 实测：%1$d 字节</string>
+    <string name="stride_manual_label">Slab 跨度（字节，64–8192）</string>
+    <string name="stride_manual_confirm">使用</string>
+    <string name="stride_invalid_value">请输入 %1$d 到 %2$d 之间的整数</string>
+    <string name="parse_device_title">设备代号</string>
+    <string name="parse_device_label">代号（留空则不写入设备）</string>
+    <string name="parse_device_confirm">确定</string>
+    <string name="parse_device_invalid">代号必须是单个不含空格的词</string>
+    <string name="parse_soc_title">SoC 平台 — 请选择</string>
     <string name="stride_footer_export">所选值会写入导出的配置，并在此作为依据保留；root 实测值优先。</string>
     <string name="parse_timeout">解析超时</string>
     <string name="cancel">取消</string>

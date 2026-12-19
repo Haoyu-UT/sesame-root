@@ -236,6 +236,10 @@ struct Cli {
     /// the stride is asked manually
     #[arg(long)]
     probe_binary: Option<PathBuf>,
+    /// do not run the `su -c cat /proc/slabinfo` fallback for the root-measured
+    /// stride (a frontend that already carries its own root measurement)
+    #[arg(long)]
+    no_root_probe: bool,
     /// run the interactive profile-generation session (requires --format conf):
     /// ask for missing sidecar images, the lock plan/source and the stride
     #[arg(long)]
@@ -2776,7 +2780,7 @@ fn run_pass(
                      * kernel's probe. */
                     let same_kernel =
                         running_kernel_release().as_deref() == Some(release_text);
-                    let root_measured = if same_kernel {
+                    let root_measured = if same_kernel && !cli.no_root_probe {
                         probe::read_root_measured_stride()
                     } else {
                         None
