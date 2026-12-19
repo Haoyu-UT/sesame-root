@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -22,6 +22,7 @@ use ghostlock_extract::fact;
 use ghostlock_extract::family;
 use ghostlock_extract::fdt::{recover_kernel_phys_load, recover_kernel_phys_load_from_uefi};
 use ghostlock_extract::ikconfig;
+use ghostlock_extract::interactive;
 use ghostlock_extract::kallsyms;
 use ghostlock_extract::kallsyms::Kallsyms;
 use ghostlock_extract::kallsyms_finder;
@@ -29,6 +30,7 @@ use ghostlock_extract::layout;
 use ghostlock_extract::options;
 use ghostlock_extract::payload;
 use ghostlock_extract::pipeline;
+use ghostlock_extract::probe;
 use ghostlock_extract::proxy_exec::{self, CmdlineSource};
 use ghostlock_extract::report;
 use ghostlock_extract::structs;
@@ -37,8 +39,10 @@ use ghostlock_extract::symbols::{
     resolve_symbols,
 };
 use ghostlock_extract::timer;
+use ghostlock_extract::transport;
 use ghostlock_extract::timer::facts::RuntimeFacts;
 use ghostlock_extract::umh;
+use ghostlock_extract::validate;
 use ghostlock_extract::vendor_boot::{
     PhysOffsetSource, recover_cmdline_from_vendor_boot, recover_kernel_phys_from_vendor_boot,
 };
@@ -47,7 +51,7 @@ use ghostlock_extract::vendor_boot::{
 #[command(
     name = "ghostlock-extract",
     about = "Extract GhostLock kernel offsets from boot.img / arm64 Image / payload.bin / OTA URL",
-    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first."
+    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
 )]
 struct Cli {
     /// boot.img, raw arm64 Image, gzip Image, payload.bin, OTA ZIP, or http(s) OTA URL
@@ -96,8 +100,13 @@ struct Cli {
     #[arg(long)]
     device: Option<String>,
     /// output format: text (JSON), json, or conf (the cleaned v4 profile
-    /// document, HOCON)
-    #[arg(long, value_parser = ["text", "json", "conf"], default_value = "text")]
+    /// document, HOCON); --interactive defaults to conf, otherwise text
+    #[arg(
+        long,
+        value_parser = ["text", "json", "conf"],
+        default_value = "text",
+        default_value_if("interactive", "true", Some("conf"))
+    )]
     format: String,
     /// route written to --format conf; defaults to the analysis suggestion
     #[arg(long, value_parser = ["tcp_zerocopy", "select_stack", "multicast_waiter", "sigreturn"])]
@@ -217,6 +226,29 @@ struct Cli {
     /// the system temp dir (pass an app-writable dir when running on Android)
     #[arg(long)]
     work_dir: Option<PathBuf>,
+    /// slab stride in bytes written to kernel.heap.stride (64..=8192); the
+    /// W1 chain needs this value and it is normally measured on the device
+    #[arg(long, value_parser = parse_int)]
+    stride: Option<u64>,
+    /// native binary used by the interactive KernelSnitch stride probe
+    /// (libghostlock.so); default: libghostlock.so or ghostlock next to this
+    /// extractor binary. When absent or the image is not the running kernel,
+    /// the stride is asked manually
+    #[arg(long)]
+    probe_binary: Option<PathBuf>,
+    /// run the interactive profile-generation session (requires --format conf):
+    /// ask for missing sidecar images, the lock plan/source and the stride
+    #[arg(long)]
+    interactive: bool,
+    /// interactive prompt protocol: text (terminal menus on stderr, answers on
+    /// stdin) or json (one JSON object per line on stdout, answers on stdin)
+    #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    interactive_protocol: String,
+    /// language of the terminal interactive prompts: auto, en, or zh-CN (zh).
+    /// `auto` reads LC_ALL/LC_MESSAGES/LANG, then the Android locale. The JSON
+    /// protocol is language-neutral and carries no prose.
+    #[arg(long, default_value = "auto")]
+    lang: String,
 }
 
 fn parse_int(text: &str) -> Result<u64> {
@@ -392,16 +424,18 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn run(cli: &Cli) -> Result<i32> {
-    let accepted = match cli.accept_conditioned.as_deref() {
-        Some(text) => Some(options::Acceptance::parse(text).map_err(ExtractError::new)?),
-        None => None,
-    };
-    if accepted.is_some() && cli.options_out.is_none() && !cli.anchor {
-        return Err(ExtractError::new(
-            "--accept-conditioned affects the superset document or the conf cut; pass --options-out or --anchor",
-        ));
-    }
+struct PreparedInputs {
+    boot: PathBuf,
+    xbl_config: Option<PathBuf>,
+    uefi: Option<PathBuf>,
+    vendor_boot: Option<PathBuf>,
+    dtbo: Option<PathBuf>,
+    _payload_guard: Option<TempDirGuard>,
+}
+
+/// Resolve the analysis inputs from the CLI flags and, for a payload/OTA
+/// input, extract the needed partitions once for the whole session.
+fn prepare_inputs(cli: &Cli) -> Result<PreparedInputs> {
     let mut boot_path = cli.image.clone();
     let mut xbl_path = cli.xbl_config.clone();
     let mut uefi_path = cli.uefi.clone();
@@ -411,9 +445,9 @@ fn run(cli: &Cli) -> Result<i32> {
     let payload_work_dir = payload::looks_like_payload(cli.image.to_string_lossy().as_ref())
         .then(|| work_root.join(format!("ghostlock-payload-{}", std::process::id())));
     /* Lives for the whole pass: the extracted boot/sidecar paths are read
-     * after the payload block, so the directory must survive until `run`
-     * returns. */
-    let _payload_work_guard = payload_work_dir
+     * after the payload block, so the directory must survive until the pass
+     * (or, interactively, the session) returns. */
+    let payload_guard = payload_work_dir
         .as_ref()
         .map(|dir| TempDirGuard(dir.clone()));
 
@@ -453,7 +487,57 @@ fn run(cli: &Cli) -> Result<i32> {
         );
     }
 
-    let boot = BootImage::load(&boot_path)?;
+    Ok(PreparedInputs {
+        boot: boot_path,
+        xbl_config: xbl_path,
+        uefi: uefi_path,
+        vendor_boot: vendor_boot_path,
+        dtbo: dtbo_path,
+        _payload_guard: payload_guard,
+    })
+}
+
+fn run(cli: &Cli) -> Result<i32> {
+    let sources = prepare_inputs(cli)?;
+    match run_pass(cli, &sources, None)? {
+        PassOutcome::Exit(code) => Ok(code),
+        PassOutcome::Restart { .. } => unreachable!("non-interactive pass never restarts"),
+    }
+}
+
+/// How one generation pass ended: a normal exit, or an interactive answer
+/// attached a sidecar image and the pass must run again with it.
+enum PassOutcome {
+    Exit(i32),
+    Restart {
+        slot: interactive::SidecarSlot,
+        path: PathBuf,
+    },
+}
+
+fn run_pass(
+    cli: &Cli,
+    sources: &PreparedInputs,
+    mut interactive_session: Option<&mut interactive::Interactive>,
+) -> Result<PassOutcome> {
+    let accepted = match cli.accept_conditioned.as_deref() {
+        Some(text) => Some(options::Acceptance::parse(text).map_err(ExtractError::new)?),
+        None => None,
+    };
+    if accepted.is_some() && cli.options_out.is_none() && !cli.anchor {
+        return Err(ExtractError::new(
+            "--accept-conditioned affects the superset document or the conf cut; pass --options-out or --anchor",
+        ));
+    }
+    if cli.stride.is_some() && cli.format != "conf" {
+        eprintln!("warning: --stride only affects --format conf; ignoring");
+    }
+    if cli.format == "conf" {
+        if let Some(value) = cli.stride {
+            validate_stride(value, "--stride")?;
+        }
+    }
+    let boot = BootImage::load(&sources.boot)?;
     if let Some(path) = &cli.kernel_out {
         std::fs::write(path, &boot.kernel)
             .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?;
@@ -465,7 +549,7 @@ fn run(cli: &Cli) -> Result<i32> {
     }
     let mut phys_source = "unset";
     let mut kernel_phys_load: Option<u64> = None;
-    if let Some(xbl) = &xbl_path {
+    if let Some(xbl) = &sources.xbl_config {
         match recover_kernel_phys_load(xbl) {
             Ok(phys) => {
                 phys_source = "xbl_config FDT";
@@ -477,7 +561,7 @@ fn run(cli: &Cli) -> Result<i32> {
         }
     }
     if kernel_phys_load.is_none() {
-        if let Some(uefi) = &uefi_path {
+        if let Some(uefi) = &sources.uefi {
             match recover_kernel_phys_load_from_uefi(uefi) {
                 Ok(phys) => {
                     phys_source = "uefi memory map";
@@ -501,7 +585,7 @@ fn run(cli: &Cli) -> Result<i32> {
     // is the fallback; dtbo.img names the same node when the bootloader takes
     // the DTB from elsewhere (dtb_size == 0).
     let mut vendor_boot_phys_offset: Option<u64> = None;
-    if let Some(vb) = &vendor_boot_path {
+    if let Some(vb) = &sources.vendor_boot {
         match recover_kernel_phys_from_vendor_boot(vb) {
             Ok(info) => {
                 if kernel_phys_load.is_none() {
@@ -557,7 +641,7 @@ fn run(cli: &Cli) -> Result<i32> {
         }
     }
     if vendor_boot_phys_offset.is_none() {
-        if let Some(dtbo) = &dtbo_path {
+        if let Some(dtbo) = &sources.dtbo {
             match dtbo::memory_base_from_path(dtbo) {
                 Ok(base) => {
                     eprintln!("info: dtbo /memory; kernel_phys_offset=0x{base:x}");
@@ -615,8 +699,8 @@ fn run(cli: &Cli) -> Result<i32> {
      * and the dynamic task_struct size both depend on the merged line. */
     let (cmdline_evidence, missing_images) = collect_cmdline_evidence(
         &boot,
-        vendor_boot_path.as_deref(),
-        dtbo_path.as_deref(),
+        sources.vendor_boot.as_deref(),
+        sources.dtbo.as_deref(),
         kernel_config.as_ref(),
     );
     /* Set when a timer guard fails on the boot command-line carriers (not on
@@ -791,12 +875,19 @@ fn run(cli: &Cli) -> Result<i32> {
         (None, Some(size)) => Some(size.clone()),
         (None, None) => None,
     };
+    /* The interactive prompt for a missing command-line sidecar is deferred
+     * until the pass knows whether the physical pair also needs it, so the
+     * question states the combined outcome (the app parses one result). */
+    let mut pending_cmdline_sidecar: Option<Vec<&'static str>> = None;
     let timer_fragment_json = if let Some(reason) = &timer_guard {
         eprintln!("warning: timer: {reason}; timer block omitted");
         if cmdline_blocked.get() && !missing_images.is_empty() {
             /* Machine-readable for the app's prompt flow: the images that
              * would complete the boot command-line carriers. */
             eprintln!("info: sidecar_required={}", missing_images.join(","));
+            if interactive_session.is_some() {
+                pending_cmdline_sidecar = Some(missing_images.clone());
+            }
         }
         None
     } else {
@@ -881,6 +972,41 @@ fn run(cli: &Cli) -> Result<i32> {
         Err(err) => eprintln!("warning: {err}"),
     }
     if facts_only && timer_fragment.is_none() {
+        if let Some(session) = interactive_session.as_deref_mut() {
+            if let Some(tokens) = pending_cmdline_sidecar.as_deref() {
+                /* A raw image without a boot header cannot be fixed by a
+                 * sidecar; the app reports that failure instead of asking. */
+                if !tokens.contains(&"boot") {
+                    if let Some(slot) = interactive::next_required_image(tokens, &session.offered)
+                    {
+                        session.mark_offered(slot);
+                        let question = interactive::Question::Sidecar {
+                            image: slot.id(),
+                            role: "required",
+                            reason: "cmdline",
+                            skip_outcome: "no_profile",
+                        };
+                        match session.ask(&question)? {
+                            interactive::Answer::Skip => {
+                                eprintln!(
+                                    "warning: skipped required {}; no profile can be generated",
+                                    slot.file_name()
+                                );
+                            }
+                            interactive::Answer::Attach(path) => {
+                                return Ok(PassOutcome::Restart { slot, path });
+                            }
+                            other => {
+                                return Err(ExtractError::new(format!(
+                                    "unexpected answer for {}: {other:?}",
+                                    slot.file_name()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if kdp_source.is_some() {
             eprintln!(
                 "error: no engine can run: the native route is patched and the \
@@ -902,7 +1028,7 @@ fn run(cli: &Cli) -> Result<i32> {
                  block is not derivable"
             );
         }
-        return Ok(6);
+        return Ok(PassOutcome::Exit(6));
     }
     if facts_only {
         eprintln!(
@@ -1049,7 +1175,7 @@ fn run(cli: &Cli) -> Result<i32> {
         } else {
             print!("{text}");
         }
-        return Ok(0);
+        return Ok(PassOutcome::Exit(0));
     }
 
     if cli.anchor_scan {
@@ -1064,7 +1190,7 @@ fn run(cli: &Cli) -> Result<i32> {
         } else {
             print!("{text}");
         }
-        return Ok(0);
+        return Ok(PassOutcome::Exit(0));
     }
 
     let mut symbol_offsets = resolve_symbols(&symbols, base);
@@ -1511,7 +1637,7 @@ fn run(cli: &Cli) -> Result<i32> {
                         "error: forced route {forced} is infeasible on this kernel: {}",
                         verdict.reason
                     );
-                    return Ok(3);
+                    return Ok(PassOutcome::Exit(3));
                 }
                 Some(verdict) => {
                     if verdict.verdict == analysis::Feasibility::Unknown {
@@ -1524,7 +1650,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 }
                 None => {
                     eprintln!("error: unknown route {forced}");
-                    return Ok(3);
+                    return Ok(PassOutcome::Exit(3));
                 }
             }
         } else {
@@ -1575,7 +1701,7 @@ fn run(cli: &Cli) -> Result<i32> {
                             "error: more than one feasible route ({}); pass --route",
                             routes.join(", ")
                         );
-                        return Ok(7);
+                        return Ok(PassOutcome::Exit(7));
                     }
                 }
                 analysis::RouteSelection::None { reason } => {
@@ -1587,11 +1713,11 @@ fn run(cli: &Cli) -> Result<i32> {
         let pipeline_order: Vec<String> = if let Some(order) = cli.pipeline_order.as_deref() {
             if cli.pipeline.is_some() {
                 eprintln!("error: pass --pipeline or --pipeline-order, not both");
-                return Ok(3);
+                return Ok(PassOutcome::Exit(3));
             }
             if order.is_empty() {
                 eprintln!("error: --pipeline-order is empty");
-                return Ok(3);
+                return Ok(PassOutcome::Exit(3));
             }
             for name in order {
                 match pipeline_verdicts
@@ -1604,7 +1730,7 @@ fn run(cli: &Cli) -> Result<i32> {
                              kernel: {}",
                             entry.reason
                         );
-                        return Ok(3);
+                        return Ok(PassOutcome::Exit(3));
                     }
                     Some(entry) if entry.verdict == "unknown" => {
                         eprintln!(
@@ -1615,7 +1741,7 @@ fn run(cli: &Cli) -> Result<i32> {
                     Some(_) => {}
                     None => {
                         eprintln!("error: unknown pipeline {name}");
-                        return Ok(3);
+                        return Ok(PassOutcome::Exit(3));
                     }
                 }
             }
@@ -1630,7 +1756,7 @@ fn run(cli: &Cli) -> Result<i32> {
                         "error: forced pipeline {forced} is infeasible on this kernel: {}",
                         entry.reason
                     );
-                    return Ok(3);
+                    return Ok(PassOutcome::Exit(3));
                 }
                 Some(entry) if entry.verdict == "unknown" => {
                     eprintln!(
@@ -1642,7 +1768,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 Some(_) => vec![forced.to_string()],
                 None => {
                     eprintln!("error: unknown pipeline {forced}");
-                    return Ok(3);
+                    return Ok(PassOutcome::Exit(3));
                 }
             }
         } else if cli.no_disasm {
@@ -1669,7 +1795,7 @@ fn run(cli: &Cli) -> Result<i32> {
                     ambiguous = true;
                     Vec::new()
                 } else {
-                    return Ok(7);
+                    return Ok(PassOutcome::Exit(7));
                 }
             } else {
                 order
@@ -1688,7 +1814,7 @@ fn run(cli: &Cli) -> Result<i32> {
         {
             if let analysis::PselectOutcome::Infeasible { message, .. } = &pselect_outcome {
                 eprintln!("error: pselect route not feasible on this kernel: {message}");
-                return Ok(3);
+                return Ok(PassOutcome::Exit(3));
             }
         }
         /* The compat select variant has no 64-bit `waiter_shift`; it is placed
@@ -2210,13 +2336,51 @@ fn run(cli: &Cli) -> Result<i32> {
          * carry both physical fields there (only Qualcomm has compiled
          * defaults). A derived timer block becomes the loadable timer-only
          * document; without one no profile is written. */
-        let soc_family = effective_soc_family(
+        let effective_family = effective_soc_family(
             cli,
             &boot,
             phys_source,
-            xbl_path.is_some(),
-            uefi_path.is_some(),
+            sources.xbl_config.is_some(),
+            sources.uefi.is_some(),
         );
+        let soc_family: &'static str = match interactive_session.as_deref_mut() {
+            Some(session) => {
+                if let Some(answered) = session.soc_family.as_deref() {
+                    soc_family_static(answered)?
+                } else if effective_family == "unknown"
+                    && cli.soc_family.is_none()
+                    && !session.soc_family_skipped
+                {
+                    let question = interactive::Question::SocFamily {
+                        options: vec!["qcom", "mtk", "google", "xring", "unknown"],
+                    };
+                    match session.ask(&question)? {
+                        interactive::Answer::Skip => {
+                            session.soc_family_skipped = true;
+                            eprintln!(
+                                "info: interactive: soc_family=unknown (fail-closed; the \
+                                 physical pair is required)"
+                            );
+                            "unknown"
+                        }
+                        interactive::Answer::Pick(choice) => {
+                            let family = soc_family_static(&choice)?;
+                            session.soc_family = Some(family.to_string());
+                            eprintln!("info: interactive: soc_family={family}");
+                            family
+                        }
+                        other => {
+                            return Err(ExtractError::new(format!(
+                                "unexpected SoC family answer: {other:?}"
+                            )));
+                        }
+                    }
+                } else {
+                    effective_family
+                }
+            }
+            None => effective_family,
+        };
         let needs_phys = !facts_only
             && pipeline_order
                 .iter()
@@ -2234,12 +2398,86 @@ fn run(cli: &Cli) -> Result<i32> {
             if soc_family == "mtk" {
                 eprintln!("info: sidecar_required=vendor_boot,dtbo");
             }
+            if let Some(session) = interactive_session.as_deref_mut() {
+                if !ambiguous {
+                    let mut required_tokens: Vec<&'static str> = Vec::new();
+                    if let Some(tokens) = pending_cmdline_sidecar.as_deref() {
+                        for token in tokens {
+                            if (*token == "vendor_boot" || *token == "dtbo")
+                                && !required_tokens.contains(token)
+                            {
+                                required_tokens.push(*token);
+                            }
+                        }
+                    }
+                    if phys_blocked && soc_family == "mtk" {
+                        for token in ["vendor_boot", "dtbo"] {
+                            if !required_tokens.contains(&token) {
+                                required_tokens.push(token);
+                            }
+                        }
+                    }
+                    while let Some(slot) =
+                        interactive::next_required_image(&required_tokens, &session.offered)
+                    {
+                        session.mark_offered(slot);
+                        let timer_open = timer_fragment.is_some();
+                        let (reason, skip_outcome, skip_message): (
+                            &'static str,
+                            &'static str,
+                            &'static str,
+                        ) = if phys_blocked {
+                            (
+                                "phys_pair",
+                                if timer_open { "timer_only" } else { "no_profile" },
+                                if timer_open {
+                                    "the physical layout is incomplete, so only the 98260 \
+                                     timer route can be generated"
+                                } else {
+                                    "the physical layout is incomplete, so no profile can be \
+                                     generated"
+                                },
+                            )
+                        } else {
+                            (
+                                "cmdline",
+                                "timer_omitted",
+                                "the boot command line is unknown, so the 98260 timer layout \
+                                 cannot be derived",
+                            )
+                        };
+                        let question = interactive::Question::Sidecar {
+                            image: slot.id(),
+                            role: "required",
+                            reason,
+                            skip_outcome,
+                        };
+                        match session.ask(&question)? {
+                            interactive::Answer::Skip => {
+                                eprintln!(
+                                    "warning: skipped required {}; {skip_message}",
+                                    slot.file_name()
+                                );
+                            }
+                            interactive::Answer::Attach(path) => {
+                                return Ok(PassOutcome::Restart { slot, path });
+                            }
+                            other => {
+                                return Err(ExtractError::new(format!(
+                                    "unexpected answer for {}: {other:?}",
+                                    slot.file_name()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
             if timer_fragment.is_none() {
                 eprintln!(
                     "error: refusing to write a GhostLock profile without the \
                      physical pair; attach the missing sidecar image(s)"
                 );
-                return Ok(8);
+                return Ok(PassOutcome::Exit(8));
             }
             eprintln!(
                 "info: physical pair incomplete; emitting the 98260 timer-only document"
@@ -2367,7 +2605,265 @@ fn run(cli: &Cli) -> Result<i32> {
             superset
         };
         if ambiguous && !facts_only && !phys_timer_only {
-            return Ok(7);
+            return Ok(PassOutcome::Exit(7));
+        }
+        let feasible_routes = option_superset
+            .routes
+            .iter()
+            .filter(|route| route.verdict == "feasible")
+            .count();
+        if soc_family == "qcom" && !facts_only && !phys_timer_only {
+            if let Some(session) = interactive_session.as_deref_mut() {
+                while let Some(slot) =
+                    interactive::next_qualcomm_calibration(phys_source, &session.offered)
+                {
+                    session.mark_offered(slot);
+                    let question = interactive::Question::Sidecar {
+                        image: slot.id(),
+                        role: "recommended",
+                        reason: "calibration",
+                        skip_outcome: "default_phys",
+                    };
+                    match session.ask(&question)? {
+                        interactive::Answer::Skip => {
+                            eprintln!(
+                                "warning: skipped {}; the compiled default physical addresses \
+                                 remain in use",
+                                slot.file_name()
+                            );
+                        }
+                        interactive::Answer::Attach(path) => {
+                            return Ok(PassOutcome::Restart { slot, path });
+                        }
+                        other => {
+                            return Err(ExtractError::new(format!(
+                                "unexpected answer for {}: {other:?}",
+                                slot.file_name()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let mut anchor_edit = interactive::AnchorEdit::Keep;
+        let mut stride_value: Option<u64> = cli.stride;
+        if !facts_only && !phys_timer_only {
+            if let Some(session) = interactive_session.as_deref_mut() {
+                let anchor_plans = option_superset
+                    .routes
+                    .iter()
+                    .find(|route| route.verdict == "feasible" && route.anchor_capable)
+                    .and_then(|route| {
+                        option_superset.device_analysis.first().and_then(|derivation| {
+                            derivation
+                                .plans
+                                .iter()
+                                .find(|plans| plans.route == route.route)
+                        })
+                    });
+                if let Some(plans) = anchor_plans {
+                    match interactive::plan_decision(plans, &session.manufacturer) {
+                        interactive::PlanDecision::Auto { option } => {
+                            eprintln!("info: option: {} (auto)", option.label);
+                        }
+                        interactive::PlanDecision::Offer {
+                            options: choices,
+                            page_offered,
+                        } => {
+                            let question = interactive::Question::LockPlan {
+                                page_offered,
+                                options: choices.clone(),
+                            };
+                            match session.ask(&question)? {
+                                interactive::Answer::Pick(choice) if choice == "page" => {
+                                    let has_anchor =
+                                        document::anchor_image(&option_superset.document).is_some();
+                                    if has_anchor && plans.anchor_only.is_some() {
+                                        let question = lock_source_question(plans, &session.manufacturer);
+                                        match session.ask(&question)? {
+                                            interactive::Answer::Pick(choice)
+                                                if choice == "anchor" =>
+                                            {
+                                                eprintln!("info: lock source: anchor");
+                                            }
+                                            interactive::Answer::Pick(choice)
+                                                if choice == "page" =>
+                                            {
+                                                eprintln!(
+                                                    "info: lock source: page (lock anchor removed)"
+                                                );
+                                                anchor_edit = interactive::AnchorEdit::Strip;
+                                            }
+                                            other => {
+                                                return Err(ExtractError::new(format!(
+                                                    "unexpected lock source answer: {other:?}"
+                                                )));
+                                            }
+                                        }
+                                    } else {
+                                        eprintln!("info: option: page (no page-free)");
+                                    }
+                                }
+                                interactive::Answer::Pick(choice) => {
+                                    let Some(option) = choices.iter().find(|item| item.id == choice)
+                                    else {
+                                        return Err(ExtractError::new(format!(
+                                            "unknown lock plan choice: {choice}"
+                                        )));
+                                    };
+                                    let Some(anchor) = option.anchor.as_ref() else {
+                                        return Err(ExtractError::new(
+                                            "chosen lock plan has no anchor",
+                                        ));
+                                    };
+                                    eprintln!(
+                                        "info: option: {}{}",
+                                        option.label,
+                                        if option.conditioned { " (needs review)" } else { "" }
+                                    );
+                                    anchor_edit = interactive::AnchorEdit::Set {
+                                        image: anchor.image,
+                                        bytes: anchor.bytes,
+                                        stride: anchor.stride,
+                                        scratch: option.scratch,
+                                    };
+                                }
+                                other => {
+                                    return Err(ExtractError::new(format!(
+                                        "unexpected lock plan answer: {other:?}"
+                                    )));
+                                }
+                            }
+                        }
+                        interactive::PlanDecision::NoPageFree => {
+                            let has_anchor =
+                                document::anchor_image(&option_superset.document).is_some();
+                            if has_anchor {
+                                let question = lock_source_question(plans, &session.manufacturer);
+                                match session.ask(&question)? {
+                                    interactive::Answer::Pick(choice) if choice == "anchor" => {
+                                        eprintln!("info: lock source: anchor");
+                                    }
+                                    interactive::Answer::Pick(choice) if choice == "page" => {
+                                        eprintln!(
+                                            "info: lock source: page (lock anchor removed)"
+                                        );
+                                        anchor_edit = interactive::AnchorEdit::Strip;
+                                    }
+                                    other => {
+                                        return Err(ExtractError::new(format!(
+                                            "unexpected lock source answer: {other:?}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if stride_value.is_none() && !session.stride_decided {
+                    let pre_stride_node = generated_document_node(
+                        &option_superset,
+                        &inputs,
+                        cli,
+                        facts_only,
+                        phys_timer_only,
+                        timer_fragment.as_ref(),
+                        &anchor_edit,
+                        feasible_routes,
+                    );
+                    /* Only the running kernel's slabinfo describes this image:
+                     * a host's /proc/slabinfo is never a source for another
+                     * kernel's probe. */
+                    let same_kernel =
+                        running_kernel_release().as_deref() == Some(release_text);
+                    let root_measured = if same_kernel {
+                        probe::read_root_measured_stride()
+                    } else {
+                        None
+                    };
+                    if let Some(value) = root_measured {
+                        eprintln!(
+                            "info: stride: root-measured mm_struct stride = {value} bytes \
+                             (/proc/slabinfo)"
+                        );
+                    }
+                    let probe_info = pre_stride_node
+                        .as_ref()
+                        .and_then(|node| try_stride_probe(cli, node, release_text, root_measured));
+                    let pre_stride_document = render_generated_document(
+                        &option_superset,
+                        &inputs,
+                        cli,
+                        release_text,
+                        facts_only,
+                        phys_timer_only,
+                        timer_fragment.as_ref(),
+                        &anchor_edit,
+                        None,
+                        feasible_routes,
+                    );
+                    let question = interactive::Question::Stride {
+                        release: release_text.to_string(),
+                        min: interactive::STRIDE_MIN,
+                        max: interactive::STRIDE_MAX,
+                        document: pre_stride_document,
+                        root_measured,
+                        probe: probe_info,
+                    };
+                    match session.ask(&question)? {
+                        interactive::Answer::Skip => {
+                            session.stride_decided = true;
+                            eprintln!(
+                                "warning: skipped slab stride; kernel.heap.stride stays \
+                                 null, so the W1 profile will fail validation and no \
+                                 profile will be written"
+                            );
+                        }
+                        interactive::Answer::Value(value) => {
+                            session.stride_decided = true;
+                            session.stride = Some(value);
+                            stride_value = Some(value);
+                            eprintln!("info: stride: {value} written into kernel.heap.stride");
+                        }
+                        other => {
+                            return Err(ExtractError::new(format!(
+                                "unexpected stride answer: {other:?}"
+                            )));
+                        }
+                    }
+                } else if stride_value.is_none() {
+                    stride_value = session.stride;
+                }
+            }
+        }
+        if interactive_session.is_some() {
+            let final_node = final_document_node(
+                &option_superset,
+                &inputs,
+                cli,
+                facts_only,
+                phys_timer_only,
+                timer_fragment.as_ref(),
+                &anchor_edit,
+                stride_value,
+                feasible_routes,
+            );
+            let errors = validate::validate_document(
+                &final_node,
+                true,
+                soc_family,
+                cli.device.as_deref(),
+            );
+            if !errors.is_empty() {
+                return Err(ExtractError::new(format!(
+                    "generated profile failed validation:\n{}",
+                    errors
+                        .iter()
+                        .map(|error| format!("  {error}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )));
+            }
         }
         if cli.explain {
             let provenance = fact::Provenance {
@@ -2384,41 +2880,18 @@ fn run(cli: &Cli) -> Result<i32> {
             }
             eprint!("{}", table.render());
         }
-        let feasible_routes = option_superset
-            .routes
-            .iter()
-            .filter(|route| route.verdict == "feasible")
-            .count();
-        if facts_only || phys_timer_only {
-            /* Timer-only document: the native route is patched, or its physical
-             * pair is incomplete on a platform with no compiled default. */
-            report::render_conf_facts_only_with_timer(
-                &inputs,
-                cli.device.as_deref(),
-                timer_fragment.as_ref(),
-            )
-        } else if cli.route.is_none() && feasible_routes > 1 {
-            options::render_superset(&option_superset)
-            .map(|body| {
-                format!(
-                    "# GhostLock kernel profile: {release_text} (HOCON, self-contained, route superset).\n\
-                     # The app's route picker reads this document; a run still cuts one route.\n{body}"
-                )
-            })
-            .unwrap_or_else(|| {
-                report::render_conf_with_timer(
-                    &inputs,
-                    cli.device.as_deref(),
-                    timer_fragment.as_ref(),
-                )
-            })
-        } else {
-            report::render_conf_with_timer(
-                &inputs,
-                cli.device.as_deref(),
-                timer_fragment.as_ref(),
-            )
-        }
+        render_generated_document(
+            &option_superset,
+            &inputs,
+            cli,
+            release_text,
+            facts_only,
+            phys_timer_only,
+            timer_fragment.as_ref(),
+            &anchor_edit,
+            stride_value,
+            feasible_routes,
+        )
     } else {
         let report_value = report::build_report(
             release.as_deref(),
@@ -2452,7 +2925,7 @@ fn run(cli: &Cli) -> Result<i32> {
     if cli.format != "conf" && !remaining.is_empty() {
         eprintln!("missing: {}", remaining.join(", "));
     }
-    Ok(0)
+    Ok(PassOutcome::Exit(0))
 }
 
 /// The kernel command-line carriers for the boot-time parameters (the
@@ -2775,9 +3248,570 @@ fn effective_soc_family(
     }
 }
 
+/// Map an answered `--soc-family` choice to the extractor's static vocabulary.
+fn soc_family_static(value: &str) -> Result<&'static str> {
+    match value {
+        "qcom" => Ok("qcom"),
+        "mtk" => Ok("mtk"),
+        "google" => Ok("google"),
+        "xring" => Ok("xring"),
+        "unknown" => Ok("unknown"),
+        other => Err(ExtractError::new(format!(
+            "invalid SoC family choice: {other}"
+        ))),
+    }
+}
+
+/// Validate the slab stride against the profile schema's plausible range.
+fn validate_stride(value: u64, what: &str) -> Result<()> {
+    if !(interactive::STRIDE_MIN..=interactive::STRIDE_MAX).contains(&value) {
+        return Err(ExtractError::new(format!(
+            "{what} {value}: outside the plausible stride range ({}..{})",
+            interactive::STRIDE_MIN,
+            interactive::STRIDE_MAX
+        )));
+    }
+    Ok(())
+}
+
+fn lock_source_question(
+    plans: &options::RoutePlans,
+    manufacturer: &str,
+) -> interactive::Question {
+    let anchor_only = plans.anchor_only.as_ref();
+    interactive::Question::LockSource {
+        anchor_name: anchor_only.and_then(|plan| plan.anchor_name.clone()),
+        anchor: anchor_only
+            .and_then(|plan| plan.anchor.as_ref())
+            .map(|anchor| interactive::AnchorChoice {
+                image: anchor.image,
+                bytes: anchor.bytes,
+                stride: anchor.stride,
+            }),
+        anchor_grade: interactive::region_grade(
+            anchor_only.and_then(|plan| plan.anchor_name.as_deref()),
+            anchor_only.and_then(|plan| plan.scratch_source.as_deref()),
+            manufacturer,
+        ),
+    }
+}
+
+/// The generated profile document as a tree before the stride is written
+/// (mirrors [render_generated_document]'s non-facts paths). None for
+/// timer-only/facts-only documents, which never ask for a stride.
+#[allow(clippy::too_many_arguments)]
+fn generated_document_node(
+    option_superset: &options::Superset,
+    inputs: &report::ConfInputs<'_>,
+    cli: &Cli,
+    facts_only: bool,
+    phys_timer_only: bool,
+    timer_fragment: Option<&document::Node>,
+    anchor_edit: &interactive::AnchorEdit,
+    feasible_routes: usize,
+) -> Option<document::Node> {
+    if facts_only || phys_timer_only {
+        return None;
+    }
+    let set_plan = matches!(anchor_edit, interactive::AnchorEdit::Set { .. });
+    let superset_path = cli.route.is_none() && (feasible_routes > 1 || set_plan);
+    let apply_edit = |node: &mut document::Node| match anchor_edit {
+        interactive::AnchorEdit::Set {
+            image,
+            bytes,
+            stride: anchor_stride,
+            scratch,
+        } => document::set_anchor(node, Some((*image, *bytes, *anchor_stride, *scratch))),
+        interactive::AnchorEdit::Strip => document::set_anchor(node, None),
+        interactive::AnchorEdit::Keep => {}
+    };
+    let mut node = if superset_path {
+        option_superset.document.clone()
+    } else {
+        report::conf_document(inputs, cli.device.as_deref(), false, timer_fragment)
+    };
+    apply_edit(&mut node);
+    if matches!(node, document::Node::Null) {
+        node = report::conf_document(inputs, cli.device.as_deref(), false, timer_fragment);
+        apply_edit(&mut node);
+    }
+    Some(node)
+}
+
+/// The final v4 document tree the interactive CLI is about to write
+/// (anchor edit and stride included), for the validation gate.
+#[allow(clippy::too_many_arguments)]
+fn final_document_node(
+    option_superset: &options::Superset,
+    inputs: &report::ConfInputs<'_>,
+    cli: &Cli,
+    facts_only: bool,
+    phys_timer_only: bool,
+    timer_fragment: Option<&document::Node>,
+    anchor_edit: &interactive::AnchorEdit,
+    stride: Option<u64>,
+    feasible_routes: usize,
+) -> document::Node {
+    let mut node = if facts_only || phys_timer_only {
+        report::conf_document(inputs, cli.device.as_deref(), true, timer_fragment)
+    } else {
+        generated_document_node(
+            option_superset,
+            inputs,
+            cli,
+            facts_only,
+            phys_timer_only,
+            timer_fragment,
+            anchor_edit,
+            feasible_routes,
+        )
+        .unwrap_or_else(|| report::conf_document(inputs, cli.device.as_deref(), false, timer_fragment))
+    };
+    if let Some(value) = stride {
+        document::set_stride(&mut node, value);
+    }
+    node
+}
+
+fn running_kernel_release() -> Option<String> {
+    if let Ok(text) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        let release = text.trim();
+        if !release.is_empty() {
+            return Some(release.to_string());
+        }
+    }
+    /* Android restricts /proc/sys/kernel/osrelease for untrusted domains;
+     * `uname -r` is the same fact and readable by shell/app. */
+    for uname in ["/system/bin/uname", "uname"] {
+        let Ok(output) = std::process::Command::new(uname).arg("-r").output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let release = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !release.is_empty() {
+            return Some(release);
+        }
+    }
+    None
+}
+
+fn probe_binary_path(cli: &Cli) -> std::result::Result<Option<PathBuf>, String> {
+    if let Some(path) = &cli.probe_binary {
+        if path.is_file() {
+            return Ok(Some(path.clone()));
+        }
+        return Err(format!("--probe-binary {} is not a file", path.display()));
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    let Some(dir) = exe.parent() else {
+        return Ok(None);
+    };
+    for name in ["libghostlock.so", "ghostlock"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// Run the native KernelSnitch stride probe for a generated W1 document when
+/// the probe binary is available and the document targets the running kernel.
+/// Any failure logs a warning and returns None so the manual stride question
+/// remains the fallback.
+fn try_stride_probe(
+    cli: &Cli,
+    node: &document::Node,
+    release_text: &str,
+    confirmed_stride: Option<u32>,
+) -> Option<probe::StrideQuestionProbe> {
+    let transport_document = match transport::transport_json(node, cli.device.as_deref()) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("warning: stride: cannot render the probe document: {err}");
+            return None;
+        }
+    };
+    let running = running_kernel_release();
+    if running.as_deref() != Some(release_text) {
+        eprintln!(
+            "info: stride: KernelSnitch probe skipped (image release {release_text}; \
+             running kernel {})",
+            running.as_deref().unwrap_or("unknown")
+        );
+        return None;
+    }
+    let binary = match probe_binary_path(cli) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            eprintln!(
+                "info: stride: libghostlock.so not found next to the extractor; \
+                 enter the stride manually"
+            );
+            return None;
+        }
+        Err(reason) => {
+            eprintln!("warning: stride: {reason}; enter the stride manually");
+            return None;
+        }
+    };
+    eprintln!(
+        "info: stride: running KernelSnitch probe via {}",
+        binary.display()
+    );
+    let mut log_line = |line: &str| eprintln!("{line}");
+    let run = match probe::run_native_probe(
+        &binary,
+        &transport_document,
+        Duration::from_secs(900),
+        &mut log_line,
+    ) {
+        Ok(run) => run,
+        Err(err) => {
+            eprintln!(
+                "warning: stride: KernelSnitch probe failed to start: {err}; \
+                 enter the stride manually"
+            );
+            return None;
+        }
+    };
+    if run.timed_out {
+        eprintln!("warning: stride: KernelSnitch probe timed out; enter the stride manually");
+        return None;
+    }
+    if run.exit != Some(0) {
+        eprintln!(
+            "warning: stride: KernelSnitch probe exited {:?}; enter the stride manually",
+            run.exit
+        );
+        return None;
+    }
+    let Some(parsed) = probe::parse_probe_output(&run.lines) else {
+        eprintln!(
+            "warning: stride: KernelSnitch probe produced no candidate table; \
+             enter the stride manually"
+        );
+        return None;
+    };
+    let question_probe = probe::StrideQuestionProbe::from_probe(&parsed, confirmed_stride);
+    eprintln!(
+        "info: stride: KernelSnitch candidates={} samples={} gcd=0x{:x} recommended={}",
+        question_probe.candidates.len(),
+        question_probe.samples,
+        question_probe.gcd,
+        question_probe
+            .recommended
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+    Some(question_probe)
+}
+
+/// Render the generated profile document, applying the interactive lock-plan
+/// edit and stride. With no edits this is byte-identical to the one-shot
+/// rendering paths.
+#[allow(clippy::too_many_arguments)]
+fn render_generated_document(
+    option_superset: &options::Superset,
+    inputs: &report::ConfInputs<'_>,
+    cli: &Cli,
+    release_text: &str,
+    facts_only: bool,
+    phys_timer_only: bool,
+    timer_fragment: Option<&document::Node>,
+    anchor_edit: &interactive::AnchorEdit,
+    stride: Option<u64>,
+    feasible_routes: usize,
+) -> String {
+    if facts_only || phys_timer_only {
+        return report::render_conf_facts_only_with_timer_edit(
+            inputs,
+            cli.device.as_deref(),
+            timer_fragment,
+            |node| {
+                if let Some(value) = stride {
+                    document::set_stride(node, value);
+                }
+            },
+        );
+    }
+    let set_plan = matches!(anchor_edit, interactive::AnchorEdit::Set { .. });
+    let superset_path = cli.route.is_none() && (feasible_routes > 1 || set_plan);
+    let apply_edit = |node: &mut document::Node| match anchor_edit {
+        interactive::AnchorEdit::Set {
+            image,
+            bytes,
+            stride: anchor_stride,
+            scratch,
+        } => document::set_anchor(node, Some((*image, *bytes, *anchor_stride, *scratch))),
+        interactive::AnchorEdit::Strip => document::set_anchor(node, None),
+        interactive::AnchorEdit::Keep => {}
+    };
+    if superset_path {
+        let mut node = option_superset.document.clone();
+        apply_edit(&mut node);
+        if let Some(value) = stride {
+            document::set_stride(&mut node, value);
+        }
+        if !matches!(node, document::Node::Null) {
+            return format!(
+                "# GhostLock kernel profile: {release_text} (HOCON, self-contained, route superset).\n# The app's route picker reads this document; a run still cuts one route.\n{}",
+                document::render_hocon(&node)
+            );
+        }
+        return report::render_conf_with_timer_edit(
+            inputs,
+            cli.device.as_deref(),
+            timer_fragment,
+            |node| {
+                apply_edit(node);
+                if let Some(value) = stride {
+                    document::set_stride(node, value);
+                }
+            },
+        );
+    }
+    report::render_conf_with_timer_edit(
+        inputs,
+        cli.device.as_deref(),
+        timer_fragment,
+        |node| {
+            apply_edit(node);
+            if let Some(value) = stride {
+                document::set_stride(node, value);
+            }
+        },
+    )
+}
+
+/// One Android system property via `getprop`, when the binary is present.
+fn getprop(key: &str) -> Option<String> {
+    let output = std::process::Command::new("getprop").arg(key).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn soc_tokens(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn tokens_start_with_any(tokens: &[String], prefixes: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|token| prefixes.iter().any(|prefix| token.starts_with(prefix)))
+}
+
+/// The same SoC-family classification the app and native use (Google, MediaTek,
+/// Xring, Qualcomm for explicit vendor or model/platform prefixes, else
+/// unknown).
+fn classify_soc_family(combined: &str) -> &'static str {
+    let lower = combined.to_ascii_lowercase();
+    let tokens = soc_tokens(combined);
+    if tokens_start_with_any(&tokens, &["google", "tensor", "gs", "zuma"]) {
+        "google"
+    } else if lower.contains("mediatek")
+        || lower.contains("mtk")
+        || lower.starts_with("mt")
+        || lower.contains("dimensity")
+        || lower.contains("helio")
+        || tokens_start_with_any(&tokens, &["mt"])
+    {
+        "mtk"
+    } else if tokens_start_with_any(&tokens, &["xring", "o1"]) {
+        "xring"
+    } else if tokens_start_with_any(
+        &tokens,
+        &["qualcomm", "qcom", "qti", "snapdragon", "sm", "sdm", "msm", "qcs"],
+    ) {
+        "qcom"
+    } else {
+        "unknown"
+    }
+}
+
+/// Detect the SoC family from Android properties in the interactive session
+/// when `--soc-family` was not given.
+fn detect_soc_family_props() -> Option<String> {
+    let manufacturer = getprop("ro.soc.manufacturer");
+    let model = getprop("ro.soc.model");
+    let platform = getprop("ro.board.platform");
+    if manufacturer.is_none() && model.is_none() && platform.is_none() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for value in [manufacturer, model].into_iter().flatten() {
+        let lower = value.to_ascii_lowercase();
+        if !lower.contains("unknown") && !lower.contains("null") {
+            parts.push(value);
+        }
+    }
+    if let Some(platform) = platform {
+        parts.push(platform);
+    }
+    Some(classify_soc_family(&parts.join(" ")).to_string())
+}
+
+/// Detect the device codename from Android properties in the interactive
+/// session when `--device` was not given, with the app's generic-name filter.
+fn detect_device_key_props() -> Option<String> {
+    const GENERIC: &[&str] = &[
+        "missi", "generic", "mainline", "unknown", "mivendor", "mgvi_", "ossi", "qssi", "alps",
+    ];
+    for key in [
+        "ro.product.device",
+        "ro.product.vendor.device",
+        "ro.product.bootimage.device",
+    ] {
+        let Some(value) = getprop(key) else { continue };
+        let name = value.trim().to_ascii_lowercase();
+        if name.is_empty() || GENERIC.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        return Some(value.trim().to_string());
+    }
+    None
+}
+
+/// Drive the interactive session: prepare the payload inputs once, then run
+/// generation passes until one completes, answering prompts through the
+/// selected frontend. An attached sidecar restarts the pass with the new input.
+fn run_interactive(cli: &mut Cli) -> Result<i32> {
+    let protocol_json = cli.interactive_protocol == "json";
+    let android_locale = getprop("persist.sys.locale")
+        .or_else(|| getprop("ro.product.locale"));
+    let lang = interactive::Lang::resolve(&cli.lang, android_locale.as_deref())?;
+    if protocol_json && cli.out.is_none() {
+        return Err(ExtractError::new(
+            "--interactive-protocol json requires --out",
+        ));
+    }
+    if protocol_json && (cli.analysis || cli.anchor_scan) {
+        return Err(ExtractError::new(
+            "--interactive-protocol json cannot be combined with --analysis or --anchor-scan",
+        ));
+    }
+    if let Some(value) = cli.stride {
+        validate_stride(value, "--stride")?;
+    }
+    if !cli.anchor {
+        cli.anchor = true;
+        eprintln!("info: interactive: --anchor enabled for profile generation");
+    }
+    if cli.soc_family.is_none() {
+        if let Some(family) = detect_soc_family_props() {
+            eprintln!("info: interactive: soc_family={family} (getprop)");
+            cli.soc_family = Some(family);
+        }
+    }
+    if cli.device.is_none() {
+        if let Some(device) = detect_device_key_props() {
+            eprintln!("info: interactive: device={device} (getprop)");
+            cli.device = Some(device);
+        }
+    }
+    let frontend: Box<dyn interactive::Frontend> = if protocol_json {
+        Box::new(interactive::JsonFrontend::new())
+    } else {
+        Box::new(interactive::TerminalFrontend::new(lang))
+    };
+    let offered = interactive::Offered {
+        vendor_boot: cli.vendor_boot.is_some(),
+        dtbo: cli.dtbo.is_some(),
+        xbl_config: cli.xbl_config.is_some(),
+        uefi: cli.uefi.is_some(),
+    };
+    let mut session = interactive::Interactive::new(frontend, offered, cli.stride);
+    session.manufacturer = getprop("ro.product.manufacturer").unwrap_or_default();
+    if !protocol_json && cli.out.is_none() {
+        if let Some(path) = interactive::prompt_output_path(lang)? {
+            cli.out = Some(path);
+        }
+    }
+    if cli.device.is_none() {
+        let question = interactive::Question::Device;
+        match session.ask(&question)? {
+            interactive::Answer::Skip => {
+                eprintln!(
+                    "info: interactive: no device codename; writing a device-less document"
+                );
+            }
+            interactive::Answer::Text(name) => {
+                eprintln!("info: interactive: device={name}");
+                cli.device = Some(name);
+            }
+            other => {
+                return Err(ExtractError::new(format!(
+                    "unexpected device answer: {other:?}"
+                )));
+            }
+        }
+    }
+    let mut sources = prepare_inputs(cli)?;
+    session.offered.vendor_boot |= sources.vendor_boot.is_some();
+    session.offered.dtbo |= sources.dtbo.is_some();
+    session.offered.xbl_config |= sources.xbl_config.is_some();
+    session.offered.uefi |= sources.uefi.is_some();
+    let outcome = loop {
+        match run_pass(cli, &sources, Some(&mut session)) {
+            Ok(PassOutcome::Exit(code)) => break Ok(code),
+            Ok(PassOutcome::Restart { slot, path }) => {
+                match slot {
+                    interactive::SidecarSlot::VendorBoot => sources.vendor_boot = Some(path.clone()),
+                    interactive::SidecarSlot::Dtbo => sources.dtbo = Some(path.clone()),
+                    interactive::SidecarSlot::XblConfig => {
+                        sources.xbl_config = Some(path.clone())
+                    }
+                    interactive::SidecarSlot::Uefi => sources.uefi = Some(path.clone()),
+                }
+                eprintln!(
+                    "info: interactive: attached {} from {}",
+                    slot.file_name(),
+                    path.display()
+                );
+            }
+            Err(err) => break Err(err),
+        }
+    };
+    if protocol_json {
+        let (exit, error) = match &outcome {
+            Ok(code) => (*code, None),
+            Err(err) => (err.exit_code(), Some(err.to_string())),
+        };
+        let frame = serde_json::json!({
+            "type": "result",
+            "exit": exit,
+            "document_path": cli.out.as_ref().map(|path| path.display().to_string()),
+            "error": error,
+        });
+        println!("{frame}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    outcome
+}
+
 fn main() {
-    let cli = Cli::parse();
-    match run(&cli) {
+    let mut cli = Cli::parse();
+    if cli.interactive && cli.format != "conf" {
+        eprintln!("error: --interactive requires --format conf");
+        std::process::exit(2);
+    }
+    let outcome = if cli.interactive {
+        run_interactive(&mut cli)
+    } else {
+        run(&cli)
+    };
+    match outcome {
         Ok(code) => std::process::exit(code),
         Err(err) => {
             eprintln!("error: {err}");
@@ -2787,14 +3821,7 @@ fn main() {
             // 4 missing required offsets,
             // 5 kallsyms recovery failure,
             // 6 primitive already fixed.
-            let code = match &err {
-                ExtractError::Infeasible { .. } => 3,
-                ExtractError::Unsupported(_) => 4,
-                ExtractError::AlreadyFixed(_) => 6,
-                ExtractError::Kallsyms(_) => 5,
-                ExtractError::Message(_) => 2,
-            };
-            std::process::exit(code);
+            std::process::exit(err.exit_code());
         }
     }
 }

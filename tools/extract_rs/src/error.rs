@@ -61,6 +61,19 @@ impl ExtractError {
     }
 }
 
+impl ExtractError {
+    /// Process exit code for this error class.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            ExtractError::Infeasible { .. } => 3,
+            ExtractError::Unsupported(_) => 4,
+            ExtractError::AlreadyFixed(_) => 6,
+            ExtractError::Kallsyms(_) => 5,
+            ExtractError::Message(_) => 2,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, ExtractError>;
 
 impl From<std::io::Error> for ExtractError {

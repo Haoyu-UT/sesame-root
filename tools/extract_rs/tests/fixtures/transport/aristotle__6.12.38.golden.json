@@ -1,0 +1,204 @@
+{
+  "devices": {
+    "aristotle": {
+      "phys": {
+        "load": "0x40000000",
+        "offset": "0x40000000"
+      }
+    }
+  },
+  "ghostlock": {
+    "anchor": {
+      "bytes": 4096,
+      "image": "0x266fa38",
+      "scratch": "0x266fc00",
+      "stride": 32
+    },
+    "carrier": null,
+    "execution": {
+      "consumer": {
+        "burst_calls": 1,
+        "max_calls": 1
+      },
+      "handoff": {
+        "enforce_poll_attempts": 200,
+        "enforce_poll_interval_ms": 100,
+        "module_poll_attempts": 30,
+        "module_poll_interval_ms": 100,
+        "pre_dispatch_settle_ms": 2000
+      },
+      "heap": {
+        "kernelsnitch_timeout_ms": 60000,
+        "prepare_max_attempts": 4,
+        "prepare_timeout_ms": 240000
+      },
+      "race": {
+        "route_done_timeout_ms": 300000,
+        "route_wait_ms": 1000,
+        "setup_settle_us": 50000,
+        "state_poll_interval_us": 1000
+      },
+      "recommended_cpus": {
+        "consumer": 1,
+        "main": 0
+      },
+      "routes": {
+        "select_stack": {
+          "enter_delay_us": 50000,
+          "timeout_us": 200000
+        },
+        "tcp_zerocopy": {
+          "arm_sequence": 16,
+          "attempts": 2000,
+          "post_receive_hold_iterations": 20000
+        }
+      },
+      "stages": {
+        "w1_attempts": 15,
+        "w1_scratch_repair_attempts": 3,
+        "w1_settle_us": 100000,
+        "w2_attempts": 15,
+        "w2_settle_us": 100000,
+        "w3_attempts": 6,
+        "w3_chain_rounds": 3,
+        "w3_settle_us": 50000
+      }
+    },
+    "module": null,
+    "syscall": "select_stack",
+    "syscalls": {
+      "multicast_waiter": null,
+      "select_stack": {
+        "compat": null,
+        "native": {
+          "waiter_shift": 0
+        }
+      },
+      "sigreturn": null,
+      "tcp_zerocopy": null
+    }
+  },
+  "kernel": {
+    "dirtyfrag": "feasible",
+    "heap": {
+      "collisions": 4,
+      "stride": null
+    },
+    "image_base": "0xffffffc080000000",
+    "kdp": false,
+    "struct": {
+      "cred": {
+        "caps": {
+          "count": 5,
+          "mask": "0xffffffffffffffff",
+          "offset": 48
+        },
+        "copy_size": 136,
+        "refs": {
+          "group_info": {
+            "image": null,
+            "offset": 160
+          },
+          "ucounts": {
+            "image": null,
+            "offset": 152
+          },
+          "user": {
+            "image": null,
+            "offset": 136
+          },
+          "user_ns": {
+            "image": null,
+            "offset": 144
+          }
+        },
+        "security": 128,
+        "security_sid": 4,
+        "uid": 8,
+        "usage": {
+          "offset": null,
+          "size": 8,
+          "value": 1
+        }
+      },
+      "rt_mutex": {
+        "size": 32
+      },
+      "selinux_state": {
+        "enforcing": 0,
+        "initialized": 1
+      },
+      "task": {
+        "atomic_flags": 1736,
+        "comm": 2320,
+        "cred": 2304,
+        "normal_prio": 156,
+        "pi_blocked_on": 2584,
+        "pi_lock": 2540,
+        "pi_top_task": 2576,
+        "pi_waiters": 2560,
+        "pid": 1800,
+        "prio": 148,
+        "real_cred": 2296,
+        "sched_task_group": 1056,
+        "seccomp": 2504,
+        "tasks": 1592,
+        "tgid": 1804
+      },
+      "waiter": {
+        "lock": 88,
+        "pi_tree": 40,
+        "shape": "node",
+        "task": 80,
+        "wake_state": 96
+      }
+    },
+    "symbols": {
+      "boot_id": "0x2699868",
+      "empty_zero_page": "0x2624000",
+      "init_cred": "0x2412c70",
+      "init_groups": "0x2412c68",
+      "init_task": "0x23fcf00",
+      "init_ucounts": "0x2413138",
+      "init_user_ns": "0x2411528",
+      "loggers_0_1": "0x23f20e0",
+      "nf_logger": "0x23f2198",
+      "panic_on_warn": "0x23eafe0",
+      "root_task_group": "0x262c580",
+      "root_user": "0x24117a0",
+      "security_hook_heads": "0x0",
+      "selinux_blob_sizes": "0x18424e8",
+      "selinux_state": "0x26784c8",
+      "sig_enforce": null
+    }
+  },
+  "mode": null,
+  "release": "6.12.38-android16-5-g3c4da6410bcb-ab13872285-4k",
+  "safe_mode": false,
+  "schema_version": 4,
+  "timer": {
+    "cred": {
+      "alloc_size": 192,
+      "request_size": 184
+    },
+    "match_bits": 21,
+    "node_offset": 120,
+    "object_size": 256,
+    "sites": {
+      "task_alloc": {
+        "low_bits": "0xd1598"
+      },
+      "timer": {
+        "offset": "0x1e1dac"
+      }
+    },
+    "task_alloc_size": 5696,
+    "trace": {
+      "gfp": {
+        "offset": 24,
+        "size": 8
+      }
+    },
+    "trigger": "killable"
+  }
+}

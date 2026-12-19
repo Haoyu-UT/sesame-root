@@ -730,3 +730,139 @@ fn render_entry(out: &mut String, key: &str, value: &Node, indent: usize) {
         }
     }
 }
+
+/// The image offset of the document's shared lock anchor (`ghostlock.anchor.image`),
+/// or `None` when the document carries no anchor (page mode / facts-only).
+pub fn anchor_image(node: &Node) -> Option<u64> {
+    let Node::Obj(entries) = node else {
+        return None;
+    };
+    let (_, ghostlock) = entries.iter().find(|(key, _)| key == "ghostlock")?;
+    let Node::Obj(ghostlock) = ghostlock else {
+        return None;
+    };
+    let (_, anchor) = ghostlock.iter().find(|(key, _)| key == "anchor")?;
+    let Node::Obj(anchor) = anchor else {
+        return None;
+    };
+    let (_, image) = anchor.iter().find(|(key, _)| key == "image")?;
+    match image {
+        Node::Str(text) => text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
+        Node::Int(value) => Some(*value as u64),
+        _ => None,
+    }
+}
+
+/// Replace the document's shared lock anchor. `None` strips it (page mode,
+/// `ghostlock.anchor = null`); `Some` writes the extractor's anchor shape
+/// (`image`/`scratch` as hex strings, `bytes`/`stride` as numbers).
+pub fn set_anchor(node: &mut Node, anchor: Option<(u64, u64, u64, Option<u64>)>) {
+    let Node::Obj(entries) = node else {
+        return;
+    };
+    let Some((_, ghostlock)) = entries.iter_mut().find(|(key, _)| key == "ghostlock") else {
+        return;
+    };
+    let Node::Obj(ghostlock) = ghostlock else {
+        return;
+    };
+    let value = match anchor {
+        Some((image, bytes, stride, scratch)) => obj(vec![
+            ("image", hex(image)),
+            ("bytes", Node::Int(bytes as i64)),
+            ("stride", Node::Int(stride as i64)),
+            ("scratch", hex_or_null(scratch)),
+        ]),
+        None => Node::Null,
+    };
+    match ghostlock.iter_mut().find(|(key, _)| key == "anchor") {
+        Some((_, slot)) => *slot = value,
+        None => ghostlock.push(("anchor".to_string(), value)),
+    }
+}
+
+/// Write the measured slab stride into `kernel.heap.stride`.
+pub fn set_stride(node: &mut Node, stride: u64) {
+    let Node::Obj(entries) = node else {
+        return;
+    };
+    let Some((_, kernel)) = entries.iter_mut().find(|(key, _)| key == "kernel") else {
+        return;
+    };
+    let Node::Obj(kernel) = kernel else {
+        return;
+    };
+    match kernel.iter_mut().find(|(key, _)| key == "heap") {
+        Some((_, Node::Obj(heap))) => match heap.iter_mut().find(|(key, _)| key == "stride") {
+            Some((_, value)) => *value = Node::Int(stride as i64),
+            None => heap.insert(0, ("stride".to_string(), Node::Int(stride as i64))),
+        },
+        Some((_, slot)) => {
+            *slot = obj(vec![
+                ("stride", Node::Int(stride as i64)),
+                ("collisions", Node::Null),
+            ])
+        }
+        None => kernel.push((
+            "heap".to_string(),
+            obj(vec![
+                ("stride", Node::Int(stride as i64)),
+                ("collisions", Node::Null),
+            ]),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    fn sample() -> Node {
+        obj(vec![
+            (
+                "kernel",
+                obj(vec![(
+                    "heap",
+                    obj(vec![("stride", Node::Null), ("collisions", Node::Int(8))]),
+                )]),
+            ),
+            (
+                "ghostlock",
+                obj(vec![("anchor", Node::Null), ("syscall", Node::Str("select_stack".into()))]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn set_anchor_writes_the_profile_shape_and_reads_it_back() {
+        let mut node = sample();
+        assert_eq!(anchor_image(&node), None);
+        set_anchor(&mut node, Some((0x12_3450, 0x1000, 0x40, Some(0xabc0))));
+        assert_eq!(anchor_image(&node), Some(0x12_3450));
+        let hocon = render_hocon(&node);
+        assert!(hocon.contains("anchor {\n    image = \"0x123450\"\n    bytes = 4096\n    stride = 64\n    scratch = \"0xabc0\"\n  }"));
+        set_anchor(&mut node, None);
+        assert_eq!(anchor_image(&node), None);
+        assert!(render_hocon(&node).contains("anchor = null"));
+    }
+
+    #[test]
+    fn set_anchor_keeps_a_null_scratch() {
+        let mut node = sample();
+        set_anchor(&mut node, Some((0x1000, 0x40, 0x40, None)));
+        assert_eq!(anchor_image(&node), Some(0x1000));
+        assert!(render_hocon(&node).contains("scratch = null"));
+    }
+
+    #[test]
+    fn set_stride_replaces_the_null_and_keeps_collisions() {
+        let mut node = sample();
+        set_stride(&mut node, 960);
+        let hocon = render_hocon(&node);
+        assert!(hocon.contains("stride = 960"));
+        assert!(hocon.contains("collisions = 8"));
+    }
+}

@@ -569,11 +569,39 @@ pub fn conf_document(
     built
 }
 
+pub fn render_conf_with_timer_edit<F: FnOnce(&mut document::Node)>(
+    input: &ConfInputs<'_>,
+    device: Option<&str>,
+    timer: Option<&document::Node>,
+    edit: F,
+) -> String {
+    render_conf_mode_edit(input, device, false, timer, edit)
+}
+
+pub fn render_conf_facts_only_with_timer_edit<F: FnOnce(&mut document::Node)>(
+    input: &ConfInputs<'_>,
+    device: Option<&str>,
+    timer: Option<&document::Node>,
+    edit: F,
+) -> String {
+    render_conf_mode_edit(input, device, true, timer, edit)
+}
+
 fn render_conf_mode(
     input: &ConfInputs<'_>,
     device: Option<&str>,
     facts_only: bool,
     timer: Option<&document::Node>,
+) -> String {
+    render_conf_mode_edit(input, device, facts_only, timer, |_| {})
+}
+
+fn render_conf_mode_edit<F: FnOnce(&mut document::Node)>(
+    input: &ConfInputs<'_>,
+    device: Option<&str>,
+    facts_only: bool,
+    timer: Option<&document::Node>,
+    edit: F,
 ) -> String {
     let release = input.release;
     let device_label = device.unwrap_or("<device>");
@@ -633,7 +661,8 @@ fn render_conf_mode(
         fact_sources.insert(0, format!("device={name}"));
     }
 
-    let built = conf_document(input, device, facts_only, timer);
+    let mut built = conf_document(input, device, facts_only, timer);
+    edit(&mut built);
     format!(
         "# GhostLock kernel profile: {release} (HOCON, self-contained).\n# fact_sources: {}\n{}",
         fact_sources.join("; "),

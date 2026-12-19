@@ -1,0 +1,1434 @@
+//! The v4 profile validation gate (port of Kotlin `ProfileResolver.validateMerged`),
+//! plus the platform physical-pair rule the app applies at import
+//! (`physPairErrors`). The interactive CLI runs this on the generated document
+//! before writing it, so a hollow or inconsistent profile is refused here as it
+//! would be refused by the app's import gate.
+
+use crate::document::Node;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationError {
+    pub path: String,
+    pub message: String,
+}
+
+impl ValidationError {
+    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+const TOP_KEYS: &[&str] = &["schema_version", "release", "devices", "kernel", "ghostlock", "timer"];
+const SYSCALLS: &[&str] = &["select_stack", "sigreturn", "multicast_waiter", "tcp_zerocopy"];
+const CARRIERS: &[&str] = &["native", "compat"];
+const SYMBOL_KEYS: &[&str] = &[
+    "init_task", "init_cred", "root_task_group", "empty_zero_page",
+    "selinux_state", "selinux_blob_sizes", "security_hook_heads", "nf_logger",
+    "loggers_0_1", "boot_id", "panic_on_warn", "root_user", "init_user_ns",
+    "init_ucounts", "init_groups", "sig_enforce",
+];
+const STRUCT_KEYS: &[&str] = &["task", "cred", "waiter", "rt_mutex", "selinux_state"];
+const TASK_KEYS: &[&str] = &[
+    "prio", "normal_prio", "sched_task_group", "pi_lock", "pi_waiters",
+    "pi_top_task", "pi_blocked_on", "pid", "tgid", "atomic_flags", "real_cred",
+    "cred", "comm", "tasks", "seccomp",
+];
+const CRED_KEYS: &[&str] = &[
+    "copy_size", "usage", "uid", "security", "security_sid", "caps", "refs",
+];
+const OPTIONAL_CRED_KEYS: &[&str] = &["security_blob"];
+const USAGE_KEYS: &[&str] = &["offset", "size", "value"];
+const CAPS_KEYS: &[&str] = &["offset", "count", "mask"];
+const REF_NAMES: &[&str] = &["user", "user_ns", "ucounts", "group_info"];
+const REF_KEYS: &[&str] = &["offset", "image"];
+const WAITER_KEYS: &[&str] = &["shape", "pi_tree", "task", "lock", "wake_state"];
+const ANCHOR_KEYS: &[&str] = &["image", "bytes", "stride", "scratch"];
+const GHOSTLOCK_KEYS: &[&str] = &[
+    "syscall", "carrier", "anchor", "syscalls", "module", "execution",
+];
+const OPTIONAL_GHOSTLOCK_KEYS: &[&str] = &["umh"];
+const MODULE_KEYS: &[&str] = &["asset", "sha256", "crcs", "vendor_files"];
+const TIMER_KEYS: &[&str] = &[
+    "trigger", "match_bits", "sites", "object_size", "task_alloc_size",
+    "node_offset", "cred", "trace",
+];
+const TIMER_SITES_KEYS: &[&str] = &["timer", "task_alloc"];
+const TIMER_SITE_KEYS: &[&str] = &["offset"];
+const TASK_ALLOC_SITE_KEYS: &[&str] = &["low_bits"];
+const TIMER_CRED_KEYS: &[&str] = &["request_size", "alloc_size"];
+const TRACE_KEYS: &[&str] = &["gfp"];
+const GFP_KEYS: &[&str] = &["offset", "size"];
+const EXEC_KEYS: &[&str] = &[
+    "recommended_cpus", "heap", "race", "stages", "handoff", "consumer", "routes",
+];
+const EXEC_CPUS_KEYS: &[&str] = &["main", "consumer"];
+const EXEC_HEAP_KEYS: &[&str] = &[
+    "prepare_max_attempts", "prepare_timeout_ms", "kernelsnitch_timeout_ms",
+];
+const EXEC_RACE_KEYS: &[&str] = &[
+    "route_wait_ms", "route_done_timeout_ms", "setup_settle_us",
+    "state_poll_interval_us",
+];
+const EXEC_STAGES_KEYS: &[&str] = &[
+    "w1_attempts", "w1_settle_us", "w1_scratch_repair_attempts", "w2_attempts",
+    "w2_settle_us", "w3_chain_rounds", "w3_attempts", "w3_settle_us",
+];
+const EXEC_HANDOFF_KEYS: &[&str] = &[
+    "pre_dispatch_settle_ms", "module_poll_attempts", "module_poll_interval_ms",
+    "enforce_poll_attempts", "enforce_poll_interval_ms",
+];
+const EXEC_CONSUMER_KEYS: &[&str] = &["max_calls", "burst_calls"];
+const EXEC_SELECT_KEYS: &[&str] = &["enter_delay_us", "timeout_us"];
+const EXEC_TCP_KEYS: &[&str] = &[
+    "attempts", "arm_sequence", "post_receive_hold_iterations",
+];
+const SIG_WAITER_OFF_KEYS: &[&str] = &["plain", "sve"];
+
+fn members(node: &Node) -> Option<&Vec<(String, Node)>> {
+    match node {
+        Node::Obj(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+fn member<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+    members(node)?
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+
+fn contains(node: &Node, key: &str) -> bool {
+    members(node).is_some_and(|entries| entries.iter().any(|(name, _)| name == key))
+}
+
+fn number(node: Option<&Node>) -> Option<i64> {
+    match node? {
+        Node::Int(value) => Some(*value),
+        Node::Str(text) => {
+            let text = text.trim();
+            if let Some(hex) = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+            {
+                i64::from_str_radix(hex, 16).ok()
+            } else {
+                text.parse::<i64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unsigned(node: Option<&Node>) -> Option<u64> {
+    match node? {
+        Node::Int(value) => Some(*value as u64),
+        Node::Str(text) => {
+            let text = text.trim();
+            if let Some(hex) = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                text.parse::<u64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_null(node: Option<&Node>) -> bool {
+    matches!(node, None | Some(Node::Null))
+}
+
+fn block<'a>(
+    parent: &'a Node,
+    key: &str,
+    path: &str,
+    errors: &mut Vec<ValidationError>,
+) -> Option<&'a Node> {
+    match member(parent, key) {
+        None => {
+            errors.push(ValidationError::new(path, "missing required key"));
+            None
+        }
+        Some(Node::Null) => None,
+        Some(value @ Node::Obj(_)) => Some(value),
+        Some(_) => {
+            errors.push(ValidationError::new(path, "not an object"));
+            None
+        }
+    }
+}
+
+fn check_keys(node: &Node, known: &[&str], path: &str, errors: &mut Vec<ValidationError>) {
+    if let Some(entries) = members(node) {
+        for (key, _) in entries {
+            if !known.contains(&key.as_str()) {
+                errors.push(ValidationError::new(format!("{path}.{key}"), "unknown key"));
+            }
+        }
+    }
+}
+
+fn numbers(
+    node: &Node,
+    keys: &[&str],
+    path: &str,
+    errors: &mut Vec<ValidationError>,
+    required: bool,
+) {
+    for key in keys {
+        if !contains(node, key) {
+            if required {
+                errors.push(ValidationError::new(format!("{path}.{key}"), "missing"));
+            }
+            continue;
+        }
+        let value = member(node, key);
+        if is_null(value) {
+            continue;
+        }
+        if number(value).is_none() {
+            errors.push(ValidationError::new(format!("{path}.{key}"), "not a number"));
+        }
+    }
+}
+
+fn validate_top(document: &Node, errors: &mut Vec<ValidationError>) {
+    if let Some(entries) = members(document) {
+        for (key, _) in entries {
+            if !TOP_KEYS.contains(&key.as_str()) {
+                errors.push(ValidationError::new(key.clone(), "unknown top-level key"));
+            }
+        }
+        for key in TOP_KEYS {
+            if !contains(document, key) {
+                errors.push(ValidationError::new(*key, "missing required key"));
+            }
+        }
+    }
+    if !matches!(member(document, "schema_version"), Some(Node::Int(4))) {
+        let value = match member(document, "schema_version") {
+            Some(Node::Int(value)) => value.to_string(),
+            _ => "absent".to_string(),
+        };
+        errors.push(ValidationError::new(
+            "schema_version",
+            format!("unsupported profile schema {value}; this build reads schema 4"),
+        ));
+    }
+    match member(document, "release") {
+        Some(Node::Str(release)) if !release.trim().is_empty() => {}
+        _ => errors.push(ValidationError::new("release", "missing or empty")),
+    }
+}
+
+fn validate_devices(document: &Node, errors: &mut Vec<ValidationError>) {
+    let Some(value) = member(document, "devices") else {
+        return;
+    };
+    if matches!(value, Node::Null) {
+        return;
+    }
+    let Some(entries) = members(value) else {
+        errors.push(ValidationError::new("devices", "not an object"));
+        return;
+    };
+    for (name, entry) in entries {
+        if !matches!(entry, Node::Obj(_)) {
+            errors.push(ValidationError::new(format!("devices.{name}"), "not an object"));
+            continue;
+        }
+        check_keys(
+            entry,
+            &["phys", "umh_carrier_nodes"],
+            &format!("devices.{name}"),
+            errors,
+        );
+        if let Some(phys) = member(entry, "phys") {
+            if !matches!(phys, Node::Null) {
+                if !matches!(phys, Node::Obj(_)) {
+                    errors.push(ValidationError::new(
+                        format!("devices.{name}.phys"),
+                        "not an object",
+                    ));
+                    continue;
+                }
+                check_keys(
+                    phys,
+                    &["load", "offset"],
+                    &format!("devices.{name}.phys"),
+                    errors,
+                );
+                for key in ["load", "offset"] {
+                    if !contains(phys, key) {
+                        errors.push(ValidationError::new(
+                            format!("devices.{name}.phys.{key}"),
+                            "missing",
+                        ));
+                    } else if !is_null(member(phys, key)) && unsigned(member(phys, key)).is_none() {
+                        errors.push(ValidationError::new(
+                            format!("devices.{name}.phys.{key}"),
+                            "not an address",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_kernel(kernel: &Node, errors: &mut Vec<ValidationError>) {
+    check_keys(kernel, &["image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp"], "kernel", errors);
+    for key in ["image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp"] {
+        if !contains(kernel, key) {
+            errors.push(ValidationError::new(format!("kernel.{key}"), "missing"));
+        }
+    }
+    if !is_null(member(kernel, "image_base")) && unsigned(member(kernel, "image_base")).is_none() {
+        errors.push(ValidationError::new("kernel.image_base", "not an address"));
+    }
+    if let Some(symbols) = block(kernel, "symbols", "kernel.symbols", errors) {
+        check_keys(symbols, SYMBOL_KEYS, "kernel.symbols", errors);
+        for key in SYMBOL_KEYS {
+            if !contains(symbols, key) {
+                errors.push(ValidationError::new(format!("kernel.symbols.{key}"), "missing"));
+            } else if !is_null(member(symbols, key)) && unsigned(member(symbols, key)).is_none() {
+                errors.push(ValidationError::new(format!("kernel.symbols.{key}"), "not an address"));
+            }
+        }
+    }
+    if let Some(structure) = block(kernel, "struct", "kernel.struct", errors) {
+        validate_struct(structure, errors);
+    }
+    if let Some(heap) = block(kernel, "heap", "kernel.heap", errors) {
+        check_keys(heap, &["stride", "collisions"], "kernel.heap", errors);
+        numbers(heap, &["stride", "collisions"], "kernel.heap", errors, false);
+        if let Some(stride) = number(member(heap, "stride")) {
+            if !(64..=8192).contains(&stride) {
+                errors.push(ValidationError::new(
+                    "kernel.heap.stride",
+                    "outside the plausible stride range",
+                ));
+            }
+        }
+    }
+    match member(kernel, "dirtyfrag") {
+        None | Some(Node::Null) => {}
+        Some(Node::Str(verdict)) => {
+            if !["feasible", "infeasible", "unknown"].contains(&verdict.as_str()) {
+                errors.push(ValidationError::new(
+                    "kernel.dirtyfrag",
+                    format!("unknown verdict {verdict}"),
+                ));
+            }
+        }
+        Some(_) => errors.push(ValidationError::new("kernel.dirtyfrag", "not a word")),
+    }
+    match member(kernel, "kdp") {
+        None => errors.push(ValidationError::new("kernel.kdp", "missing")),
+        Some(Node::Bool(_)) => {}
+        Some(_) => errors.push(ValidationError::new("kernel.kdp", "not a boolean")),
+    }
+}
+
+fn validate_struct(structure: &Node, errors: &mut Vec<ValidationError>) {
+    check_keys(structure, STRUCT_KEYS, "kernel.struct", errors);
+    for key in STRUCT_KEYS {
+        if !contains(structure, key) {
+            errors.push(ValidationError::new(format!("kernel.struct.{key}"), "missing"));
+        }
+    }
+    if let Some(task) = block(structure, "task", "kernel.struct.task", errors) {
+        check_keys(task, TASK_KEYS, "kernel.struct.task", errors);
+        numbers(task, TASK_KEYS, "kernel.struct.task", errors, false);
+    }
+    if let Some(cred) = block(structure, "cred", "kernel.struct.cred", errors) {
+        validate_cred(cred, errors);
+    }
+    if let Some(waiter) = block(structure, "waiter", "kernel.struct.waiter", errors) {
+        check_keys(waiter, WAITER_KEYS, "kernel.struct.waiter", errors);
+        for key in WAITER_KEYS {
+            if !contains(waiter, key) {
+                errors.push(ValidationError::new(format!("kernel.struct.waiter.{key}"), "missing"));
+            }
+        }
+        match member(waiter, "shape") {
+            None | Some(Node::Null) => {}
+            Some(Node::Str(shape)) => {
+                if shape != "compact" && shape != "node" {
+                    errors.push(ValidationError::new(
+                        "kernel.struct.waiter.shape",
+                        format!("unknown shape {shape}"),
+                    ));
+                }
+            }
+            Some(_) => errors.push(ValidationError::new("kernel.struct.waiter.shape", "not a word")),
+        }
+        let keys_without_shape: Vec<&str> = WAITER_KEYS
+            .iter()
+            .copied()
+            .filter(|key| *key != "shape")
+            .collect();
+        numbers(waiter, &keys_without_shape, "kernel.struct.waiter", errors, false);
+    }
+    if let Some(rt) = block(structure, "rt_mutex", "kernel.struct.rt_mutex", errors) {
+        check_keys(rt, &["size"], "kernel.struct.rt_mutex", errors);
+        numbers(rt, &["size"], "kernel.struct.rt_mutex", errors, false);
+    }
+    if let Some(selinux) = block(structure, "selinux_state", "kernel.struct.selinux_state", errors) {
+        check_keys(selinux, &["enforcing", "initialized"], "kernel.struct.selinux_state", errors);
+        for key in ["enforcing", "initialized"] {
+            if let Some(value) = number(member(selinux, key)) {
+                if !(0..=7).contains(&value) {
+                    errors.push(ValidationError::new(
+                        format!("kernel.struct.selinux_state.{key}"),
+                        "must be a byte offset",
+                    ));
+                }
+            }
+        }
+    }
+    let waiter = member(structure, "waiter");
+    let pi = number(waiter.and_then(|w| member(w, "pi_tree")));
+    let task = number(waiter.and_then(|w| member(w, "task")));
+    let lock = number(waiter.and_then(|w| member(w, "lock")));
+    let wake = number(waiter.and_then(|w| member(w, "wake_state")));
+    if let (Some(pi), Some(task)) = (pi, task) {
+        if pi >= task {
+            errors.push(ValidationError::new("kernel.struct.waiter.pi_tree", "must precede task"));
+        }
+    }
+    if let (Some(task), Some(lock)) = (task, lock) {
+        if task >= lock {
+            errors.push(ValidationError::new("kernel.struct.waiter.task", "must precede lock"));
+        }
+    }
+    if let (Some(lock), Some(wake)) = (lock, wake) {
+        if lock >= wake {
+            errors.push(ValidationError::new("kernel.struct.waiter.lock", "must precede wake_state"));
+        }
+    }
+}
+
+fn validate_cred(cred: &Node, errors: &mut Vec<ValidationError>) {
+    let mut known = CRED_KEYS.to_vec();
+    known.extend_from_slice(OPTIONAL_CRED_KEYS);
+    check_keys(cred, &known, "kernel.struct.cred", errors);
+    for key in CRED_KEYS {
+        if !contains(cred, key) {
+            errors.push(ValidationError::new(format!("kernel.struct.cred.{key}"), "missing"));
+        }
+    }
+    if let Some(value) = member(cred, "security_blob") {
+        if !matches!(value, Node::Null) {
+            match number(Some(value)) {
+                Some(blob) if (0..=0xFC).contains(&blob) => {}
+                _ => errors.push(ValidationError::new(
+                    "kernel.struct.cred.security_blob",
+                    "out of range",
+                )),
+            }
+        }
+    }
+    let copy = number(member(cred, "copy_size"));
+    if let Some(usage) = block(cred, "usage", "kernel.struct.cred.usage", errors) {
+        check_keys(usage, USAGE_KEYS, "kernel.struct.cred.usage", errors);
+        numbers(usage, USAGE_KEYS, "kernel.struct.cred.usage", errors, false);
+        let offset = number(member(usage, "offset")).unwrap_or(0);
+        let size = number(member(usage, "size"));
+        if let Some(size) = size {
+            if size != 4 && size != 8 {
+                errors.push(ValidationError::new(
+                    "kernel.struct.cred.usage.size",
+                    "must be 4 or 8",
+                ));
+            }
+            if let Some(copy) = copy {
+                if offset + size > copy {
+                    errors.push(ValidationError::new(
+                        "kernel.struct.cred.usage.size",
+                        "does not fit copy_size",
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(caps) = block(cred, "caps", "kernel.struct.cred.caps", errors) {
+        check_keys(caps, CAPS_KEYS, "kernel.struct.cred.caps", errors);
+        numbers(
+            caps,
+            &["offset", "count"],
+            "kernel.struct.cred.caps",
+            errors,
+            false,
+        );
+        if !is_null(member(caps, "mask")) && unsigned(member(caps, "mask")).is_none() {
+            errors.push(ValidationError::new("kernel.struct.cred.caps.mask", "not an address"));
+        }
+        let offset = number(member(caps, "offset"));
+        let count = number(member(caps, "count"));
+        if let (Some(offset), Some(count), Some(copy)) = (offset, count, copy) {
+            if offset + count * 8 > copy {
+                errors.push(ValidationError::new(
+                    "kernel.struct.cred.caps.offset",
+                    "does not fit copy_size",
+                ));
+            }
+        }
+    }
+    let uid = number(member(cred, "uid"));
+    let security = number(member(cred, "security"));
+    if let (Some(uid), Some(copy)) = (uid, copy) {
+        if uid + 4 > copy {
+            errors.push(ValidationError::new(
+                "kernel.struct.cred.uid",
+                "does not fit copy_size",
+            ));
+        }
+    }
+    if let (Some(security), Some(copy)) = (security, copy) {
+        if copy < security + 8 {
+            errors.push(ValidationError::new(
+                "kernel.struct.cred.copy_size",
+                "must cover security + 8",
+            ));
+        }
+    }
+    if let Some(refs) = block(cred, "refs", "kernel.struct.cred.refs", errors) {
+        check_keys(refs, REF_NAMES, "kernel.struct.cred.refs", errors);
+        for name in REF_NAMES {
+            let path = format!("kernel.struct.cred.refs.{name}");
+            if !contains(refs, name) {
+                errors.push(ValidationError::new(path, "missing"));
+                continue;
+            }
+            let Some(body) = member(refs, name) else { continue };
+            if matches!(body, Node::Null) {
+                continue;
+            }
+            if !matches!(body, Node::Obj(_)) {
+                errors.push(ValidationError::new(path, "not an object"));
+                continue;
+            }
+            check_keys(body, REF_KEYS, &path, errors);
+            for key in REF_KEYS {
+                if !contains(body, key) {
+                    errors.push(ValidationError::new(format!("{path}.{key}"), "missing"));
+                }
+            }
+            let offset = number(member(body, "offset"));
+            let image = member(body, "image");
+            if !is_null(image) && unsigned(image).is_none() {
+                errors.push(ValidationError::new(format!("{path}.image"), "not an address"));
+            }
+            if let (Some(offset), Some(copy)) = (offset, copy) {
+                if !is_null(image) && offset + 8 > copy {
+                    errors.push(ValidationError::new(
+                        format!("{path}.offset"),
+                        "does not fit copy_size",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn release_is_compact_waiter(release: Option<&str>) -> bool {
+    let Some(release) = release else { return false };
+    let mut parts = release.split('.');
+    let Some(major) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts
+        .next()
+        .map(|part| {
+            part.chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse::<u32>().ok());
+    major == 5 || (major == 6 && minor == Some(1))
+}
+
+fn release_line(release: Option<&str>) -> Option<String> {
+    let release = release?.trim();
+    let parts: Vec<&str> = release.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let major: u32 = parts[0].parse().ok()?;
+    let minor: u32 = parts[1]
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    Some(format!("{major}.{minor}"))
+}
+
+fn asset_line(asset: &str) -> Option<String> {
+    let name = asset.rsplit('/').next()?;
+    let mut parts = name.split(|ch| ch == '.' || ch == '-');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some(format!("{major}.{minor}"))
+}
+
+fn rt_size(kernel: Option<&Node>) -> Option<i64> {
+    let rt = kernel.and_then(|kernel| member(kernel, "struct"))
+        .and_then(|structure| member(structure, "rt_mutex"))?;
+    number(member(rt, "size"))
+}
+
+fn umh_stage_complete(document: &Node) -> bool {
+    let Some(umh) = member(document, "ghostlock").and_then(|ghostlock| member(ghostlock, "umh")) else {
+        return false;
+    };
+    if !matches!(umh, Node::Obj(_)) {
+        return false;
+    }
+    let has = |node: &Node, key: &str| !is_null(member(node, key));
+    let Some(sub) = member(umh, "subprocess_info") else { return false };
+    if !matches!(sub, Node::Obj(_)) {
+        return false;
+    }
+    let Some(comp) = member(umh, "completion") else { return false };
+    if !matches!(comp, Node::Obj(_)) {
+        return false;
+    }
+    let Some(carrier) = member(umh, "carrier") else { return false };
+    if !matches!(carrier, Node::Obj(_)) {
+        return false;
+    }
+    let Some(delivery) = member(umh, "delivery") else { return false };
+    if !matches!(delivery, Node::Obj(_)) {
+        return false;
+    }
+    ["text_base_delta", "exec_work", "work_func"]
+        .iter()
+        .all(|key| has(umh, key))
+        && ["complete", "path", "argv", "envp", "wait", "init", "cleanup"]
+            .iter()
+            .all(|key| has(sub, key))
+        && ["done", "wait", "task_list"].iter().all(|key| has(comp, key))
+        && [
+            "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
+            "debugfs_u64_set", "debugfs_u64_get", "default_llseek", "miscdevice_minor",
+            "miscdevice_fops", "miscdevice_list", "simple_attr_set", "simple_attr_data",
+            "simple_attr_fmt", "simple_attr_mutex", "fops_owner", "fops_llseek",
+            "fops_read", "fops_write",
+        ]
+        .iter()
+        .all(|key| has(carrier, key))
+        && ["entry_data", "value"].iter().all(|key| has(delivery, key))
+}
+
+fn validate_module(module: &Node, release: Option<&str>, errors: &mut Vec<ValidationError>) {
+    check_keys(module, MODULE_KEYS, "ghostlock.module", errors);
+    let asset = match member(module, "asset") {
+        None => {
+            errors.push(ValidationError::new("ghostlock.module.asset", "missing"));
+            None
+        }
+        Some(Node::Str(text)) => {
+            let trimmed = text.trim();
+            let valid = trimmed.starts_with("modules/")
+                && trimmed.ends_with(".ko")
+                && !trimmed.contains('\\')
+                && trimmed.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+            if !valid {
+                errors.push(ValidationError::new(
+                    "ghostlock.module.asset",
+                    "must be a relative modules/<name>.ko path",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            errors.push(ValidationError::new("ghostlock.module.asset", "not a string"));
+            None
+        }
+    };
+    match member(module, "sha256") {
+        None => errors.push(ValidationError::new("ghostlock.module.sha256", "missing")),
+        Some(Node::Str(text)) => {
+            let trimmed = text.trim();
+            if trimmed.len() != 64 || !trimmed.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                errors.push(ValidationError::new(
+                    "ghostlock.module.sha256",
+                    "must be 64 hex characters",
+                ));
+            }
+        }
+        Some(_) => errors.push(ValidationError::new("ghostlock.module.sha256", "not a string")),
+    }
+    match member(module, "crcs") {
+        None => errors.push(ValidationError::new("ghostlock.module.crcs", "missing")),
+        Some(Node::Obj(entries)) => {
+            if entries.is_empty() {
+                errors.push(ValidationError::new("ghostlock.module.crcs", "empty"));
+            }
+            for (name, value) in entries {
+                let valid_name = !name.is_empty()
+                    && name.len() <= 55
+                    && name.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                    && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+                if !valid_name {
+                    errors.push(ValidationError::new(
+                        format!("ghostlock.module.crcs.{name}"),
+                        format!("{name} is not a symbol name"),
+                    ));
+                }
+                match number(Some(value)) {
+                    Some(crc) if (0..=0xFFFF_FFFF).contains(&crc) => {}
+                    _ => errors.push(ValidationError::new(
+                        format!("ghostlock.module.crcs.{name}"),
+                        "not a 32-bit CRC",
+                    )),
+                }
+            }
+        }
+        Some(_) => errors.push(ValidationError::new("ghostlock.module.crcs", "not an object")),
+    }
+    if let Some(asset) = asset {
+        if let (Some(asset_line), Some(release_line)) = (asset_line(&asset), release_line(release)) {
+            if asset_line != release_line {
+                errors.push(ValidationError::new(
+                    "ghostlock.module.asset",
+                    format!("asset line {asset_line} does not match release line {release_line}"),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_execution(execution: &Node, errors: &mut Vec<ValidationError>) {
+    check_keys(execution, EXEC_KEYS, "ghostlock.execution", errors);
+    for key in ["heap", "race", "stages", "handoff", "routes"] {
+        if !contains(execution, key) {
+            errors.push(ValidationError::new(
+                format!("ghostlock.execution.{key}"),
+                "missing",
+            ));
+        }
+    }
+    for (name, keys) in [
+        ("recommended_cpus", EXEC_CPUS_KEYS),
+        ("heap", EXEC_HEAP_KEYS),
+        ("race", EXEC_RACE_KEYS),
+        ("stages", EXEC_STAGES_KEYS),
+        ("handoff", EXEC_HANDOFF_KEYS),
+        ("consumer", EXEC_CONSUMER_KEYS),
+    ] {
+        if !contains(execution, name) {
+            continue;
+        }
+        let path = format!("ghostlock.execution.{name}");
+        if let Some(body) = block(execution, name, &path, errors) {
+            check_keys(body, keys, &path, errors);
+            numbers(body, keys, &path, errors, true);
+        }
+    }
+    if let Some(routes) = block(execution, "routes", "ghostlock.execution.routes", errors) {
+        check_keys(routes, SYSCALLS, "ghostlock.execution.routes", errors);
+        let app_keys = ["consumer_max_calls", "consumer_burst_calls"];
+        for (name, keys) in [
+            ("select_stack", EXEC_SELECT_KEYS),
+            ("tcp_zerocopy", EXEC_TCP_KEYS),
+            ("sigreturn", &[][..]),
+            ("multicast_waiter", &[][..]),
+        ] {
+            if !contains(routes, name) {
+                continue;
+            }
+            let path = format!("ghostlock.execution.routes.{name}");
+            if let Some(body) = block(routes, name, &path, errors) {
+                let mut allowed = keys.to_vec();
+                allowed.extend_from_slice(&app_keys);
+                check_keys(body, &allowed, &path, errors);
+                numbers(body, keys, &path, errors, false);
+                numbers(body, &app_keys, &path, errors, false);
+            }
+        }
+    }
+}
+
+fn validate_branch(name: &str, branch: &Node, errors: &mut Vec<ValidationError>) {
+    let path = format!("ghostlock.syscalls.{name}");
+    check_keys(branch, CARRIERS, &path, errors);
+    for carrier in CARRIERS {
+        if !contains(branch, carrier) {
+            errors.push(ValidationError::new(format!("{path}.{carrier}"), "missing"));
+        }
+    }
+    for carrier in CARRIERS {
+        let Some(body) = member(branch, carrier) else { continue };
+        if matches!(body, Node::Null) {
+            continue;
+        }
+        if !matches!(body, Node::Obj(_)) {
+            errors.push(ValidationError::new(format!("{path}.{carrier}"), "not an object"));
+            continue;
+        }
+        let allowed: &[&str] = match (name, *carrier) {
+            ("select_stack", "native") => &["waiter_shift"],
+            ("select_stack", "compat") => &["waiter_home", "dst_depth", "futex_abi"],
+            ("sigreturn", "native") => &["waiter_off"],
+            ("sigreturn", "compat") => &[],
+            ("multicast_waiter", "native") => &["waiter_off", "buffer_size"],
+            ("multicast_waiter", "compat") => &["waiter_off", "buffer_size", "futex_abi"],
+            ("tcp_zerocopy", _) => &[],
+            _ => &[],
+        };
+        let carrier_path = format!("{path}.{carrier}");
+        check_keys(body, allowed, &carrier_path, errors);
+        if name == "sigreturn" && *carrier == "native" {
+            if let Some(off) = block(body, "waiter_off", &format!("{carrier_path}.waiter_off"), errors) {
+                check_keys(off, SIG_WAITER_OFF_KEYS, &format!("{carrier_path}.waiter_off"), errors);
+                numbers(off, SIG_WAITER_OFF_KEYS, &format!("{carrier_path}.waiter_off"), errors, false);
+            }
+        } else if (name == "select_stack" || name == "multicast_waiter") && *carrier == "compat" {
+            match member(body, "futex_abi") {
+                Some(Node::Str(abi)) if abi == "time32" || abi == "time64" => {}
+                _ => errors.push(ValidationError::new(
+                    format!("{carrier_path}.futex_abi"),
+                    "must be time32 or time64",
+                )),
+            }
+        }
+        let required: &[&str] = match (name, *carrier) {
+            ("select_stack", "compat") => &["waiter_home", "dst_depth"],
+            ("select_stack", "native") => &["waiter_shift"],
+            ("multicast_waiter", _) => &["waiter_off", "buffer_size"],
+            ("sigreturn", _) => &["waiter_off.plain", "waiter_off.sve"],
+            _ => &[],
+        };
+        for field in required {
+            let field_path = format!("{carrier_path}.{field}");
+            if let Some(sub) = field.strip_prefix("waiter_off.") {
+                let ok = member(body, "waiter_off")
+                    .filter(|off| matches!(off, Node::Obj(_)))
+                    .and_then(|off| number(member(off, sub)))
+                    .is_some();
+                if !ok {
+                    errors.push(ValidationError::new(field_path, "required"));
+                }
+            } else if number(member(body, field)).is_none() {
+                errors.push(ValidationError::new(field_path, "required"));
+            }
+        }
+        if name != "sigreturn" && name != "tcp_zerocopy" {
+            let keys: Vec<&str> = allowed
+                .iter()
+                .copied()
+                .filter(|key| *key != "futex_abi")
+                .collect();
+            numbers(body, &keys, &carrier_path, errors, false);
+        }
+    }
+    if (name == "sigreturn" || name == "tcp_zerocopy") && !is_null(member(branch, "compat")) {
+        errors.push(ValidationError::new(
+            format!("{path}.compat"),
+            "this syscall has no compat carrier",
+        ));
+    }
+}
+
+fn validate_route_waiter_shape(
+    name: &str,
+    kernel: Option<&Node>,
+    release: Option<&str>,
+    errors: &mut Vec<ValidationError>,
+) {
+    if name != "multicast_waiter" && name != "sigreturn" {
+        return;
+    }
+    let shape = kernel
+        .and_then(|kernel| member(kernel, "struct"))
+        .and_then(|structure| member(structure, "waiter"))
+        .and_then(|waiter| member(waiter, "shape"));
+    let non_compact = match shape {
+        Some(Node::Str(text)) if text == "compact" => false,
+        Some(Node::Str(text)) if text == "node" => true,
+        _ => !release_is_compact_waiter(release),
+    };
+    if non_compact {
+        errors.push(ValidationError::new(
+            format!("ghostlock.syscalls.{name}"),
+            "needs the compact rt_mutex_waiter strip; this profile's waiter is the 6.6+ rt_waiter_node shape",
+        ));
+    }
+}
+
+fn validate_multicast_group(
+    name: &str,
+    branch: &Node,
+    kernel: Option<&Node>,
+    errors: &mut Vec<ValidationError>,
+) {
+    if name != "multicast_waiter" {
+        return;
+    }
+    let Some(compat) = member(branch, "compat") else { return };
+    if !matches!(compat, Node::Obj(_)) {
+        return;
+    }
+    let lock = number(
+        kernel
+            .and_then(|kernel| member(kernel, "struct"))
+            .and_then(|structure| member(structure, "waiter"))
+            .and_then(|waiter| member(waiter, "lock")),
+    );
+    let off = number(member(compat, "waiter_off"));
+    let bytes = number(member(compat, "buffer_size"));
+    if let (Some(off), Some(bytes), Some(lock)) = (off, bytes, lock) {
+        if off > 0 && off + lock + 8 > bytes {
+            errors.push(ValidationError::new(
+                "ghostlock.syscalls.multicast_waiter.compat.waiter_off",
+                "the strip does not fit the compat buffer",
+            ));
+        }
+    }
+}
+
+fn validate_w1_facts(kernel: Option<&Node>, errors: &mut Vec<ValidationError>) {
+    let Some(kernel) = kernel else {
+        errors.push(ValidationError::new("kernel", "required for a native chain"));
+        return;
+    };
+    let symbols = member(kernel, "symbols");
+    for name in ["init_task", "init_cred", "root_task_group", "selinux_state"] {
+        if unsigned(symbols.and_then(|symbols| member(symbols, name))).is_none() {
+            errors.push(ValidationError::new(
+                format!("kernel.symbols.{name}"),
+                "required for a native chain",
+            ));
+        }
+    }
+    let structure = member(kernel, "struct");
+    let task = structure.and_then(|structure| member(structure, "task"));
+    match task {
+        Some(task) if matches!(task, Node::Obj(_)) => {
+            for field in TASK_KEYS {
+                if number(member(task, field)).is_none() {
+                    errors.push(ValidationError::new(
+                        format!("kernel.struct.task.{field}"),
+                        "required for a native chain",
+                    ));
+                }
+            }
+        }
+        _ => errors.push(ValidationError::new(
+            "kernel.struct.task",
+            "required for a native chain",
+        )),
+    }
+    let cred = structure.and_then(|structure| member(structure, "cred"));
+    match cred {
+        Some(cred) if matches!(cred, Node::Obj(_)) => {
+            if number(member(cred, "copy_size")).is_none_or(|size| size == 0) {
+                errors.push(ValidationError::new(
+                    "kernel.struct.cred.copy_size",
+                    "required for a native chain",
+                ));
+            }
+            let caps = member(cred, "caps");
+            let caps_ok = caps.is_some_and(|caps| {
+                matches!(caps, Node::Obj(_))
+                    && number(member(caps, "offset")).is_some()
+                    && number(member(caps, "count")).unwrap_or(0) != 0
+            });
+            if !caps_ok {
+                errors.push(ValidationError::new(
+                    "kernel.struct.cred.caps",
+                    "required for a native chain",
+                ));
+            }
+        }
+        _ => errors.push(ValidationError::new(
+            "kernel.struct.cred",
+            "required for a native chain",
+        )),
+    }
+}
+
+fn validate_ghostlock(
+    ghostlock: &Node,
+    kernel: Option<&Node>,
+    release: Option<&str>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let mut known = GHOSTLOCK_KEYS.to_vec();
+    known.extend_from_slice(OPTIONAL_GHOSTLOCK_KEYS);
+    check_keys(ghostlock, &known, "ghostlock", errors);
+    for key in GHOSTLOCK_KEYS {
+        if !contains(ghostlock, key) {
+            errors.push(ValidationError::new(format!("ghostlock.{key}"), "missing"));
+        }
+    }
+    if let Some(umh) = member(ghostlock, "umh") {
+        if !is_null(Some(umh)) && !matches!(umh, Node::Obj(_)) {
+            errors.push(ValidationError::new("ghostlock.umh", "not an object"));
+        }
+    }
+    let syscall = match member(ghostlock, "syscall") {
+        None | Some(Node::Null) => None,
+        Some(Node::Str(name)) if SYSCALLS.contains(&name.as_str()) => Some(name.clone()),
+        Some(other) => {
+            errors.push(ValidationError::new(
+                "ghostlock.syscall",
+                format!("unknown syscall {}", match other {
+                    Node::Str(value) => value.clone(),
+                    _ => "null".to_string(),
+                }),
+            ));
+            None
+        }
+    };
+    let carrier = match member(ghostlock, "carrier") {
+        None | Some(Node::Null) => None,
+        Some(Node::Str(name)) if CARRIERS.contains(&name.as_str()) => Some(name.clone()),
+        Some(other) => {
+            errors.push(ValidationError::new(
+                "ghostlock.carrier",
+                format!("unknown carrier {}", match other {
+                    Node::Str(value) => value.clone(),
+                    _ => "null".to_string(),
+                }),
+            ));
+            None
+        }
+    };
+    if let Some(anchor) = block(ghostlock, "anchor", "ghostlock.anchor", errors) {
+        check_keys(anchor, ANCHOR_KEYS, "ghostlock.anchor", errors);
+        for key in ANCHOR_KEYS {
+            if !contains(anchor, key) {
+                errors.push(ValidationError::new(
+                    format!("ghostlock.anchor.{key}"),
+                    "missing",
+                ));
+            }
+        }
+        let image = unsigned(member(anchor, "image"));
+        let bytes = number(member(anchor, "bytes"));
+        let stride = number(member(anchor, "stride"));
+        let scratch = unsigned(member(anchor, "scratch"));
+        if !is_null(member(anchor, "image")) && image.is_none() {
+            errors.push(ValidationError::new("ghostlock.anchor.image", "not an address"));
+        }
+        if !is_null(member(anchor, "scratch")) && scratch.is_none() {
+            errors.push(ValidationError::new("ghostlock.anchor.scratch", "not an address"));
+        }
+        if let (Some(image), Some(bytes), Some(scratch)) = (image, bytes, scratch) {
+            if bytes >= 0 && scratch >= image && scratch < image + bytes as u64 {
+                let window = (scratch - image) + 0x100;
+                if window + 0x18 > bytes as u64 {
+                    errors.push(ValidationError::new(
+                        "ghostlock.anchor.scratch",
+                        "collateral window leaves the anchor region",
+                    ));
+                }
+            }
+        }
+        if let Some(rt_size) = rt_size(kernel) {
+            if !(8..=256).contains(&rt_size) {
+                errors.push(ValidationError::new(
+                    "kernel.struct.rt_mutex.size",
+                    "outside 8..256",
+                ));
+            }
+            if let Some(stride) = stride {
+                if stride < rt_size {
+                    errors.push(ValidationError::new(
+                        "ghostlock.anchor.stride",
+                        "smaller than kernel.struct.rt_mutex.size",
+                    ));
+                }
+                if rt_size != 0 && stride % rt_size != 0 {
+                    errors.push(ValidationError::new(
+                        "ghostlock.anchor.stride",
+                        "not a multiple of kernel.struct.rt_mutex.size",
+                    ));
+                }
+            }
+        }
+    }
+    let syscalls = member(ghostlock, "syscalls");
+    let module = member(ghostlock, "module");
+    if is_null(syscalls) && is_null(module) {
+        errors.push(ValidationError::new(
+            "ghostlock.syscalls",
+            "one of syscalls/module is required",
+        ));
+    }
+    if !is_null(syscalls) && !is_null(module) {
+        errors.push(ValidationError::new(
+            "ghostlock.module",
+            "not allowed with syscalls",
+        ));
+    }
+    if let Some(syscalls) = syscalls.filter(|node| !matches!(node, Node::Null)) {
+        if !matches!(syscalls, Node::Obj(_)) {
+            errors.push(ValidationError::new("ghostlock.syscalls", "not an object"));
+        } else {
+            check_keys(syscalls, SYSCALLS, "ghostlock.syscalls", errors);
+            for name in SYSCALLS {
+                let path = format!("ghostlock.syscalls.{name}");
+                if !contains(syscalls, name) {
+                    errors.push(ValidationError::new(path, "missing"));
+                    continue;
+                }
+                let Some(branch) = member(syscalls, name) else { continue };
+                if matches!(branch, Node::Null) {
+                    continue;
+                }
+                if !matches!(branch, Node::Obj(_)) {
+                    errors.push(ValidationError::new(path, "not an object"));
+                    continue;
+                }
+                validate_branch(name, branch, errors);
+                validate_route_waiter_shape(name, kernel, release, errors);
+                validate_multicast_group(name, branch, kernel, errors);
+            }
+            validate_w1_facts(kernel, errors);
+            match syscall.as_deref() {
+                None => errors.push(ValidationError::new("ghostlock.syscall", "no syscall selected")),
+                Some(name) if SYSCALLS.contains(&name) => {
+                    let branch = member(syscalls, name).filter(|branch| matches!(branch, Node::Obj(_)));
+                    match branch {
+                        None => errors.push(ValidationError::new(
+                            "ghostlock.syscall",
+                            format!("{name} is null in syscalls"),
+                        )),
+                        Some(branch) => {
+                            if let Some(carrier) = carrier.as_deref() {
+                                if !member(branch, carrier).is_some_and(|body| matches!(body, Node::Obj(_))) {
+                                    errors.push(ValidationError::new(
+                                        "ghostlock.carrier",
+                                        format!("{name} declares no {carrier} carrier"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if let Some(module) = block(ghostlock, "module", "ghostlock.module", errors) {
+        validate_module(module, release, errors);
+    }
+    if let Some(execution) = block(ghostlock, "execution", "ghostlock.execution", errors) {
+        validate_execution(execution, errors);
+    }
+}
+
+fn validate_timer_block(timer: Option<&Node>, errors: &mut Vec<ValidationError>) {
+    let Some(timer) = timer else { return };
+    check_keys(timer, TIMER_KEYS, "timer", errors);
+    for key in TIMER_KEYS {
+        if !contains(timer, key) {
+            errors.push(ValidationError::new(format!("timer.{key}"), "missing"));
+        }
+    }
+    match member(timer, "trigger") {
+        Some(Node::Str(trigger)) if trigger == "killable" || trigger == "core_state" => {}
+        _ => errors.push(ValidationError::new(
+            "timer.trigger",
+            "must be killable or core_state",
+        )),
+    }
+    if number(member(timer, "match_bits")) != Some(21) {
+        errors.push(ValidationError::new("timer.match_bits", "must be 21"));
+    }
+    if let Some(sites) = block(timer, "sites", "timer.sites", errors) {
+        check_keys(sites, TIMER_SITES_KEYS, "timer.sites", errors);
+        if let Some(site) = block(sites, "timer", "timer.sites.timer", errors) {
+            check_keys(site, TIMER_SITE_KEYS, "timer.sites.timer", errors);
+            if unsigned(member(site, "offset")).is_none() {
+                errors.push(ValidationError::new("timer.sites.timer.offset", "not an address"));
+            }
+        }
+        if let Some(site) = block(sites, "task_alloc", "timer.sites.task_alloc", errors) {
+            check_keys(site, TASK_ALLOC_SITE_KEYS, "timer.sites.task_alloc", errors);
+            let low = unsigned(member(site, "low_bits"));
+            if low.is_none() || low.is_some_and(|value| value > 0x1F_FFFF) {
+                errors.push(ValidationError::new(
+                    "timer.sites.task_alloc.low_bits",
+                    "must fit 21 bits",
+                ));
+            }
+        }
+    }
+    if let Some(size) = number(member(timer, "object_size")) {
+        if !(16..=4096).contains(&size) {
+            errors.push(ValidationError::new("timer.object_size", "out of range"));
+        }
+    }
+    if let Some(size) = number(member(timer, "task_alloc_size")) {
+        if !(512..=16384).contains(&size) {
+            errors.push(ValidationError::new("timer.task_alloc_size", "out of range"));
+        }
+    }
+    if let Some(node) = number(member(timer, "node_offset")) {
+        if !(0x40..=0x400).contains(&node) {
+            errors.push(ValidationError::new("timer.node_offset", "out of range"));
+        }
+    }
+    if let Some(cred) = block(timer, "cred", "timer.cred", errors) {
+        check_keys(cred, TIMER_CRED_KEYS, "timer.cred", errors);
+        let request = number(member(cred, "request_size"));
+        let alloc = number(member(cred, "alloc_size"));
+        if let Some(request) = request {
+            if !(16..=1024).contains(&request) {
+                errors.push(ValidationError::new("timer.cred.request_size", "out of range"));
+            }
+        }
+        if let (Some(alloc), Some(request)) = (alloc, request) {
+            if alloc < request || alloc > 1024 {
+                errors.push(ValidationError::new("timer.cred.alloc_size", "out of range"));
+            }
+        }
+    }
+    if let Some(trace) = block(timer, "trace", "timer.trace", errors) {
+        check_keys(trace, TRACE_KEYS, "timer.trace", errors);
+        if let Some(gfp) = block(trace, "gfp", "timer.trace.gfp", errors) {
+            check_keys(gfp, GFP_KEYS, "timer.trace.gfp", errors);
+            if let Some(offset) = number(member(gfp, "offset")) {
+                if !(8..=64).contains(&offset) {
+                    errors.push(ValidationError::new("timer.trace.gfp.offset", "out of range"));
+                }
+            }
+            if let Some(size) = number(member(gfp, "size")) {
+                if size != 4 && size != 8 {
+                    errors.push(ValidationError::new(
+                        "timer.trace.gfp.size",
+                        "must be 4 or 8",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Mirrors `ProfileResolver.requiresW1(pipelineOrder(document))` for the
+/// generated shape: module-only and timer-only documents never spray.
+pub fn requires_w1(document: &Node) -> bool {
+    let ghostlock = member(document, "ghostlock");
+    let Some(ghostlock) = ghostlock.filter(|node| matches!(node, Node::Obj(_))) else {
+        return false;
+    };
+    if member(ghostlock, "module").is_some_and(|module| matches!(module, Node::Obj(_))) {
+        return false;
+    }
+    let kdp = member(document, "kernel")
+        .and_then(|kernel| member(kernel, "kdp"))
+        == Some(&Node::Bool(true));
+    if kdp {
+        let dirty = member(document, "kernel")
+            .and_then(|kernel| member(kernel, "dirtyfrag"))
+            == Some(&Node::Str("feasible".to_string()));
+        return dirty || umh_stage_complete(document);
+    }
+    true
+}
+
+fn validate_platform_pair(
+    document: &Node,
+    device: Option<&str>,
+    soc_family: &str,
+    errors: &mut Vec<ValidationError>,
+) {
+    if soc_family == "qcom" || !requires_w1(document) {
+        return;
+    }
+    let pair = member(document, "devices")
+        .filter(|devices| matches!(devices, Node::Obj(_)))
+        .and_then(|devices| {
+            let device = device?.trim();
+            if device.is_empty() {
+                return None;
+            }
+            members(devices)?
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(device))
+                .map(|(_, entry)| entry)
+        });
+    let phys = pair.and_then(|entry| member(entry, "phys"));
+    let load = phys.and_then(|phys| member(phys, "load"));
+    let offset = phys.and_then(|phys| member(phys, "offset"));
+    if unsigned(load).is_none() {
+        errors.push(ValidationError::new(
+            "devices.<id>.phys.load",
+            "missing: no compiled default on this platform",
+        ));
+    }
+    if unsigned(offset).is_none() {
+        errors.push(ValidationError::new(
+            "devices.<id>.phys.offset",
+            "missing: no compiled default on this platform",
+        ));
+    }
+}
+
+/// The complete v4 validation gate for a generated profile document.
+pub fn validate_document(
+    document: &Node,
+    require_stride: bool,
+    soc_family: &str,
+    device: Option<&str>,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    validate_top(document, &mut errors);
+    if !errors.is_empty() {
+        return errors;
+    }
+    validate_devices(document, &mut errors);
+    let kernel = block(document, "kernel", "kernel", &mut errors);
+    if let Some(kernel) = kernel {
+        validate_kernel(kernel, &mut errors);
+    }
+    let kdp = kernel
+        .and_then(|kernel| member(kernel, "kdp"))
+        == Some(&Node::Bool(true));
+    let ghostlock = block(document, "ghostlock", "ghostlock", &mut errors);
+    if let Some(ghostlock) = ghostlock {
+        let release = match member(document, "release") {
+            Some(Node::Str(text)) => Some(text.as_str()),
+            _ => None,
+        };
+        validate_ghostlock(ghostlock, kernel, release, &mut errors);
+    }
+    let timer = if kdp {
+        None
+    } else {
+        block(document, "timer", "timer", &mut errors)
+    };
+    validate_timer_block(timer, &mut errors);
+    if ghostlock.is_none() && timer.is_none() {
+        errors.push(ValidationError::new(
+            "ghostlock",
+            "the profile selects no engine",
+        ));
+    }
+    if kdp {
+        let verdict = kernel
+            .and_then(|kernel| member(kernel, "dirtyfrag"))
+            .and_then(|verdict| match verdict {
+                Node::Str(text) => Some(text.as_str()),
+                _ => None,
+            });
+        if !matches!(verdict, Some("feasible") | Some("unknown")) && !umh_stage_complete(document) {
+            errors.push(ValidationError::new(
+                "kernel.dirtyfrag",
+                "a KDP image requires the DirtyFrag ladder or a complete UMH stage",
+            ));
+        }
+    }
+    if require_stride && requires_w1(document) {
+        let heap = kernel.and_then(|kernel| member(kernel, "heap"));
+        if let Some(heap) = heap {
+            if number(member(heap, "stride")).is_none() {
+                errors.push(ValidationError::new(
+                    "kernel.heap.stride",
+                    "missing: the chain needs W1, and the spray is sized by the measured stride",
+                ));
+            }
+        }
+    }
+    validate_platform_pair(document, device, soc_family, &mut errors);
+    errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Node;
+
+    fn parse_fixture(name: &str) -> Node {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/transport")
+            .join(name);
+        let text = std::fs::read_to_string(path).unwrap();
+        Node::from_json(&serde_json::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn generated_golden_documents_pass_without_stride() {
+        for name in [
+            "diting__5.10.236.document.json",
+            "aristotle__6.12.38.document.json",
+            "diting__5.10.101-sigreturn.document.json",
+            "diting__nodevice-5.10.236.document.json",
+        ] {
+            let document = parse_fixture(name);
+            let errors = validate_document(&document, false, "qcom", Some("diting"));
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_w1_document_without_stride_is_refused() {
+        let document = parse_fixture("diting__5.10.236.document.json");
+        let errors = validate_document(&document, true, "qcom", Some("diting"));
+        assert!(errors.iter().any(|error| error.path == "kernel.heap.stride"), "{errors:?}");
+        let mut with_stride = document.clone();
+        crate::document::set_stride(&mut with_stride, 960);
+        let errors = validate_document(&with_stride, true, "qcom", Some("diting"));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_hollow_w1_document_is_refused() {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        crate::document::set_stride(&mut document, 960);
+        if let Node::Obj(entries) = &mut document {
+            if let Some((_, Node::Obj(kernel))) = entries.iter_mut().find(|(key, _)| key == "kernel") {
+                if let Some((_, Node::Obj(symbols))) =
+                    kernel.iter_mut().find(|(key, _)| key == "symbols")
+                {
+                    if let Some((_, slot)) =
+                        symbols.iter_mut().find(|(key, _)| key == "init_task")
+                    {
+                        *slot = Node::Null;
+                    }
+                }
+            }
+        }
+        let errors = validate_document(&document, true, "qcom", Some("diting"));
+        assert!(
+            errors.iter().any(|error| error.path == "kernel.symbols.init_task"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn non_qualcomm_requires_the_full_physical_pair() {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        crate::document::set_stride(&mut document, 960);
+        let errors = validate_document(&document, true, "mtk", Some("diting"));
+        assert!(
+            errors.iter().any(|error| error.path == "devices.<id>.phys.load")
+                && errors.iter().any(|error| error.path == "devices.<id>.phys.offset"),
+            "{errors:?}"
+        );
+        // A full pair on aristotle's document passes on mtk.
+        let mut mtk = parse_fixture("aristotle__6.12.38.document.json");
+        crate::document::set_stride(&mut mtk, 1024);
+        let errors = validate_document(&mtk, true, "mtk", Some("aristotle"));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}

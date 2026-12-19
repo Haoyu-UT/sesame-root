@@ -1,0 +1,161 @@
+{
+  "schema_version": 4,
+  "release": "5.10.101-android12-9-00005-ga829d48e78bd-ab9206161",
+  "devices": {
+    "diting": {
+      "phys": {
+        "load": null,
+        "offset": null
+      }
+    }
+  },
+  "kernel": {
+    "image_base": "0xffffffc010000000",
+    "symbols": {
+      "init_task": "0x276bf00",
+      "init_cred": "0x2780870",
+      "root_task_group": "0x2966040",
+      "empty_zero_page": "0x2961000",
+      "selinux_state": "0x2a15b58",
+      "selinux_blob_sizes": "0x22d4050",
+      "security_hook_heads": "0x22d39c0",
+      "nf_logger": "0x27613a8",
+      "loggers_0_1": "0x27612e0",
+      "boot_id": "0x2a2f57c",
+      "sig_enforce": null,
+      "panic_on_warn": "0x2759dc0",
+      "root_user": "0x277f3f0",
+      "init_user_ns": "0x277f488",
+      "init_ucounts": null,
+      "init_groups": "0x2780918"
+    },
+    "struct": {
+      "task": {
+        "prio": 132,
+        "normal_prio": 140,
+        "sched_task_group": 784,
+        "pi_lock": 2156,
+        "pi_waiters": 2176,
+        "pi_top_task": 2192,
+        "pi_blocked_on": 2200,
+        "pid": 1480,
+        "tgid": 1484,
+        "atomic_flags": 1424,
+        "real_cred": 1912,
+        "cred": 1920,
+        "comm": 1936,
+        "tasks": 1224,
+        "seccomp": 2120
+      },
+      "cred": {
+        "copy_size": 168,
+        "usage": {
+          "offset": 0,
+          "size": 4,
+          "value": 256
+        },
+        "uid": 4,
+        "security": 120,
+        "security_sid": 4,
+        "caps": {
+          "offset": 40,
+          "count": 5,
+          "mask": "0x1ffffffffff"
+        },
+        "refs": {
+          "user": {
+            "offset": 128,
+            "image": "0xffffffc08277f3f0"
+          },
+          "user_ns": {
+            "offset": 136,
+            "image": "0xffffffc08277f488"
+          },
+          "ucounts": null,
+          "group_info": {
+            "offset": 144,
+            "image": "0xffffffc082780918"
+          }
+        }
+      },
+      "waiter": {
+        "shape": "compact",
+        "pi_tree": null,
+        "task": null,
+        "lock": null,
+        "wake_state": null
+      },
+      "rt_mutex": {
+        "size": null
+      },
+      "selinux_state": {
+        "enforcing": 0,
+        "initialized": 2
+      }
+    },
+    "heap": {
+      "stride": null,
+      "collisions": 8
+    },
+    "dirtyfrag": "feasible",
+    "kdp": false
+  },
+  "ghostlock": {
+    "syscall": "select_stack",
+    "carrier": "compat",
+    "anchor": {
+      "image": "0x2a0d568",
+      "bytes": 4096,
+      "stride": 32,
+      "scratch": null
+    },
+    "syscalls": {
+      "select_stack": {
+        "native": null,
+        "compat": {
+          "waiter_home": 432,
+          "dst_depth": 480,
+          "futex_abi": "time32"
+        }
+      },
+      "sigreturn": {
+        "native": {
+          "waiter_off": {
+            "plain": 320,
+            "sve": 336
+          }
+        },
+        "compat": null
+      },
+      "multicast_waiter": null,
+      "tcp_zerocopy": null
+    },
+    "module": null,
+    "execution": null
+  },
+  "timer": {
+    "trigger": "core_state",
+    "match_bits": 21,
+    "sites": {
+      "timer": {
+        "offset": "0x273fa4"
+      },
+      "task_alloc": {
+        "low_bits": "0x11f210"
+      }
+    },
+    "object_size": 264,
+    "task_alloc_size": 4736,
+    "node_offset": 120,
+    "cred": {
+      "request_size": 168,
+      "alloc_size": 192
+    },
+    "trace": {
+      "gfp": {
+        "offset": 20,
+        "size": 4
+      }
+    }
+  }
+}
