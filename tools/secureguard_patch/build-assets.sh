@@ -151,7 +151,13 @@ pin_commit() {
     echo "$pc_wt"
 }
 
-# one <kmi> <tree> <image|-> <config> <localversion> <vendor-ko> [strip] [sublevel] [commit]
+# Clang 22 for KMIs whose kernel enables dynamic SCS (CONFIG_UNWIND_PATCH_PAC_INTO_SCS,
+# 6.1/6.6/6.18): clang 21 emits the PAC CFI negation at the PACIASP address, so
+# the kernel's dynamic-SCS module_finalize reads loc-4 one instruction early
+# (issue #21, 2026-12-19). 5.10/5.15 lack the feature and carry no .init.eh_frame.
+CLANG22_BIN=${CLANG22_BIN:-/usr/lib/llvm-22/bin}
+
+# one <kmi> <tree> <image|-> <config> <localversion> <vendor-ko> [strip] [sublevel] [commit] [toolchain-bin]
 one() {
     o_kmi=$1
     o_tree=$2
@@ -162,6 +168,7 @@ one() {
     o_strip=${7:-keep}
     o_sub=${8:-}
     o_commit=${9:-}
+    o_tc=${10:-}
     o_asset=$ASSETS/sgpatch-$o_kmi.ko
 
     if [ "$CHECK" -eq 1 ]; then
@@ -187,7 +194,7 @@ one() {
         o_src=$(clean_tree "$o_kmi" "$o_tree")
     fi
     echo "===== $o_kmi: building from $o_src"
-    if ! sh "$HERE/build.sh" "$o_src" "$o_cfgfile" "$o_lv" "$BUILD_ROOT/$o_kmi" >"$BUILD_ROOT/$o_kmi.log" 2>&1; then
+    if ! TOOLCHAIN_BIN="$o_tc" sh "$HERE/build.sh" "$o_src" "$o_cfgfile" "$o_lv" "$BUILD_ROOT/$o_kmi" >"$BUILD_ROOT/$o_kmi.log" 2>&1; then
         echo "===== $o_kmi: BUILD FAILED (see $BUILD_ROOT/$o_kmi.log)" >&2
         tail -5 "$BUILD_ROOT/$o_kmi.log" | sed 's/^/    /' >&2
         fail=1
@@ -217,20 +224,26 @@ one android14-6.1 \
     "$REPO/external/ack-6.1.138" \
     "$REPO/external/test-kernels/6.1.134-android14-11-o-gd252f36df142/Image-6.1.134-android14-11-o-gd252f36df142" \
     - "" \
-    "$REPO/external/port/oplus-secureguard-2026-11-22/oplus_secure_guard.ko" strip
+    "$REPO/external/port/oplus-secureguard-2026-11-22/oplus_secure_guard.ko" \
+    strip "" "" "$CLANG22_BIN"
 
 one android15-6.6 \
     "$REPO/external/ack-6.6.66" \
     "$REPO/external/test-kernels/6.6.66-android15-8-g29d86c5fc9dd-abogki428889875-4k/Image-6.6.66-android15-8-g29d86c5fc9dd-abogki428889875-4k" \
     - -android15-8-g29d86c5fc9dd-abogki428889875-4k \
-    "$REPO/external/port/secureguard-patch-device-2026-11-27/modules/oplus_secure_guard_new-retail.ko"
+    "$REPO/external/port/secureguard-patch-device-2026-11-27/modules/oplus_secure_guard_new-retail.ko" \
+    keep "" "" "$CLANG22_BIN"
 
+# 6.18 row: clang 22 (the Image's compiler), not ONDK r30.1 clang 21 — the
+# 21-built asset's .init.eh_frame has DW_CFA_negate_ra_state at the PAC
+# instruction, and the CPH2695 (no PAC/BTI, dynamic SCS active) Oopses in
+# __pi_scs_handle_fde_frame at module load (issue #21, report 2026-12-19).
 one android17-6.18 \
     "$REPO/external/android17-6.18" - \
     "$REPO/external/port/cph2695-a5pro-2026-12-17/config-6.18.21-nobtf.txt" \
     -android17-5-o-g4db87b1471c8-4k \
     "$REPO/external/port/cph2695-a5pro-2026-12-17/modules/oplus_secure_guard_new.ko" \
-    keep "" 30c0eaeef78d5c19f687ad8418c27b76353ab261
+    keep "" 30c0eaeef78d5c19f687ad8418c27b76353ab261 "$CLANG22_BIN"
 
 echo
 sha256sum "$ASSETS"/sgpatch-*.ko 2>/dev/null || true

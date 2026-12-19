@@ -45,7 +45,17 @@ sed -i \
     "$BUILD/.config"
 
 export LOCALVERSION="$LOCALVERSION_VALUE"
-export PATH="$HOME/Android/ondk/r30.1/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+# Toolchain bin dir; default ONDK r30.1 (clang 21). A target whose kernel Image
+# was built with a newer clang needs a matching one here: the 6.18.21 Image is
+# Android clang 22.0.1, and clang 21 emits DW_CFA_negate_ra_state BEFORE
+# PACIASP/AUTIASP in the assembly, so the FDE records the negate at the PAC
+# instruction's own address. On a CPU without PAC/BTI (dynamic SCS active,
+# CONFIG_UNWIND_PATCH_PAC_INTO_SCS) the kernel's module_finalize -> scs_patch
+# reads loc-4 and faults 4 bytes before the covered section (issue #21,
+# 2026-12-19). Override: TOOLCHAIN_BIN=/usr/lib/llvm-22/bin (empty = default).
+TOOLCHAIN_BIN=${TOOLCHAIN_BIN:-$HOME/Android/ondk/r30.1/toolchains/llvm/prebuilt/linux-x86_64/bin}
+[ -d "$TOOLCHAIN_BIN" ] || { echo "no toolchain bin dir: $TOOLCHAIN_BIN" >&2; exit 2; }
+export PATH="$TOOLCHAIN_BIN:$PATH"
 
 # The Makefile assigns PAHOLE unconditionally, so it must come on the command
 # line. Its version gates CONFIG_DEBUG_INFO_BTF through Kconfig; the option is

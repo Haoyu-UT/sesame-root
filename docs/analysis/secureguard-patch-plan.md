@@ -519,6 +519,23 @@ modules**: 2 handlers patched, the type-0 kill and the root `/data` exec block n
 `delete_module` restoring both. It now ships in
 `SgpatchAssets.KMIS` and `build-assets.sh`. The reporter's device A/B is still open.
 
+**2026-12-19 — the 6.1, 6.6 and 6.18 assets need clang 22, not ONDK r30.1 clang 21.** The
+CPH2695 Image and retail modules are Android clang 22.0.1; MT6835 (Cortex-A76/A55, ARMv8.2) has
+no PAC/BTI, so the kernel enables dynamic SCS (`CONFIG_UNWIND_PATCH_PAC_INTO_SCS=y`) and
+`module_finalize` rewrites module PAC prologues from `.init.eh_frame`. Clang 21 emits
+`DW_CFA_negate_ra_state` before PACIASP/AUTIASP (FDE `00 2d …`), so the kernel's
+`scs_patch_loc(loc - 4)` reads one instruction too early; on the `.text` FDE (initial location
+`.text + 0`, no kCFI hash) that is `.text - 4`, an unmapped guard page → Oops at module load
+(issue #21 report 2026-12-19). Clang 22 emits `00 44 2d …` (`advance_loc 4` first), matching the
+vendor modules. The 6.1 and 6.6 assets carried the same FDE (their kernels also enable
+`CONFIG_UNWIND_PATCH_PAC_INTO_SCS`; 5.10/5.15 lack the feature and carry no `.init.eh_frame`) and
+were rebuilt too (`470e11d8…` 6.1, `448c731d…` 6.6, `9a855811…` 6.18). `build.sh` takes
+`TOOLCHAIN_BIN`; the 6.1/6.6/6.18 rows use `/usr/lib/llvm-22/bin`. QEMU gates must boot a no-PAC
+CPU (`CPU=cortex-a76`) to exercise this path — the default `-cpu max` advertises PAC/BTI and
+disables dynamic SCS. Records: `external/port/cph2695-scs-sgpatch-2026-12-19/`,
+`external/port/oneplus-13t-sgpatch-clang22-2026-12-19/` (device A/B of the 6.6 asset, 1/1 before
+and after).
+
 **Asset selection and the loading gate.** The shipped assets are
 `sgpatch-android12-5.10.ko`, `sgpatch-android13-5.15.ko`, `sgpatch-android14-6.1.ko`,
 `sgpatch-android15-6.6.ko`. The root
