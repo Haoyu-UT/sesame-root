@@ -603,8 +603,14 @@ static int wr(const char *p, const char *s)
     if (fd < 0)
         return -1;
     int r = write(fd, s, strlen(s));
+    int e = r < 0 ? errno : 0;
     close(fd);
-    return r < 0 ? -1 : 0;
+    if (r < 0)
+    {
+        errno = e;
+        return -1;
+    }
+    return 0;
 }
 /* One exact pin through the shared core (support/cpu_pin.h): a single-CPU set
  * whose read-back must be exactly that CPU. The timer keeps its own log text. */
@@ -987,13 +993,24 @@ static unsigned long long u64(const unsigned char *b, size_t o)
 
 static void enable_events(void)
 {
-    static const char *evs[] = {
-        "enable_event:kmem:kmem_cache_alloc\n",
-        "enable_event:kmem:mm_page_free\n",
-        "enable_event:kmem:mm_page_alloc\n",
+    /* The write result was ignored before: a rejected enable line (the
+     * rss_stat trigger is the only way the non-root path turns an event on)
+     * surfaced later only as "no records", indistinguishable from a read
+     * problem. Log the failure with its errno; the success path stays quiet
+     * and the post-calibration state dump shows what is actually armed. */
+    static const struct
+    {
+        const char *name;
+        const char *write;
+    } evs[] = {
+        {"kmem_cache_alloc", "enable_event:kmem:kmem_cache_alloc\n"},
+        {"mm_page_free", "enable_event:kmem:mm_page_free\n"},
+        {"mm_page_alloc", "enable_event:kmem:mm_page_alloc\n"},
     };
     for (unsigned i = 0; i < sizeof(evs) / sizeof(evs[0]); i++)
-        wr(TR "/events/kmem/rss_stat/trigger", evs[i]);
+        if (wr(TR "/events/kmem/rss_stat/trigger", evs[i].write) != 0)
+            logf("[trace] enable_event %s write failed errno=%d\n",
+                 evs[i].name, errno);
 }
 
 static void drain_cpu(int cpu)
@@ -1016,20 +1033,28 @@ static void trace_clear(void)
 
     if (fd >= 0)
         close(fd);
+    else
+        logf("[trace] clear failed errno=%d\n", errno);
 }
 
 static void trace_start(void)
 {
-    wr(TR "/tracing_on", "0");
+    if (wr(TR "/tracing_on", "0") != 0)
+        logf("[trace] tracing_on=0 failed errno=%d\n", errno);
     trace_clear();
     /* The victim's CPU carries the target's records; the logger's carries
      * the tool's own probes (page-type ids, base calibration). */
     drain_cpu(g_cpus.victim);
     if (g_cpus.log != g_cpus.victim)
         drain_cpu(g_cpus.log);
-    wr(TR "/tracing_on", "1");
+    if (wr(TR "/tracing_on", "1") != 0)
+        logf("[trace] tracing_on=1 failed errno=%d\n", errno);
 }
-static void trace_stop(void) { wr(TR "/tracing_on", "0"); }
+static void trace_stop(void)
+{
+    if (wr(TR "/tracing_on", "0") != 0)
+        logf("[trace] tracing_on=0 (stop) failed errno=%d\n", errno);
+}
 
 /*
  * The per-CPU ring buffers boot at one 4 KiB page and expand only when an
@@ -1735,6 +1760,100 @@ static unsigned long long plant_base(const unsigned char *b, size_t n, int pid,
     return best_cnt >= 8 ? best_base : 0;
 }
 
+/* Read one small tracefs file and log it on one line (newlines shown as '|').
+ * Called only from the calibration-failure path, with tracing already off and
+ * the raw buffer already in memory, so the opens cannot perturb the record. */
+static void log_trace_file(const char *label, const char *rel)
+{
+    char path[160], buf[192];
+    int fd;
+    ssize_t r;
+
+    snprintf(path, sizeof path, TR "/%s", rel);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+    {
+        logf("[trace] %s=<open errno=%d>\n", label, errno);
+        return;
+    }
+    r = read(fd, buf, sizeof(buf) - 1);
+    if (r < 0)
+    {
+        int e = errno;
+
+        close(fd);
+        logf("[trace] %s=<read errno=%d>\n", label, e);
+        return;
+    }
+    close(fd);
+    buf[r] = 0;
+    for (ssize_t i = 0; i < r; i++)
+        if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\t')
+            buf[i] = '|';
+    logf("[trace] %s=\"%s\"\n", label, buf);
+}
+
+/* Base-calibration diagnostics for the slab_recs=0 failure: count what the
+ * raw buffer actually held for this pid. Only the three kmem events are
+ * enabled for this window, and a kmem record carries an image-text pointer in
+ * the call_site field where a page record carries a small pfn, so the two are
+ * separable without readable event-id files. The counts tell "the event did
+ * not fire" (kmem_recs=0) apart from "fired but filtered" (low21/size hits). */
+static void log_calibration_records(const unsigned char *b, size_t n, int pid,
+                                    long raw_bytes, int d0, int d1, int made)
+{
+    const unsigned long long want_site = TIMER_SITE_LOW21;
+    const unsigned long long want_size = TIMER_ALLOC;
+    struct sample
+    {
+        unsigned long long low, req, alloc;
+    } sample[4];
+    int n_sample = 0, pid_recs = 0, kmem_recs = 0, low_hits = 0, size_hits = 0,
+        both_hits = 0;
+
+    for (size_t i = 8; i + 40 <= n; i += 4)
+    {
+        unsigned long long site, ptr, req, alloc, third, low;
+        int low_ok, size_ok, dup;
+
+        if (u32(b, i - 4) != (unsigned)pid)
+            continue;
+        pid_recs++;
+        site = u64(b, i);
+        ptr = u64(b, i + 8);
+        if (!is_kernel_ptr(site) || !is_kernel_ptr(ptr))
+            continue;
+        kmem_recs++;
+        req = u64(b, i + 16);
+        alloc = u64(b, i + 24);
+        third = u64(b, i + 32);
+        low = site & 0x1fffffULL;
+        low_ok = low == want_site;
+        size_ok = req == want_size || alloc == want_size || third == want_size;
+        low_hits += low_ok;
+        size_hits += size_ok;
+        both_hits += low_ok && size_ok;
+        for (dup = 0; dup < n_sample; dup++)
+            if (sample[dup].low == low && sample[dup].req == req &&
+                sample[dup].alloc == alloc)
+                break;
+        if (dup == n_sample && n_sample < 4)
+        {
+            sample[n_sample].low = low;
+            sample[n_sample].req = req;
+            sample[n_sample].alloc = alloc;
+            n_sample++;
+        }
+    }
+    logf("[base] diag raw=%ld d0=%d d1=%d made=%d pid_recs=%d kmem_recs=%d "
+         "low21_hits=%d size_hits=%d both=%d want_low21=%#llx want_size=%llu\n",
+         raw_bytes, d0, d1, made, pid_recs, kmem_recs, low_hits, size_hits,
+         both_hits, want_site, want_size);
+    for (int k = 0; k < n_sample; k++)
+        logf("[base] diag sample low21=%#llx req=%llu alloc=%llu\n",
+             sample[k].low, sample[k].req, sample[k].alloc);
+}
+
 static unsigned long long calibrate_base(unsigned char *raw)
 {
     unsigned long long hist[64] = {0}, hcnt[64] = {0};
@@ -1773,7 +1892,11 @@ static unsigned long long calibrate_base(unsigned char *raw)
             n += n2;
     }
     if (n <= 0)
+    {
+        logf("[base] trace empty n=%ld d0=%d d1=%d made=%d\n",
+             n, d0, d1, made);
         return 0;
+    }
 
     {
         c = scan_timer_allocs(raw, (size_t)n, me, ptrs, 512, NULL);
@@ -1814,6 +1937,36 @@ static unsigned long long calibrate_base(unsigned char *raw)
                 }
             }
         }
+    }
+    if (c == 0)
+    {
+        unsigned id = 0, ka_id = 0, pa_id = 0, pf_id = 0;
+        int ka = read_event_id("kmem_cache_alloc", &id);
+
+        if (ka == 0)
+            ka_id = id;
+        id = 0;
+        int pa = read_event_id("mm_page_alloc", &id);
+
+        if (pa == 0)
+            pa_id = id;
+        id = 0;
+        int pf = read_event_id("mm_page_free", &id);
+
+        if (pf == 0)
+            pf_id = id;
+        log_calibration_records(raw, (size_t)n, me, n, d0, d1, made);
+        logf("[base] diag ids kmem_cache_alloc=%u(%d) mm_page_alloc=%u(%d) "
+             "mm_page_free=%u(%d)\n",
+             ka_id, ka, pa_id, pa, pf_id, pf);
+        log_trace_file("kmem_cache_alloc.enable",
+                       "events/kmem/kmem_cache_alloc/enable");
+        log_trace_file("kmem_cache_alloc.filter",
+                       "events/kmem/kmem_cache_alloc/filter");
+        log_trace_file("mm_page_alloc.enable",
+                       "events/kmem/mm_page_alloc/enable");
+        log_trace_file("rss_stat.trigger",
+                       "events/kmem/rss_stat/trigger");
     }
     {
         unsigned long long best = 0, bestc = 0;
