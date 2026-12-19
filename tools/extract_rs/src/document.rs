@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::report::{ConfInputs, CONF_TASK_FIELDS};
 
@@ -21,6 +21,7 @@ pub enum Node {
     Int(i64),
     Str(String),
     Obj(Vec<(String, Node)>),
+    Array(Vec<Node>),
 }
 
 impl Serialize for Node {
@@ -36,6 +37,13 @@ impl Serialize for Node {
                     map.serialize_entry(key, value)?;
                 }
                 map.end()
+            }
+            Node::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
             }
         }
     }
@@ -90,7 +98,7 @@ impl Node {
             Value::Bool(value) => Node::Bool(*value),
             Value::Number(value) => value.as_i64().map(Node::Int).unwrap_or(Node::Null),
             Value::String(value) => Node::Str(value.clone()),
-            Value::Array(_) => Node::Null,
+            Value::Array(items) => Node::Array(items.iter().map(Node::from_json).collect()),
             Value::Object(map) => Node::Obj(
                 map.iter()
                     .map(|(key, value)| (key.clone(), Node::from_json(value)))
@@ -728,6 +736,34 @@ fn render_entry(out: &mut String, key: &str, value: &Node, indent: usize) {
             let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
             out.push_str(&format!("{pad}{key} = \"{escaped}\"\n"));
         }
+        Node::Array(items) => {
+            out.push_str(&format!("{pad}{key} = {}\n", render_array(items)));
+        }
+    }
+}
+
+fn render_array(items: &[Node]) -> String {
+    let parts: Vec<String> = items.iter().map(render_inline).collect();
+    format!("[ {} ]", parts.join(", "))
+}
+
+fn render_inline(node: &Node) -> String {
+    match node {
+        Node::Null => "null".to_string(),
+        Node::Bool(value) => value.to_string(),
+        Node::Int(value) => value.to_string(),
+        Node::Str(value) => {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        }
+        Node::Obj(entries) => {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{key} = {}", render_inline(value)))
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Node::Array(items) => render_array(items),
     }
 }
 

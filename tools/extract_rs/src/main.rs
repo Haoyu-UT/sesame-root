@@ -15,6 +15,7 @@ use ghostlock_extract::derive::{
     ensure_rtmutex_43499_unpatched, relative_symbols,
 };
 use ghostlock_extract::cmdline::{self, BuiltinCmdline, CmdlineEvidence};
+use ghostlock_extract::cut;
 use ghostlock_extract::document;
 use ghostlock_extract::dtbo;
 use ghostlock_extract::error::{ExtractError, Result};
@@ -51,11 +52,11 @@ use ghostlock_extract::vendor_boot::{
 #[command(
     name = "ghostlock-extract",
     about = "Extract GhostLock kernel offsets from boot.img / arm64 Image / payload.bin / OTA URL",
-    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
+    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract --resolve-profile profile.conf --out transport.json\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
 )]
 struct Cli {
     /// boot.img, raw arm64 Image, gzip Image, payload.bin, OTA ZIP, or http(s) OTA URL
-    image: PathBuf,
+    image: Option<PathBuf>,
     /// kallsyms text file (e.g. dumped from /proc/kallsyms); when omitted the
     /// embedded kallsyms table is recovered from the kernel image
     #[arg(long)]
@@ -244,6 +245,16 @@ struct Cli {
     /// ask for missing sidecar images, the lock plan/source and the stride
     #[arg(long)]
     interactive: bool,
+    /// resolve a v4 HOCON profile into the native transport JSON
+    /// (--load-prebuilt-profile input): reduce devices, fill execution defaults,
+    /// validate, prompt for the run choices (route, carrier, lock source) and
+    /// write the canonical JSON to --out (or stdout)
+    #[arg(long, value_name = "PROFILE")]
+    resolve_profile: Option<PathBuf>,
+    /// directory searched for `include` targets of --resolve-profile
+    /// (default: the profile's own directory)
+    #[arg(long, value_name = "DIR")]
+    include_dir: Option<PathBuf>,
     /// interactive prompt protocol: text (terminal menus on stderr, answers on
     /// stdin) or json (one JSON object per line on stdout, answers on stdin)
     #[arg(long, value_parser = ["text", "json"], default_value = "text")]
@@ -440,13 +451,17 @@ struct PreparedInputs {
 /// Resolve the analysis inputs from the CLI flags and, for a payload/OTA
 /// input, extract the needed partitions once for the whole session.
 fn prepare_inputs(cli: &Cli) -> Result<PreparedInputs> {
-    let mut boot_path = cli.image.clone();
+    let image = cli
+        .image
+        .as_ref()
+        .ok_or_else(|| ExtractError::new("an input image is required"))?;
+    let mut boot_path = image.clone();
     let mut xbl_path = cli.xbl_config.clone();
     let mut uefi_path = cli.uefi.clone();
     let mut vendor_boot_path = cli.vendor_boot.clone();
     let mut dtbo_path = cli.dtbo.clone();
     let work_root = cli.work_dir.clone().unwrap_or_else(std::env::temp_dir);
-    let payload_work_dir = payload::looks_like_payload(cli.image.to_string_lossy().as_ref())
+    let payload_work_dir = payload::looks_like_payload(image.to_string_lossy().as_ref())
         .then(|| work_root.join(format!("ghostlock-payload-{}", std::process::id())));
     /* Lives for the whole pass: the extracted boot/sidecar paths are read
      * after the payload block, so the directory must survive until the pass
@@ -457,7 +472,7 @@ fn prepare_inputs(cli: &Cli) -> Result<PreparedInputs> {
 
     if let Some(work_dir) = &payload_work_dir {
         let work_dir = work_dir.clone();
-        let input = cli.image.to_string_lossy();
+        let input = image.to_string_lossy();
         // Header + manifest only, then selective download of the partitions
         // the analysis needs; an empty list would pull the whole payload.
         let meta_view = payload::open_payload_meta(&input)
@@ -3666,6 +3681,27 @@ fn detect_soc_family_props() -> Option<String> {
     Some(classify_soc_family(&parts.join(" ")).to_string())
 }
 
+/// The device identity candidates in priority order (the app's
+/// `DeviceIdentity.candidates(Build.DEVICE, aliases)`): the distinct non-empty
+/// product, vendor and boot-image device properties, no generic filtering (the
+/// profile map may name any of them).
+fn detect_device_candidates_props() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in [
+        "ro.product.device",
+        "ro.product.vendor.device",
+        "ro.product.bootimage.device",
+    ] {
+        let Some(value) = getprop(key) else { continue };
+        let name = value.trim();
+        if name.is_empty() || out.iter().any(|entry| entry.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        out.push(name.to_string());
+    }
+    out
+}
+
 /// Detect the device codename from Android properties in the interactive
 /// session when `--device` was not given, with the app's generic-name filter.
 fn detect_device_key_props() -> Option<String> {
@@ -3804,13 +3840,75 @@ fn run_interactive(cli: &mut Cli) -> Result<i32> {
     outcome
 }
 
+/// `--resolve-profile`: cut a v4 HOCON profile into the native transport JSON,
+/// prompting for the run choices (route, carrier, lock source) when needed.
+fn run_resolve_profile(cli: &Cli) -> Result<i32> {
+    let path = cli
+        .resolve_profile
+        .as_ref()
+        .ok_or_else(|| ExtractError::new("--resolve-profile requires a profile path"))?;
+    let release = running_kernel_release()
+        .ok_or_else(|| ExtractError::new("cannot determine the running kernel release"))?;
+    let devices = if let Some(device) = cli.device.as_deref() {
+        vec![device.to_string()]
+    } else {
+        detect_device_candidates_props()
+    };
+    let soc_family = cli
+        .soc_family
+        .clone()
+        .or_else(detect_soc_family_props)
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut request = cut::CutRequest::new(release.clone(), devices, soc_family);
+    request.route = cli.route.clone();
+    let stdin = std::io::stdin();
+    let stderr = std::io::stderr();
+    let mut reader = stdin.lock();
+    let mut writer = stderr.lock();
+    let mut prompter = cut::TerminalPrompter::new(&mut reader, &mut writer);
+    let result = cut::resolve_profile_file(
+        path,
+        cli.include_dir.as_deref(),
+        &request,
+        &mut prompter,
+    )?;
+    drop(prompter);
+    drop(writer);
+    eprintln!(
+        "info: profile resolved: release={} device={} route={} carrier={} lock_source={} pipeline=ghostlock",
+        release,
+        result.device.as_deref().unwrap_or("(none)"),
+        result.route,
+        result.carrier,
+        if result.lock_source.is_empty() {
+            "(none)"
+        } else {
+            result.lock_source.as_str()
+        },
+    );
+    if let Some(out) = &cli.out {
+        std::fs::write(out, result.json.as_bytes())
+            .map_err(|err| ExtractError::new(format!("{}: {err}", out.display())))?;
+        eprintln!("info: transport document written to {}", out.display());
+    } else {
+        print!("{}", result.json);
+    }
+    Ok(0)
+}
+
 fn main() {
     let mut cli = Cli::parse();
     if cli.interactive && cli.format != "conf" {
         eprintln!("error: --interactive requires --format conf");
         std::process::exit(2);
     }
-    let outcome = if cli.interactive {
+    if cli.resolve_profile.is_some() && cli.interactive {
+        eprintln!("error: --resolve-profile cannot be combined with --interactive");
+        std::process::exit(2);
+    }
+    let outcome = if cli.resolve_profile.is_some() {
+        run_resolve_profile(&cli)
+    } else if cli.interactive {
         run_interactive(&mut cli)
     } else {
         run(&cli)
@@ -4019,7 +4117,7 @@ mod tests {
             argv.push(family.to_string());
         }
         let mut cli = Cli::parse_from(argv);
-        cli.image = PathBuf::from("boot.img");
+        cli.image = Some(PathBuf::from("boot.img"));
         cli
     }
 

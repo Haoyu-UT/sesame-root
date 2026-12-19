@@ -181,13 +181,28 @@ fn device_preset_node(defaults: &DeviceDefaults) -> Node {
 /// The merged execution tuning for [device]: common tuning plus the matching
 /// device preset (`execution-tuning.conf` merged with `device_defaults.conf`).
 pub fn execution_tuning(device: Option<&str>) -> Node {
+    let devices: Vec<String> = device
+        .map(|name| vec![name.to_string()])
+        .unwrap_or_default();
+    execution_tuning_for(&devices)
+}
+
+/// The merged execution tuning for the device identity candidates, in order
+/// (the app's `readDeviceExecutionDefaults`): the first candidate matching a
+/// `device_defaults` entry wins.
+pub fn execution_tuning_for(devices: &[String]) -> Node {
     let mut tuning = tuning_node();
-    if let Some(name) = device {
+    for candidate in devices {
+        let name = candidate.trim();
+        if name.is_empty() {
+            continue;
+        }
         if let Some(defaults) = DEVICE_DEFAULTS
             .iter()
-            .find(|entry| entry.device.eq_ignore_ascii_case(name.trim()))
+            .find(|entry| entry.device.eq_ignore_ascii_case(name))
         {
             document::merge(&mut tuning, &device_preset_node(defaults));
+            break;
         }
     }
     tuning
@@ -397,33 +412,81 @@ fn normalize_execution(execution: &Node, syscall: Option<&str>) -> Node {
 
 /// Reduce `devices` to the running device's entry, mirroring
 /// `PerDevicePhys.resolveFor`: a null/absent map is the native default, an
-/// empty object is left alone, and a map that does not name [device] is a
-/// refusal.
-fn reduce_devices(document: &mut Node, device: Option<&str>) -> Result<()> {
-    let Some(devices) = member(document, "devices") else {
-        return Ok(());
+/// empty object is left alone, and a map that does not name one of the
+/// [devices] candidates is a refusal. Returns the matched entry key (None when
+/// the document carries no device map).
+pub fn reduce_devices(document: &mut Node, devices: &[String]) -> Result<Option<String>> {
+    let Some(devices_node) = member(document, "devices") else {
+        return Ok(None);
     };
-    let entries = match devices {
-        Node::Null => return Ok(()),
-        Node::Obj(entries) if entries.is_empty() => return Ok(()),
-        Node::Obj(entries) => entries,
+    match devices_node {
+        Node::Null => return Ok(None),
+        Node::Obj(entries) if entries.is_empty() => return Ok(None),
+        Node::Obj(_) => {}
         _ => return Err(ExtractError::new("devices: not an object")),
+    }
+    let candidates: Vec<String> = {
+        let mut seen: Vec<String> = Vec::new();
+        for candidate in devices {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() || seen.iter().any(|entry| entry.eq_ignore_ascii_case(trimmed)) {
+                continue;
+            }
+            seen.push(trimmed.to_string());
+        }
+        seen
     };
-    let Some(device) = device.map(str::trim).filter(|name| !name.is_empty()) else {
-        return Err(ExtractError::new(
-            "the profile's devices map does not name this device",
-        ));
+    let entries = match member(document, "devices") {
+        Some(Node::Obj(entries)) => entries,
+        _ => unreachable!("checked above"),
     };
-    let Some((key, entry)) = entries
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(device))
-    else {
+    let matched = candidates.iter().find_map(|candidate| {
+        entries
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(candidate))
+            .map(|(key, entry)| (key.clone(), entry.clone()))
+    });
+    let Some((key, entry)) = matched else {
+        let label = if candidates.is_empty() {
+            "this device".to_string()
+        } else {
+            candidates.join("/")
+        };
         return Err(ExtractError::new(format!(
-            "the profile's devices map does not name {device}"
+            "the profile's devices map does not name {label}"
         )));
     };
-    let reduced = Node::Obj(vec![(key.clone(), entry.clone())]);
+    let reduced = Node::Obj(vec![(key.clone(), entry)]);
     set_member(document, "devices", reduced);
+    Ok(Some(key))
+}
+
+/// Reduce with a single optional device identity (the probe path).
+fn reduce_devices_one(document: &mut Node, device: Option<&str>) -> Result<()> {
+    let devices: Vec<String> = device
+        .map(|name| vec![name.to_string()])
+        .unwrap_or_default();
+    reduce_devices(document, &devices).map(|_| ())
+}
+
+/// Fill `ghostlock.execution` from the bundled tuning + device defaults + route
+/// presets, the document's own non-null values winning (mirrors
+/// `ProfileMerger.fillExecutionDefaults`). No-op when `ghostlock` is not an
+/// object.
+pub fn fill_execution(document: &mut Node, devices: &[String]) -> Result<()> {
+    let ghostlock = member_mut(document, "ghostlock");
+    let Some(Node::Obj(_)) = ghostlock.as_deref() else {
+        return Ok(());
+    };
+    let ghostlock = ghostlock.expect("checked above");
+    let mut execution = execution_tuning_for(devices);
+    if let Some(document_execution) = member(ghostlock, "execution") {
+        if matches!(document_execution, Node::Obj(_)) {
+            document::merge(&mut execution, &document_execution.clone());
+        }
+    }
+    fill_route_presets(&mut execution);
+    set_member(ghostlock, "execution", execution);
     Ok(())
 }
 
@@ -446,7 +509,7 @@ pub fn transport_node(document: &Node, device: Option<&str>) -> Result<Node> {
         }
     }
     let mut resolved = document.clone();
-    reduce_devices(&mut resolved, device)?;
+    reduce_devices_one(&mut resolved, device)?;
     if matches!(
         member(&resolved, "kernel").and_then(|kernel| member(kernel, "kdp")),
         Some(Node::Bool(true))
@@ -464,7 +527,10 @@ pub fn transport_node(document: &Node, device: Option<&str>) -> Result<Node> {
         Some(Node::Str(name)) => Some(name.clone()),
         _ => None,
     };
-    let mut execution = execution_tuning(device);
+    let devices: Vec<String> = device
+        .map(|name| vec![name.to_string()])
+        .unwrap_or_default();
+    let mut execution = execution_tuning_for(&devices);
     if let Some(document_execution) = member(ghostlock, "execution") {
         if matches!(document_execution, Node::Obj(_)) {
             document::merge(&mut execution, &document_execution.clone());
@@ -476,6 +542,56 @@ pub fn transport_node(document: &Node, device: Option<&str>) -> Result<Node> {
     set_member(&mut resolved, "mode", Node::Null);
     set_member(&mut resolved, "safe_mode", Node::Bool(false));
     Ok(resolved)
+}
+
+/// Apply the run choices to a resolved document and render the canonical
+/// transport JSON (the run path's `ProfileTransport.document`): pin the
+/// syscall and carrier, normalize the execution block for the selected route
+/// and write `mode`/`safe_mode`. The document must already have its devices
+/// reduced and its execution defaults filled.
+pub fn render_run_transport(
+    document: &Node,
+    route: Option<&str>,
+    carrier: Option<&str>,
+    pipeline: Option<&str>,
+    safe_mode: bool,
+) -> Result<String> {
+    let mut resolved = document.clone();
+    {
+        let ghostlock = member_mut(&mut resolved, "ghostlock");
+        let Some(Node::Obj(_)) = ghostlock.as_deref() else {
+            return Err(ExtractError::new("the profile has no ghostlock block"));
+        };
+        let ghostlock = ghostlock.expect("checked above");
+        let syscall = match route {
+            Some(name) => Some(name.to_string()),
+            None => match member(ghostlock, "syscall") {
+                Some(Node::Str(name)) => Some(name.clone()),
+                _ => None,
+            },
+        };
+        if let Some(name) = route {
+            set_member(ghostlock, "syscall", Node::Str(name.to_string()));
+        }
+        if let Some(name) = carrier {
+            set_member(ghostlock, "carrier", Node::Str(name.to_string()));
+        }
+        if let Some(execution) = member(ghostlock, "execution") {
+            if matches!(execution, Node::Obj(_)) {
+                let normalized = normalize_execution(execution, syscall.as_deref());
+                set_member(ghostlock, "execution", normalized);
+            }
+        }
+    }
+    set_member(
+        &mut resolved,
+        "mode",
+        pipeline
+            .map(|name| Node::Str(name.to_string()))
+            .unwrap_or(Node::Null),
+    );
+    set_member(&mut resolved, "safe_mode", Node::Bool(safe_mode));
+    Ok(render_canonical_json(&resolved))
 }
 
 /// Render the canonical transport JSON exactly like `ProfileDocument.renderJson`:
@@ -515,6 +631,24 @@ fn write_value(out: &mut String, node: &Node, depth: usize) {
             }
             out.push_str(&"  ".repeat(depth));
             out.push('}');
+        }
+        Node::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            let pad = "  ".repeat(depth + 1);
+            for (index, item) in items.iter().enumerate() {
+                out.push_str(&pad);
+                write_value(out, item, depth + 1);
+                if index != items.len() - 1 {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&"  ".repeat(depth));
+            out.push(']');
         }
     }
 }
