@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,11 +66,15 @@ namespace ghostlock::attack {
         pr_info("debug.execution.end\n");
     }
 
-    /* Entries carry a phys load address only when measured; otherwise MTK uses
-     * the DRAM base, xring its constant, qcom its GKI version. */
+    /* Only an explicitly detected Qualcomm may fall back to the compiled
+     * physical pair (its GKI version); every other platform must carry both
+     * halves in the profile. */
     void resolve_profile_addresses(void) {
-        if (session::g_exploit_session.addresses.init(&session::g_exploit_session.profile) != 0)
+        if (session::g_exploit_session.addresses.init(&session::g_exploit_session.profile) != 0) {
+            pr_error("profile address resolution failed errno=%d: non-Qualcomm platforms "
+                     "require profile devices.phys.load and devices.phys.offset\n", errno);
             throw FatalError{};
+        }
         pr_info("soc: %s; kernel_phys_load=0x%llx\n",
                 session::g_exploit_session.addresses.soc_name(&session::g_exploit_session.profile),
                 (unsigned long long) session::g_exploit_session.addresses.phys_load());

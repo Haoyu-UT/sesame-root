@@ -58,6 +58,10 @@ class BuiltinProfilesTest {
             preferences = context.getSharedPreferences("builtin-profiles-$file", 0)
                 .also { it.edit().clear().commit() },
             deviceCodename = device,
+            /* A Qualcomm identity: profiles whose pair is defaulted are tested
+             * under the platform that owns the compiled default; every other
+             * bundled profile carries both halves explicitly. */
+            socName = "Qualcomm SM8475",
         )
     }
 

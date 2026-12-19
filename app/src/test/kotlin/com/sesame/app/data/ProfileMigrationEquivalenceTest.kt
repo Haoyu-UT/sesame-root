@@ -139,6 +139,7 @@ class ProfileMigrationEquivalenceTest {
                 .also { it.edit().clear().commit() },
             deviceCodename = device,
             deviceAliases = emptyList(),
+            socName = "Qualcomm SM8475",
         )
 
     private companion object {

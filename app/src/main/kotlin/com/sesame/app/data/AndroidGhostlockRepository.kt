@@ -23,9 +23,13 @@ import com.sesame.app.domain.model.HandoffResolution
 import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.ImportedEvidence
 import com.sesame.app.domain.model.KernelSnapshot
+import com.sesame.app.domain.model.PhysSource
+import com.sesame.app.domain.model.physRequiredFromLines
+import com.sesame.app.domain.model.physRule
 import com.sesame.app.domain.model.physSourceFromLines
 import com.sesame.app.domain.model.requiredImagesFromLines
 import com.sesame.app.domain.model.requiresBootImageFromLines
+import com.sesame.app.domain.model.socFamilyOf
 import com.sesame.app.domain.model.MeasuredFactInfo
 import com.sesame.app.domain.model.MeasuredKernelInfo
 import com.sesame.app.domain.model.MeasurementMergeRow
@@ -458,6 +462,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                         "writing a device-less document (devices = null)",
                 )
             }
+            val socName = resolveSocName()
             val args = buildList {
                 add(input)
                 if (xblPath != null) {
@@ -480,6 +485,13 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     add("--device")
                     add(deviceKey)
                 }
+                add("--soc-family")
+                add(
+                    socFamilyOf(
+                        socName,
+                        DeviceIdentity.systemProperty("ro.board.platform"),
+                    ),
+                )
                 /* --format conf: the extractor output is already the flattened
                  * v4 document (no includes, credential template inlined), so
                  * no conversion is needed. */
@@ -568,9 +580,14 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 return ParseResult.Ambiguous(routes, options)
             }
             if (code != 0 || !parsedFile.isFile) {
+                val reason = captured.lastOrNull { it.trim().startsWith("error:") }
+                    ?.substringAfter("error:")
+                    ?.trim()
                 return ParseResult.Failed(
                     code,
+                    reason = reason,
                     requiredImages = requiredImagesFromLines(captured),
+                    physRequired = physRequiredFromLines(captured),
                     requiresBootImage = requiresBootImageFromLines(captured),
                 )
             }
@@ -589,7 +606,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
              * `ghostlock.anchor`. The presence checks read those, not the
              * retired top-level spellings. */
             val resolved = filtered.map { resolvedForDevice(it, deviceCandidates) }
-            val missing = missingSidecarFields(resolved)
+            val missing = missingSidecarFields(resolved, socName)
             val name = parsedDocumentName(releases)
             val anchor = parseEntries(document)
                 ?.firstNotNullOfOrNull { it.asValueMap() }
@@ -608,6 +625,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                  * wrote; its presence is the derived fact. */
                 timerDerived = filtered.any { it["timer"] != null },
                 requiredImages = requiredImagesFromLines(captured),
+                physRequired = physRequiredFromLines(captured),
                 requiresBootImage = requiresBootImageFromLines(captured),
                 documentText = document,
                 options = options,
@@ -2268,8 +2286,16 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             PerDevicePhys.resolveFor(entry, candidates).document
         }.getOrDefault(entry)
 
-    private fun missingSidecarFields(entries: List<ValueMap>): Set<String> =
-        if (entries.isNotEmpty() && entries.all { ProfileResolver.physOf(it).first == null }) {
+    /**
+     * Fields a sidecar could still supply that this platform actually requires.
+     * A null physical half on Qualcomm is the compiled default, not a gap, so
+     * it never produces a missing-field warning there.
+     */
+    private fun missingSidecarFields(entries: List<ValueMap>, socName: String): Set<String> =
+        if (physRule(socName).load == PhysSource.Required &&
+            entries.isNotEmpty() &&
+            entries.all { ProfileResolver.physOf(it).first == null }
+        ) {
             val device = entries.firstOrNull()?.get("devices").asValueMap()?.keys?.firstOrNull()
             setOf(if (device != null) "devices.$device.phys.load" else "devices.*.phys.load")
         } else {

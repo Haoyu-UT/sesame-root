@@ -21,6 +21,10 @@ pub struct Meta {
     /// The golden-profile set is the candidates minus the non-shipping ones.
     pub profile_provenance: Option<String>,
     pub phys: Option<u64>,
+    pub phys_offset: Option<u64>,
+    /// Explicit SoC family for the physical-pair fail-closed rule. Derived
+    /// from the entry's `soc` line when absent.
+    pub soc_family: Option<String>,
     /// Phone codename the entry's sidecars belong to; drives the --device cut.
     /// This is the primary device (the first of [devices]).
     pub device: Option<String>,
@@ -47,8 +51,37 @@ impl Meta {
     }
 }
 
+/// True when the entry carries a sidecar with one of the given file names,
+/// either at its root or under `devices/<codename>/`.
+fn glob_matches(dir: &Path, name: &str) -> bool {
+    let name = name.trim_end_matches('*');
+    let check = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|file| file.starts_with(name))
+                })
+            })
+            .unwrap_or(false)
+    };
+    if check(dir) {
+        return true;
+    }
+    std::fs::read_dir(dir.join("devices"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().is_dir() && check(&entry.path()))
+        })
+        .unwrap_or(false)
+}
+
 fn parse_phys(text: &str) -> Option<u64> {
-    let text = text.trim();
+    // meta values may carry a parenthetical derivation note after the number.
+    let text = text.split_whitespace().next()?.trim();
     match text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
@@ -66,6 +99,9 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
     let mut corpus = None;
     let mut profile_provenance = None;
     let mut phys = None;
+    let mut phys_offset = None;
+    let mut soc = None;
+    let mut soc_family = None;
     let mut device = None;
     let mut devices: Vec<String> = Vec::new();
     let mut image = None;
@@ -85,6 +121,11 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
                 profile_provenance = Some(value.trim_matches('"').to_string())
             }
             "phys" => phys = parse_phys(value),
+            "phys_offset" => phys_offset = parse_phys(value),
+            "soc" => soc = Some(value.to_string()),
+            "soc_family" => {
+                soc_family = Some(value.trim_matches('"').to_string())
+            }
             "device" => device = Some(value.trim_matches('"').to_string()),
             "devices" => devices.extend(
                 value
@@ -145,12 +186,37 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
             None
         }
     };
+    /* The corpus invocation passes the same family the app would pass. The
+     * entry's `soc` line is the recorded witness; blank/old entries with a
+     * Qualcomm sidecar are qcom; everything else is unknown. */
+    if soc_family.is_none() {
+        let lower = soc.unwrap_or_default().to_lowercase();
+        let family = if lower.contains("unisoc")
+            || lower.contains("sprd")
+            || lower.contains("spreadtrum")
+        {
+            "unknown"
+        } else if lower.contains("mediatek") || lower.contains("mtk") {
+            "mtk"
+        } else if lower.contains("google") {
+            "google"
+        } else if lower.contains("qualcomm") || lower.contains("qcom") || lower == "qc" {
+            "qcom"
+        } else if glob_matches(&dir, "xbl_config.*") || glob_matches(&dir, "uefi.img") {
+            "qcom"
+        } else {
+            "unknown"
+        };
+        soc_family = Some(family.to_string());
+    }
     Some(Meta {
         dir: dir.to_path_buf(),
         release,
         corpus,
         profile_provenance,
         phys,
+        phys_offset,
+        soc_family,
         device,
         devices,
         image,
@@ -242,6 +308,12 @@ fn build_command(bin: &str, meta: &Meta, sidecar_dir: &Path, accepted: Option<&A
      * meta-stated load the sidecar cannot prove (the tegu Pixel 9a). */
     if let Some(phys) = meta.phys {
         command.arg("--phys").arg(format!("0x{phys:x}"));
+    }
+    if let Some(offset) = meta.phys_offset {
+        command.arg("--phys-offset").arg(format!("0x{offset:x}"));
+    }
+    if let Some(family) = &meta.soc_family {
+        command.arg("--soc-family").arg(family);
     }
     command.args(sidecar_args(sidecar_dir));
     if let Some(accepted) = accepted {

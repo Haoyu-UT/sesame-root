@@ -31,6 +31,9 @@
     <string name="parse_phys_attach_uefi">附加 uefi.img（推荐）</string>
     <string name="parse_phys_attach_dtbo">附加 dtbo.img（推荐）</string>
     <string name="parse_phys_skip">跳过（物理地址可能不完整）</string>
+    <string name="parse_phys_skip_default">跳过（使用默认物理地址）</string>
+    <string name="parse_phys_skip_timer_only">跳过（仅生成定时器配置）</string>
+    <string name="parse_phys_skip_no_profile">跳过（无法生成配置）</string>
     <string name="parse_phys_required_hint">没有编译默认值；跳过则无法生成 GhostLock。</string>
     <string name="parse_phys_default_hint">本机有编译默认值；跳过仍使用默认值。</string>
     <string name="parse_phys_timer_hint">跳过则只生成 98260 定时器路线。</string>
@@ -42,8 +45,12 @@
     <string name="parse_required_attach_dtbo">附加 dtbo.img</string>
     <string name="parse_required_skip_fail">跳过（无法生成配置）</string>
     <string name="parse_required_skip_timer">跳过（定时器路线不可用）</string>
+    <string name="parse_required_phys_vendor_boot_message">本平台无默认物理地址；请附加 vendor_boot.img 提供加载地址与 DRAM 基址。</string>
+    <string name="parse_required_phys_dtbo_message">vendor_boot 不含可用 /memory；请附加 dtbo.img 提供 DRAM 基址。</string>
     <string name="parse_required_skipped">已跳过：启动命令行未知，无法推导定时器布局，且该内核的原生路线已修复。</string>
+    <string name="parse_required_skipped_phys">物理地址不完整，无法生成配置。</string>
     <string name="parse_required_boot_header">该内核的定时器布局需要 boot 镜像头。请改用 boot.img 重新解析，并附加 vendor_boot.img。</string>
+    <string name="parse_failed_phys">物理地址不完整</string>
     <string name="parse_url_title">完整包链接</string>
     <string name="parse_url_hint">粘贴完整 OTA zip 链接</string>
     <string name="parse_start">开始解析</string>
@@ -55,6 +62,7 @@
     <string name="parse_failed_url">OTA 链接无效</string>
     <string name="parse_missing_phys_hint">缺少内核物理对（devices.&lt;codename&gt;.phys.load），附加 xbl_config.img 或 uefi.img 后重新解析可补齐</string>
     <string name="parse_missing_phys_mediatek">缺少物理地址，GhostLock 无法运行；请附加 vendor_boot 或 dtbo。</string>
+    <string name="parse_missing_phys_platform">缺少物理地址，GhostLock 无法运行；请提供 phys.load 与 phys.offset。</string>
     <string name="parse_result_title">解析结果</string>
     <string name="route_choice_title">路线</string>
     <string name="route_choice_timer_label">%1$s（通过 Shizuku）</string>

@@ -79,6 +79,16 @@ struct Cli {
     /// kernel physical load address (hex or decimal); overrides defaults
     #[arg(long, value_parser = parse_int)]
     phys: Option<u64>,
+    /// kernel physical offset (DRAM base, hex or decimal); fallback when no
+    /// vendor_boot/dtbo DTB supplies it. Explicit operator source.
+    #[arg(long, value_parser = parse_int)]
+    phys_offset: Option<u64>,
+    /// SoC family of the target device: qcom, mtk, google, xring or unknown.
+    /// Only qcom may leave the physical pair incomplete; the others fail
+    /// closed. Default: inferred from the supplied sidecars (qcom for
+    /// xbl_config/uefi, mtk for MediaTek images), else unknown.
+    #[arg(long, value_parser = ["qcom", "mtk", "google", "xring", "unknown"])]
+    soc_family: Option<String>,
     /// the phone codename the physical pair belongs to; --format conf records
     /// it as `devices.<codename>.phys`. With --options-out the superset records
     /// this device's derivation; the store harness runs once per device and
@@ -555,6 +565,12 @@ fn run(cli: &Cli) -> Result<i32> {
                 }
                 Err(err) => eprintln!("warning: dtbo parse failed: {err}"),
             }
+        }
+    }
+    if vendor_boot_phys_offset.is_none() {
+        if let Some(offset) = cli.phys_offset {
+            eprintln!("info: --phys-offset; kernel_phys_offset=0x{offset:x}");
+            vendor_boot_phys_offset = Some(offset);
         }
     }
 
@@ -2190,6 +2206,45 @@ fn run(cli: &Cli) -> Result<i32> {
             stage1: stage1.clone(),
             umh: umh_facts.as_ref(),
         };
+        /* Fail closed on non-Qualcomm platforms: a GhostLock document must
+         * carry both physical fields there (only Qualcomm has compiled
+         * defaults). A derived timer block becomes the loadable timer-only
+         * document; without one no profile is written. */
+        let soc_family = effective_soc_family(
+            cli,
+            &boot,
+            phys_source,
+            xbl_path.is_some(),
+            uefi_path.is_some(),
+        );
+        let needs_phys = !facts_only
+            && pipeline_order
+                .iter()
+                .any(|pipeline| pipeline == "ghostlock" || pipeline == "dirtyfrag");
+        let pair_complete = kernel_phys_load.is_some() && kernel_phys_offset.is_some();
+        let phys_blocked = needs_phys && soc_family != "qcom" && !pair_complete;
+        let phys_timer_only = phys_blocked && timer_fragment.is_some();
+        if phys_blocked {
+            eprintln!("info: phys_required=1");
+            eprintln!(
+                "warning: physical layout incomplete on {soc_family}: \
+                 kernel_phys_load and kernel_phys_offset are both required \
+                 (no compiled default on this platform)"
+            );
+            if soc_family == "mtk" {
+                eprintln!("info: sidecar_required=vendor_boot,dtbo");
+            }
+            if timer_fragment.is_none() {
+                eprintln!(
+                    "error: refusing to write a GhostLock profile without the \
+                     physical pair; attach the missing sidecar image(s)"
+                );
+                return Ok(8);
+            }
+            eprintln!(
+                "info: physical pair incomplete; emitting the 98260 timer-only document"
+            );
+        }
         /* The option superset, built once the common profile facts exist: it
          * feeds the conf superset (the app's route picker) and, with
          * --options-out, the store document. A route ambiguity no longer stops
@@ -2278,10 +2333,11 @@ fn run(cli: &Cli) -> Result<i32> {
             if let Some(fragment) = timer_fragment.as_ref() {
                 document::merge(&mut superset.document, fragment);
             }
-            if facts_only {
-                /* No native route exists on this image: a route superset would
-                 * advertise routes the kernel cannot run. State the facts-only
-                 * document (with the timer block) instead. */
+            if facts_only || phys_timer_only {
+                /* No native route exists on this image (or its physical pair
+                 * cannot be resolved): a route superset would advertise
+                 * routes the kernel cannot run. State the loadable
+                 * facts/timer-only document instead. */
                 superset.document = report::conf_document(
                     &inputs,
                     cli.device.as_deref(),
@@ -2310,7 +2366,7 @@ fn run(cli: &Cli) -> Result<i32> {
             }
             superset
         };
-        if ambiguous && !facts_only {
+        if ambiguous && !facts_only && !phys_timer_only {
             return Ok(7);
         }
         if cli.explain {
@@ -2333,9 +2389,9 @@ fn run(cli: &Cli) -> Result<i32> {
             .iter()
             .filter(|route| route.verdict == "feasible")
             .count();
-        if facts_only {
-            /* The native route is patched; the document is the shared kernel
-             * facts plus the timer block, and cannot run natively. */
+        if facts_only || phys_timer_only {
+            /* Timer-only document: the native route is patched, or its physical
+             * pair is incomplete on a platform with no compiled default. */
             report::render_conf_facts_only_with_timer(
                 &inputs,
                 cli.device.as_deref(),
@@ -2687,6 +2743,38 @@ fn parse_timer_layout(values: &[String]) -> Result<BTreeMap<String, u64>> {
     Ok(out)
 }
 
+/// The SoC family used by the physical-pair fail-closed rule. An explicit
+/// `--soc-family` wins; otherwise infer only from positive evidence (Qualcomm
+/// xbl_config/uefi, or a MediaTek image/vendor_boot) and fall back to unknown.
+fn effective_soc_family(
+    cli: &Cli,
+    boot: &BootImage,
+    phys_source: &str,
+    xbl_attached: bool,
+    uefi_attached: bool,
+) -> &'static str {
+    if let Some(family) = cli.soc_family.as_deref() {
+        return match family {
+            "qcom" => "qcom",
+            "mtk" => "mtk",
+            "google" => "google",
+            "xring" => "xring",
+            _ => "unknown",
+        };
+    }
+    if xbl_attached
+        || uefi_attached
+        || phys_source.starts_with("xbl_config")
+        || phys_source.starts_with("uefi")
+    {
+        "qcom"
+    } else if boot.mtk_lz4 || boot.mtk_gzip || phys_source.contains("MediaTek") {
+        "mtk"
+    } else {
+        "unknown"
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match run(&cli) {
@@ -2888,7 +2976,44 @@ register provenance across branches; supply it in the profile (see the design do
 
 #[cfg(test)]
 mod tests {
-    use super::selinux_layout;
+    use super::{effective_soc_family, selinux_layout, Cli};
+    use clap::Parser;
+    use ghostlock_extract::boot::BootImage;
+    use std::path::PathBuf;
+
+    fn cli_with_family(family: Option<&str>) -> Cli {
+        let mut argv = vec!["ghostlock-extract".to_string(), "boot.img".to_string()];
+        if let Some(family) = family {
+            argv.push("--soc-family".to_string());
+            argv.push(family.to_string());
+        }
+        let mut cli = Cli::parse_from(argv);
+        cli.image = PathBuf::from("boot.img");
+        cli
+    }
+
+    fn dummy_boot(mtk_lz4: bool, mtk_gzip: bool) -> BootImage {
+        BootImage {
+            kernel: Vec::new(),
+            header_version: None,
+            cmdline: None,
+            mtk_lz4,
+            mtk_gzip,
+        }
+    }
+
+    #[test]
+    fn soc_family_requires_positive_evidence_without_a_flag() {
+        let bare = dummy_boot(false, false);
+        let qc = dummy_boot(false, false);
+        let mtk = dummy_boot(true, false);
+        assert_eq!(effective_soc_family(&cli_with_family(None), &bare, "unset", false, false), "unknown");
+        assert_eq!(effective_soc_family(&cli_with_family(None), &qc, "xbl_config FDT", true, false), "qcom");
+        assert_eq!(effective_soc_family(&cli_with_family(None), &bare, "uefi memory map", false, true), "qcom");
+        assert_eq!(effective_soc_family(&cli_with_family(None), &mtk, "unset", false, false), "mtk");
+        assert_eq!(effective_soc_family(&cli_with_family(Some("qcom")), &mtk, "unset", false, false), "qcom");
+        assert_eq!(effective_soc_family(&cli_with_family(Some("unknown")), &qc, "xbl_config FDT", true, false), "unknown");
+    }
 
     #[test]
     fn selinux_layout_reads_the_measured_release_table() {

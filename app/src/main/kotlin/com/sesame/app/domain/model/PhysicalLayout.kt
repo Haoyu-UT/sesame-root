@@ -2,6 +2,14 @@ package com.sesame.app.domain.model
 
 import java.util.Locale
 
+private fun socTokens(socName: String): List<String> =
+    socName.lowercase(Locale.ROOT)
+        .split(Regex("[^a-z0-9]+"))
+        .filter { it.isNotEmpty() }
+
+private fun String.startsWithAny(vararg prefixes: String): Boolean =
+    prefixes.any { startsWith(it) }
+
 /** True when the runtime SoC string names a MediaTek part. */
 internal fun isMediaTekSoc(socName: String): Boolean {
     val soc = socName.lowercase(Locale.ROOT)
@@ -9,23 +17,54 @@ internal fun isMediaTekSoc(socName: String): Boolean {
         /* ro.soc.model / ro.board.platform are `MTxxxx` on MediaTek; mirror the
          * native detector's prefix rule. */
         soc.startsWith("mt") ||
-        soc.contains("dimensity") || soc.contains("helio")
+        soc.contains("dimensity") || soc.contains("helio") ||
+        socTokens(socName).any { it.startsWithAny("mt") }
 }
 
-/** True when the runtime SoC string names a Qualcomm part. */
-internal fun isQualcommSoc(socName: String): Boolean {
-    val soc = socName.lowercase(Locale.ROOT)
-    return soc.contains("qualcomm") || soc.contains("qti") || soc.contains("snapdragon")
+/**
+ * True when the runtime SoC string names a Qualcomm part. Mirrors the native
+ * classifier: explicit vendor tokens, or a model/platform token with the
+ * Qualcomm `SM`/`SDM`/`MSM`/`QCS` prefix. An unrecognised SoC is not Qualcomm.
+ */
+internal fun isQualcommSoc(socName: String): Boolean =
+    socTokens(socName).any {
+        it.startsWithAny("qualcomm", "qcom", "qti", "snapdragon", "sm", "sdm", "msm", "qcs")
+    }
+
+/** True when the runtime SoC string names a Google Tensor part. */
+internal fun isGoogleSoc(socName: String): Boolean =
+    socTokens(socName).any { it.startsWithAny("google", "tensor", "gs", "zuma") }
+
+/** True when the runtime SoC string names an Xring part. */
+internal fun isXringSoc(socName: String): Boolean =
+    socTokens(socName).any { it.startsWithAny("xring", "o1") }
+
+/**
+ * The device's SoC family in the extractor's vocabulary (`qcom`, `mtk`,
+ * `google`, `xring`, `unknown`). Mirrors the native classifier's precedence.
+ */
+internal fun socFamilyOf(socName: String, boardPlatform: String = ""): String {
+    val combined = listOf(socName, boardPlatform)
+        .filter { it.isNotBlank() }
+        .joinToString(" ")
+    return when {
+        isGoogleSoc(combined) -> "google"
+        isMediaTekSoc(combined) -> "mtk"
+        isXringSoc(combined) -> "xring"
+        isQualcommSoc(combined) -> "qcom"
+        else -> "unknown"
+    }
 }
 
 /**
  * Where one half of the kernel's physical layout comes from.
  *
- * The native's `ResolvedAddresses::init_for_soc` is the authority: it refuses a
- * MediaTek profile with no physical load outright, and every other family
- * falls back to a compiled default. The app must reach the same verdict before
- * a profile is written or imported — a document that claims a GhostLock route
- * whose address translation cannot be resolved is a run that fails at W1.
+ * The native's `ResolvedAddresses::init_for_soc` is the authority: only an
+ * explicitly detected Qualcomm profile may leave a half null and receive the
+ * compiled default. Every other platform must state both halves. The app must
+ * reach the same verdict before a profile is written or imported — a document
+ * that claims a GhostLock route whose address translation cannot be resolved
+ * is a run that fails at W1.
  */
 internal enum class PhysSource {
     /** The native resolves this half from a compiled default; the image only
@@ -48,23 +87,20 @@ internal data class PhysRule(val load: PhysSource, val offset: PhysSource) {
 /**
  * The one physical-layout rule, shared by generation and import verification.
  *
- * - MediaTek has no reliable compiled default (the sampled fleet uses
- *   0x40000000, 0x40080000/+0x40000000 and 0x80000000), and the native refuses
- *   an MTK profile without the load, so **both halves are required** and they
- *   come from vendor_boot/dtbo.
- * - Every other family resolves both halves from a compiled default
- *   (Qualcomm: `P0_KERNEL_PHYS_LOAD` / `QC_GKI_6_12_PHYS_LOAD` and
- *   `P0_PHYS_OFFSET`; Tensor and Xring have their own load constants). The
- *   native detector falls back to Qcom for an unrecognised SoC, so the app
- *   treats every non-MediaTek family the same way: **both halves are
- *   defaulted**, and the sidecar is a calibration, not a prerequisite.
+ * - Only an explicitly detected Qualcomm has compiled defaults
+ *   (`P0_KERNEL_PHYS_LOAD` / `QC_GKI_6_12_PHYS_LOAD` and `P0_PHYS_OFFSET`), so
+ *   **both halves are defaulted** there.
+ * - MediaTek, Google/Tensor, Xring and an unrecognised SoC have no compiled
+ *   default the runtime may trust (the MediaTek fleet uses 0x40000000,
+ *   0x40080000/+0x40000000 and 0x80000000; the Unisoc T606 needed its own
+ *   DTB pair), so **both halves are required** and come from the profile.
  */
 internal fun physRule(socName: String): PhysRule = when {
-    isMediaTekSoc(socName) ->
-        PhysRule(load = PhysSource.Required, offset = PhysSource.Required)
-
-    else ->
-        PhysRule(load = PhysSource.Defaulted, offset = PhysSource.Defaulted)
+    isMediaTekSoc(socName) -> PhysRule(PhysSource.Required, PhysSource.Required)
+    isGoogleSoc(socName) -> PhysRule(PhysSource.Required, PhysSource.Required)
+    isXringSoc(socName) -> PhysRule(PhysSource.Required, PhysSource.Required)
+    isQualcommSoc(socName) -> PhysRule(PhysSource.Defaulted, PhysSource.Defaulted)
+    else -> PhysRule(PhysSource.Required, PhysSource.Required)
 }
 
 /**

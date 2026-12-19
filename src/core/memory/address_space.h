@@ -4,6 +4,7 @@
 #include "profile/model.h"
 #include "kernel/target_constants.hpp"
 #include <optional>
+#include <string_view>
 
 #include <cstdint>
 
@@ -13,7 +14,16 @@ namespace ghostlock::memory {
         Mtk,
         Xring,
         Google,
+        /* No recognised vendor marker: no compiled physical default applies. */
+        Unknown,
     };
+
+    /* Classifies one device's SoC properties. Only an explicit Qualcomm
+     * marker earns the compiled Qualcomm physical defaults; an unrecognised
+     * platform is Unknown and fails closed without a profile-supplied pair. */
+    SocFamily classify_soc_properties(std::string_view manufacturer,
+                                      std::string_view model,
+                                      std::string_view board_platform);
 
     /* Addresses derived once from an immutable target profile and the device SoC.
  * This is the authoritative input for image-to-direct-map translation. */

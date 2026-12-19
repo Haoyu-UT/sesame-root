@@ -41,6 +41,7 @@ class ControllerOverrideTest {
             externalProfiles = external,
             preferences = preferences,
             deviceCodename = "diting",
+            socName = "Qualcomm SM8475",
             forcedSelection = ProfileSelection.Bundled(release),
         )
 

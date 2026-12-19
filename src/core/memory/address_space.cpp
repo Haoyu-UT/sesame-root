@@ -5,9 +5,9 @@
 
 #include <cerrno>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <string_view>
-#include <strings.h>
 
 /* Measured direct-map end. Defaults to the built-in bound and can only be
  * narrowed by a rooted /proc/iomem dump (apply_iomem_cache). KernelSnitch
@@ -25,45 +25,73 @@ namespace ghostlock::memory {
 
 #include <limits>
 
-    /* Android property lookup is unavailable in host fixed-vector tests. The
- * non-Android branch keeps the QCOM default so the deterministic SoC-specific
- * derivations below can be exercised on the host; production is unchanged. */
-#if defined(__ANDROID__)
-    static SocFamily detect_target_soc(void) {
-        std::array < char, 256 > value{};
-        const char *keys[] = {
-            "ro.soc.manufacturer", "ro.soc.model",
-            "ro.board.platform", nullptr
-        };
-        for (int32_t i = 0; keys[i]; ++i) {
-            if (__system_property_get(keys[i], value.data()) <= 0 || !value[0]) continue;
-            if (strncasecmp(value.data(), "google", 6) == 0 ||
-                strncasecmp(value.data(), "tensor", 6) == 0 ||
-                (i > 0 && (strncasecmp(value.data(), "gs", 2) == 0 ||
-                           strncasecmp(value.data(), "zuma", 4) == 0))) {
+    static bool starts_ci(std::string_view value, std::string_view prefix) {
+        if (value.size() < prefix.size()) return false;
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            const auto a = std::tolower(static_cast<unsigned char>(value[i]));
+            const auto b = std::tolower(static_cast<unsigned char>(prefix[i]));
+            if (a != b) return false;
+        }
+        return true;
+    }
+
+    SocFamily classify_soc_properties(std::string_view manufacturer,
+                                      std::string_view model,
+                                      std::string_view board_platform) {
+        const std::string_view values[] = {manufacturer, model, board_platform};
+        for (std::size_t i = 0; i < 3; ++i) {
+            const std::string_view value = values[i];
+            if (value.empty()) continue;
+            if (starts_ci(value, "google") || starts_ci(value, "tensor") ||
+                (i > 0 && (starts_ci(value, "gs") || starts_ci(value, "zuma")))) {
                 return SocFamily::Google;
             }
         }
-        for (int32_t i = 0; keys[i]; ++i) {
-            if (__system_property_get(keys[i], value.data()) <= 0 || !value[0]) continue;
-            if (strncasecmp(value.data(), "mediatek", 8) == 0 ||
-                strncasecmp(value.data(), "mtk", 3) == 0 ||
-                (i > 0 && strncasecmp(value.data(), "mt", 2) == 0)) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            const std::string_view value = values[i];
+            if (value.empty()) continue;
+            if (starts_ci(value, "mediatek") || starts_ci(value, "mtk") ||
+                (i > 0 && starts_ci(value, "mt"))) {
                 return SocFamily::Mtk;
             }
         }
-        for (int32_t i = 0; keys[i]; ++i) {
-            if (__system_property_get(keys[i], value.data()) <= 0 || !value[0]) continue;
-            if (strncasecmp(value.data(), "xring", 5) == 0 ||
-                (i > 0 && strncasecmp(value.data(), "o1", 2) == 0)) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            const std::string_view value = values[i];
+            if (value.empty()) continue;
+            if (starts_ci(value, "xring") || (i > 0 && starts_ci(value, "o1"))) {
                 return SocFamily::Xring;
             }
         }
-        return SocFamily::Qcom;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const std::string_view value = values[i];
+            if (value.empty()) continue;
+            if (starts_ci(value, "qualcomm") || starts_ci(value, "qcom") ||
+                starts_ci(value, "qti") || starts_ci(value, "snapdragon") ||
+                (i > 0 && (starts_ci(value, "sm") || starts_ci(value, "sdm") ||
+                           starts_ci(value, "msm") || starts_ci(value, "qcs")))) {
+                return SocFamily::Qcom;
+            }
+        }
+        return SocFamily::Unknown;
+    }
+
+    /* Android property lookup is unavailable in host fixed-vector tests; the
+     * host build has no SoC properties, so it classifies as Unknown and the
+     * tests exercise init_for_soc with an explicit family. */
+#if defined(__ANDROID__)
+    static SocFamily detect_target_soc(void) {
+        const char *keys[] = {
+            "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform"
+        };
+        std::array<std::array<char, 256>, 3> values{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (__system_property_get(keys[i], values[i].data()) <= 0) values[i][0] = '\0';
+        }
+        return classify_soc_properties(values[0].data(), values[1].data(), values[2].data());
     }
 #else
     static SocFamily detect_target_soc(void) {
-        return SocFamily::Qcom;
+        return SocFamily::Unknown;
     }
 #endif
 
@@ -74,11 +102,14 @@ namespace ghostlock::memory {
             errno = EINVAL;
             return -1;
         }
-        /* MTK has no reliable compiled default: the sampled fleet uses
-         * 0x40000000, 0x40080000/+0x40000000 and 0x80000000. A profile without
-         * a bootloader-derived pair must not run there; the app gates this
-         * first and this check makes a bypass impossible. */
-        if (family == SocFamily::Mtk && !values->misc.kernel_phys_load.value_or(0)) {
+        const auto &misc = values->misc;
+        const bool has_load = misc.kernel_phys_load.has_value();
+        const bool has_offset = misc.kernel_phys_offset.has_value();
+        /* Only an explicitly detected Qualcomm has compiled physical defaults.
+         * MediaTek's sampled fleet varies (0x40000000 / 0x40080000+0x40000000
+         * / 0x80000000), and an unrecognised SoC has no witness at all; both
+         * halves must come from the profile and a bypass fails closed here. */
+        if (family != SocFamily::Qcom && (!has_load || !has_offset)) {
             errno = EINVAL;
             return -1;
         }
@@ -91,22 +122,15 @@ namespace ghostlock::memory {
             return -1;
         }
         init_cred_image = *image;
-        /* DRAM base for the image->direct-map translation: profile override
-         * wins, otherwise the compiled P0 default keeps every existing
-         * device byte-identical. */
+        /* DRAM base for the image->direct-map translation: a profile override
+         * wins; only Qualcomm may fall back to the compiled P0 default. */
         phys_offset = static_cast<uintptr_t>(
-            values->misc.kernel_phys_offset.value_or(kernel::P0_PHYS_OFFSET));
-        if (values->misc.kernel_phys_load.value_or(0)) {
+            has_offset ? *misc.kernel_phys_offset : kernel::P0_PHYS_OFFSET);
+        if (has_load) {
             kernel_phys_load = target::KernelAddress<target::PhysicalAddressDomain>(
-                values->misc.kernel_phys_load.value_or(0));
-        } else if (soc == SocFamily::Mtk || soc == SocFamily::Google) {
-            /* Tensor G4/G5 (zumapro) loads the Image at the DRAM base like MTK. */
-            kernel_phys_load = target::KernelAddress<target::PhysicalAddressDomain>(
-                kernel::KIMAGE_TEXT_BASE - kernel::MTK_VADDR_BASE);
-        } else if (soc == SocFamily::Xring) {
-            kernel_phys_load = target::KernelAddress<target::PhysicalAddressDomain>(
-                kernel::XRING_KERNEL_PHYS_LOAD);
-        } else if (std::string_view(values->uname_r).starts_with("6.12.")) {
+                *misc.kernel_phys_load);
+        } else if (soc == SocFamily::Qcom &&
+                   std::string_view(values->uname_r).starts_with("6.12.")) {
             kernel_phys_load = target::KernelAddress<target::PhysicalAddressDomain>(
                 kernel::QC_GKI_6_12_PHYS_LOAD);
         } else {
@@ -143,6 +167,7 @@ namespace ghostlock::memory {
     const char *ResolvedAddresses::soc_name(const profile::TargetProfile *profile) const {
         if (soc == SocFamily::Mtk) return "mtk";
         if (soc == SocFamily::Xring) return "xring";
+        if (soc == SocFamily::Unknown) return "unknown";
         const profile::kernel_offsets *values = profile->values();
         if (soc == SocFamily::Google) {
             return values && values->misc.kernel_phys_load.value_or(0) ? "google/tensor" : "tensor";

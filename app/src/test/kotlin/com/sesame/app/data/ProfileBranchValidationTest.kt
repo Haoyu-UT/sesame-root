@@ -41,6 +41,7 @@ class ProfileBranchValidationTest {
             preferences = preferences,
             buildIdentity = "test-build",
             deviceCodename = "diting",
+            socName = "Qualcomm SM8475",
         )
     }
 

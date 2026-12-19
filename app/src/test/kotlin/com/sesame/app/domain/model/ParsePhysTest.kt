@@ -88,6 +88,21 @@ class ParsePhysTest {
         )
         assertEquals(false, requiresBootImageFromLines(listOf("info: sidecar_required=vendor_boot")))
         assertEquals(emptyList<PhysImage>(), requiredImagesFromLines(listOf("info: route")))
+        assertEquals(
+            listOf(PhysImage.VENDOR_BOOT, PhysImage.DTBO),
+            requiredImagesFromLines(
+                listOf(
+                    "info: sidecar_required=vendor_boot",
+                    "info: sidecar_required=dtbo",
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `phys_required marker is read from the extractor lines`() {
+        assertEquals(true, physRequiredFromLines(listOf("info: phys_required=1")))
+        assertEquals(false, physRequiredFromLines(listOf("info: route select_stack")))
     }
 
     @Test

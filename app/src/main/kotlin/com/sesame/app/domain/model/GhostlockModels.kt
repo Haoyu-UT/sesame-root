@@ -426,6 +426,9 @@ sealed interface ParseResult {
         /** Sidecar images the extractor needs to settle the boot command line
          * (empty unless a cmdline-dependent timer guard was blocked). */
         val requiredImages: List<PhysImage> = emptyList(),
+        /** The extractor refused a GhostLock document for an incomplete
+         * physical pair on a platform with no compiled default. */
+        val physRequired: Boolean = false,
         /** The input carried no boot header; the cmdline needs boot.img. */
         val requiresBootImage: Boolean = false,
         /**
@@ -458,6 +461,9 @@ sealed interface ParseResult {
         val reason: String? = null,
         /** Sidecar images the extractor needs to settle the boot command line. */
         val requiredImages: List<PhysImage> = emptyList(),
+        /** The extractor refused a GhostLock document for an incomplete
+         * physical pair on a platform with no compiled default. */
+        val physRequired: Boolean = false,
         /** The input carried no boot header; the cmdline needs boot.img. */
         val requiresBootImage: Boolean = false,
     ) : ParseResult

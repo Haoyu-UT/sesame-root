@@ -31,6 +31,9 @@
     <string name="parse_phys_attach_uefi">Attach uefi.img (recommended)</string>
     <string name="parse_phys_attach_dtbo">Attach dtbo.img (recommended)</string>
     <string name="parse_phys_skip">Skip (physical values may stay incomplete)</string>
+    <string name="parse_phys_skip_default">Skip (use default physical addresses)</string>
+    <string name="parse_phys_skip_timer_only">Skip (timer-only profile)</string>
+    <string name="parse_phys_skip_no_profile">Skip (no profile can be generated)</string>
     <string name="parse_phys_required_hint">No compiled default; skipping means GhostLock cannot be derived.</string>
     <string name="parse_phys_default_hint">This platform has a compiled default; skipping keeps it.</string>
     <string name="parse_phys_timer_hint">Skipping generates a 98260 timer-only profile.</string>
@@ -42,8 +45,12 @@
     <string name="parse_required_attach_dtbo">Attach dtbo.img</string>
     <string name="parse_required_skip_fail">Skip (no profile can be generated)</string>
     <string name="parse_required_skip_timer">Skip (timer route stays unavailable)</string>
+    <string name="parse_required_phys_vendor_boot_message">No default physical addresses on this platform; attach vendor_boot.img to supply the load address and DRAM base.</string>
+    <string name="parse_required_phys_dtbo_message">vendor_boot carries no usable /memory; attach dtbo.img for the DRAM base.</string>
     <string name="parse_required_skipped">Skipped: the boot command line is unknown, so the timer layout cannot be derived, and the native route is patched on this kernel.</string>
+    <string name="parse_required_skipped_phys">Physical layout incomplete; no profile can be generated.</string>
     <string name="parse_required_boot_header">This kernel&#8217;s timer layout needs the boot image header. Re-parse from boot.img and attach vendor_boot.img as well.</string>
+    <string name="parse_failed_phys">Physical layout incomplete</string>
     <string name="parse_url_title">Full package URL</string>
     <string name="parse_url_hint">Paste full OTA zip URL</string>
     <string name="parse_start">Start</string>
@@ -55,6 +62,7 @@
     <string name="parse_failed_url">Invalid OTA URL</string>
     <string name="parse_missing_phys_hint">Missing the kernel physical pair (devices.&lt;codename&gt;.phys.load); attach xbl_config.img or uefi.img and parse again to fill it</string>
     <string name="parse_missing_phys_mediatek">Physical layout missing; GhostLock cannot run. Attach vendor_boot or dtbo, then retry.</string>
+    <string name="parse_missing_phys_platform">Physical layout missing; GhostLock cannot run. Supply phys.load and phys.offset.</string>
     <string name="parse_result_title">Extraction result</string>
     <string name="route_choice_title">Route</string>
     <string name="route_choice_timer_label">%1$s (via Shizuku)</string>

@@ -198,6 +198,9 @@ private sealed interface ParseStep {
         val after: ParseResult.Parsed?,
         /** Set on the no-engine failure path: skipping reports this failure. */
         val failed: ParseResult.Failed? = null,
+        /** True when the image is required for the physical pair (non-Qualcomm
+         *  platform with no compiled default), not the timer cmdline. */
+        val physPair: Boolean = false,
     ) : ParseStep
 
     data class Plan(
@@ -2597,18 +2600,48 @@ class GhostlockViewModel(
                     val after = step.after
                     val failed = step.failed
                     parseStep = ParseStep.Idle
-                    when {
-                        after != null -> viewModelScope.launch(Dispatchers.IO) { advancePhys(after) }
-                        failed != null -> {
-                            appendLog(
-                                "result: skipped required ${physImageLogName(step.image)}; " +
-                                    "the boot command line is unknown, so the timer layout " +
-                                    "cannot be derived",
-                            )
-                            showNotice(R.string.parse_result_title, R.string.parse_required_skipped)
-                            markGenerationFailed()
+                    if (step.physPair) {
+                        val outcome = if (after?.timerDerived == true) {
+                            "only the 98260 timer route can be generated"
+                        } else {
+                            "no profile can be generated"
                         }
-                        else -> launchParse()
+                        appendLog(
+                            "result: skipped required ${physImageLogName(step.image)}; " +
+                                "the physical layout is incomplete, so $outcome",
+                        )
+                        when {
+                            after != null -> viewModelScope.launch(Dispatchers.IO) {
+                                advancePhys(after)
+                            }
+                            failed != null -> {
+                                showNotice(
+                                    R.string.parse_result_title,
+                                    R.string.parse_required_skipped_phys,
+                                )
+                                markGenerationFailed()
+                            }
+                            else -> launchParse()
+                        }
+                    } else {
+                        when {
+                            after != null -> viewModelScope.launch(Dispatchers.IO) {
+                                advancePhys(after)
+                            }
+                            failed != null -> {
+                                appendLog(
+                                    "result: skipped required ${physImageLogName(step.image)}; " +
+                                        "the boot command line is unknown, so the timer layout " +
+                                        "cannot be derived",
+                                )
+                                showNotice(
+                                    R.string.parse_result_title,
+                                    R.string.parse_required_skipped,
+                                )
+                                markGenerationFailed()
+                            }
+                            else -> launchParse()
+                        }
                     }
                 }
             }
@@ -3021,10 +3054,25 @@ class GhostlockViewModel(
         val mediaTek = isMediaTek()
         showNotice(
             titleRes = R.string.parse_result_title,
+            messageRes = when {
+                mediaTek -> R.string.parse_missing_phys_mediatek
+                isQualcomm() -> R.string.parse_missing_phys_hint
+                else -> R.string.parse_missing_phys_platform
+            },
+            docUrl = if (mediaTek) mediatekDocUrl() else null,
+        )
+    }
+
+    /** The missing-physical-pair notice: MediaTek names its sidecars; any
+     *  other required platform states the explicit pair requirement. */
+    private fun showMissingPhysNotice() {
+        val mediaTek = isMediaTek()
+        showNotice(
+            titleRes = R.string.parse_result_title,
             messageRes = if (mediaTek) {
                 R.string.parse_missing_phys_mediatek
             } else {
-                R.string.parse_missing_phys_hint
+                R.string.parse_missing_phys_platform
             },
             docUrl = if (mediaTek) mediatekDocUrl() else null,
         )
@@ -3093,12 +3141,35 @@ class GhostlockViewModel(
                         physDtboOffered,
                     )
                     if (required != null) {
+                        if (result.physRequired) {
+                            appendLog(
+                                "warning: the physical layout is incomplete; " +
+                                    "${physImageLogName(required)} is required to settle " +
+                                    "the kernel physical pair",
+                            )
+                            showRequiredPhysPrompt(
+                                required,
+                                after = null,
+                                failed = result,
+                                physPair = true,
+                            )
+                        } else {
+                            appendLog(
+                                "result: ${parseFailureResult(result.code)}; " +
+                                    "${physImageLogName(required)} is required to settle the " +
+                                    "boot command line",
+                            )
+                            showRequiredPhysPrompt(required, after = null, failed = result)
+                        }
+                        return
+                    }
+                    if (result.physRequired) {
                         appendLog(
-                            "result: ${parseFailureResult(result.code)}; " +
-                                "${physImageLogName(required)} is required to settle the " +
-                                "boot command line",
+                            "error: physical layout incomplete; no GhostLock profile can be " +
+                                "generated on this platform without both physical fields",
                         )
-                        showRequiredPhysPrompt(required, after = null, failed = result)
+                        showMissingPhysNotice()
+                        markGenerationFailed()
                         return
                     }
                     appendLog("result: ${parseFailureResult(result.code)}")
@@ -3135,11 +3206,25 @@ class GhostlockViewModel(
             physDtboOffered,
         )
         if (required != null) {
-            appendLog(
-                "warning: ${physImageLogName(required)} is required to settle the boot " +
-                    "command line; the timer layout needs it",
-            )
-            showRequiredPhysPrompt(required, after = result, failed = null)
+            if (result.physRequired) {
+                appendLog(
+                    "warning: the physical layout is incomplete; " +
+                        "${physImageLogName(required)} is required to settle the kernel " +
+                        "physical pair",
+                )
+                showRequiredPhysPrompt(
+                    required,
+                    after = result,
+                    failed = null,
+                    physPair = true,
+                )
+            } else {
+                appendLog(
+                    "warning: ${physImageLogName(required)} is required to settle the boot " +
+                        "command line; the timer layout needs it",
+                )
+                showRequiredPhysPrompt(required, after = result, failed = null)
+            }
             return
         }
         /* A facts-only document (ghostlock = null) means the native route is
@@ -3169,9 +3254,24 @@ class GhostlockViewModel(
                     )
                 }
                 appendLog(
-                    "warning: the native route is patched; deriving the 98260 timer route only",
+                    if (result.physRequired) {
+                        "warning: the physical layout is incomplete; deriving the 98260 " +
+                            "timer route only"
+                    } else {
+                        "warning: the native route is patched; deriving the 98260 timer " +
+                            "route only"
+                    },
                 )
                 finishTimerOnly(result, timerOnly)
+                return
+            }
+            if (result.physRequired) {
+                appendLog(
+                    "error: the physical layout is incomplete and no timer block was " +
+                        "derived; no profile can be generated",
+                )
+                showMissingPhysNotice()
+                markGenerationFailed()
                 return
             }
             appendLog(
@@ -3214,11 +3314,7 @@ class GhostlockViewModel(
             appendLog(
                 "warning: the physical layout is incomplete; attach the missing image and re-parse",
             )
-            showNotice(
-                titleRes = R.string.parse_result_title,
-                messageRes = R.string.parse_missing_phys_mediatek,
-                docUrl = mediatekDocUrl(),
-            )
+            showMissingPhysNotice()
             markGenerationFailed()
             return
         }
@@ -3244,13 +3340,14 @@ class GhostlockViewModel(
         PhysImage.DTBO -> "dtbo.img"
     }
 
-    /** A required sidecar for the boot command-line carriers: attach or skip. */
+    /** A required sidecar: attach or skip, with the skip outcome stated. */
     private fun showRequiredPhysPrompt(
         image: PhysImage,
         after: ParseResult.Parsed?,
         failed: ParseResult.Failed?,
+        physPair: Boolean = false,
     ) {
-        parseStep = ParseStep.Phys(image, after, failed)
+        parseStep = ParseStep.Phys(image, after, failed, physPair)
         when (image) {
             PhysImage.VENDOR_BOOT -> physVendorBootOffered = true
             PhysImage.XBL -> physXblOffered = true
@@ -3261,18 +3358,21 @@ class GhostlockViewModel(
             PhysImage.DTBO -> R.string.parse_required_dtbo_title
             else -> R.string.parse_required_vendor_boot_title
         }
-        val message = when (image) {
-            PhysImage.DTBO -> R.string.parse_required_dtbo_message
+        val message = when {
+            physPair && image == PhysImage.DTBO -> R.string.parse_required_phys_dtbo_message
+            physPair -> R.string.parse_required_phys_vendor_boot_message
+            image == PhysImage.DTBO -> R.string.parse_required_dtbo_message
             else -> R.string.parse_required_vendor_boot_message
         }
         val attach = when (image) {
             PhysImage.DTBO -> R.string.parse_required_attach_dtbo
             else -> R.string.parse_required_attach_vendor_boot
         }
-        val skip = if (failed != null) {
-            R.string.parse_required_skip_fail
-        } else {
-            R.string.parse_required_skip_timer
+        val skip = when {
+            failed != null -> R.string.parse_required_skip_fail
+            physPair && after?.timerDerived == true -> R.string.parse_phys_skip_timer_only
+            physPair -> R.string.parse_required_skip_fail
+            else -> R.string.parse_required_skip_timer
         }
         mutableState.update {
             it.copy(
@@ -3307,6 +3407,12 @@ class GhostlockViewModel(
             PhysImage.UEFI -> R.string.parse_phys_attach_uefi
             PhysImage.DTBO -> R.string.parse_phys_attach_dtbo
         }
+        val skip = when {
+            physRule(kernelSnapshot?.socName.orEmpty()).satisfiedByDefaults ->
+                R.string.parse_phys_skip_default
+            after?.timerDerived == true -> R.string.parse_phys_skip_timer_only
+            else -> R.string.parse_phys_skip_no_profile
+        }
         mutableState.update {
             it.copy(
                 generation = it.generation.copy(step = GenerationStep.Confirm),
@@ -3317,7 +3423,7 @@ class GhostlockViewModel(
                      * the GhostLock route at all, while the other families use
                      * a compiled default and treat the image as calibration. */
                     messageRes = physPromptMessage(after),
-                    itemResIds = listOf(attach, R.string.parse_phys_skip),
+                    itemResIds = listOf(attach, skip),
                 )),
             )
         }
@@ -3678,6 +3784,7 @@ class GhostlockViewModel(
         3, 4 -> R.string.parse_failed_route
         5 -> R.string.parse_failed_kallsyms
         6 -> R.string.parse_failed_fixed
+        8 -> R.string.parse_failed_phys
         -1 -> R.string.parse_timeout
         else -> R.string.parse_failed
     }
@@ -3686,6 +3793,7 @@ class GhostlockViewModel(
         3, 4 -> "exploit chain unsupported by this kernel"
         5 -> "kernel symbol table could not be recovered"
         6 -> "kernel has fixed the vulnerability"
+        8 -> "physical layout incomplete (no compiled default on this platform)"
         -1 -> "parse timed out"
         else -> "parse failed"
     }

@@ -69,6 +69,14 @@ timer = null              # the timer engine; null when the image has no timer b
   device the map does not name is refused (fail-closed); there is no neutral
   fallback. The running device's entry supplies
   `phys.load` / `phys.offset` (the physical load and the DRAM base).
+  Compiled physical defaults exist **only** for an explicitly detected
+  Qualcomm device (`P0_KERNEL_PHYS_LOAD` or `QC_GKI_6_12_PHYS_LOAD`, and
+  `P0_PHYS_OFFSET`). MediaTek, Google/Tensor, Xring and any unrecognised SoC
+  have no compiled default: both halves are required, and a null half fails
+  closed at import and in the native's address resolution. The extractor
+  enforces the same rule with `--soc-family`: on a non-Qualcomm platform an
+  incomplete pair never yields a GhostLock document — a derived timer block
+  becomes the timer-only document, otherwise generation fails closed (exit 8).
 - `kernel` is always present. `ghostlock` and `timer` name the engines: at least
   one is non-null.
 

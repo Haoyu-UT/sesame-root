@@ -56,6 +56,7 @@ class ProfileLayerPolicyTest {
              * authoring device so the bundled value and the layer assertions
              * stay meaningful. */
             deviceCodename = "diting",
+            socName = "Qualcomm SM8475",
         )
     }
 

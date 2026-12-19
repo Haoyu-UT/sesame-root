@@ -34,6 +34,7 @@ class EditorPhysMapTest {
             preferences = context.getSharedPreferences("editor-phys-$release", 0)
                 .also { it.edit().clear().commit() },
             deviceCodename = device,
+            socName = "Qualcomm SM8475",
             forcedSelection = ProfileSelection.Bundled(release),
         )
 
@@ -67,6 +68,7 @@ class EditorPhysMapTest {
             preferences = context.getSharedPreferences("editor-phys-load-only", 0)
                 .also { it.edit().clear().commit() },
             deviceCodename = "diting",
+            socName = "Qualcomm SM8475",
             forcedSelection = ProfileSelection.External,
         )
 

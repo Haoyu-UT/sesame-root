@@ -60,15 +60,22 @@ internal fun physSourceFromLines(lines: List<String>): String? =
         ?.trim()
         ?.takeIf { it.isNotEmpty() && it != "unset" }
 
-/** Tokens of the extractor's `info: sidecar_required=…` marker, or empty. */
+/** Tokens of every extractor `info: sidecar_required=…` marker. */
 private fun requiredTokensFromLines(lines: List<String>): List<String> =
-    lines.firstOrNull { it.contains("sidecar_required=") }
-        ?.substringAfter("sidecar_required=")
-        ?.trim()
-        ?.split(',')
-        ?.map { it.trim() }
-        ?.filter { it.isNotEmpty() }
-        .orEmpty()
+    lines.filter { it.contains("sidecar_required=") }
+        .flatMap { line ->
+            line.substringAfter("sidecar_required=")
+                .trim()
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        }
+        .distinct()
+
+/** True when the extractor refused a GhostLock document for an incomplete
+ *  physical pair on a platform with no compiled default. */
+internal fun physRequiredFromLines(lines: List<String>): Boolean =
+    lines.any { it.contains("phys_required=1") }
 
 /**
  * Sidecar images the extractor reported as needed to complete the boot

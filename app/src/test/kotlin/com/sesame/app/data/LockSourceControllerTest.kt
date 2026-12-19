@@ -44,6 +44,7 @@ class LockSourceControllerTest {
             externalProfiles = external,
             preferences = preferences,
             deviceCodename = "diting",
+            socName = "Qualcomm SM8475",
             forcedSelection = ProfileSelection.Bundled(release),
         )
     }
@@ -102,6 +103,7 @@ class LockSourceControllerTest {
             externalProfiles = external,
             preferences = preferences,
             deviceCodename = "diting",
+            socName = "Qualcomm SM8475",
         )
         /* Anchor only: the scratch is gone, so page-free is not offered and the
          * default moves to anchor + page — without a reload. */

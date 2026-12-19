@@ -62,7 +62,12 @@ timer = null              # 定时器引擎；镜像没有定时器块时写 nul
 - `schema_version` 固定为 `4`。v1/v2/v3 文档被拒绝，不做升级。
 - `devices` 是 `null` 或**文档支持的所有身份**的 map。map 中没有当前设备即拒绝
   （fail-closed），没有中性回退。当前设备的条目提供 `phys.load` / `phys.offset`
-  （物理加载地址与 DRAM 基址）。
+  （物理加载地址与 DRAM 基址）。只有显式识别为 Qualcomm 的设备拥有编译默认值
+  （`P0_KERNEL_PHYS_LOAD` 或 `QC_GKI_6_12_PHYS_LOAD`，以及 `P0_PHYS_OFFSET`）；
+  MediaTek、Google/Tensor、Xring 以及未识别的 SoC 没有任何编译默认值，两个字段都
+  必须由 profile 提供，缺一即在导入与 native 地址解析处 fail-closed。提取器通过
+  `--soc-family` 执行同一规则：非 Qualcomm 平台上物理对不完整时绝不产出 GhostLock
+  文档——已推导出定时器块则输出 timer-only 文档，否则生成 fail-closed（退出码 8）。
 - `kernel` 永远存在。`ghostlock` 与 `timer` 指定引擎：至少一个非空。
 
 ### 2.1 引擎选择（没有 pipeline 列表）
