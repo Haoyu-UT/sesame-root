@@ -30,14 +30,25 @@ class StrideRecommendationTest {
     )
 
     @Test
-    fun `two agreeing measurements recommend the unanimous stride`() {
+    fun `two agreeing measurements are still insufficient`() {
         val recommendation = recommendStride(
             probe(2, candidate(960, 2, 2), candidate(1152, 1, 2), candidate(1280, 1, 2)),
         )
 
+        assertEquals(StrideEvidenceLevel.INSUFFICIENT, recommendation.level)
+        assertNull(recommendation.recommendedValue)
+        assertEquals(StrideReason.Single(2), recommendation.reason)
+    }
+
+    @Test
+    fun `three agreeing measurements recommend the unanimous stride`() {
+        val recommendation = recommendStride(
+            probe(3, candidate(960, 3, 3), candidate(1152, 1, 3), candidate(1280, 1, 3)),
+        )
+
         assertEquals(StrideEvidenceLevel.CONSISTENT, recommendation.level)
         assertEquals(960, recommendation.recommendedValue)
-        assertEquals(StrideReason.Agree(2), recommendation.reason)
+        assertEquals(StrideReason.Agree(3), recommendation.reason)
     }
 
     @Test
@@ -54,7 +65,7 @@ class StrideRecommendationTest {
     @Test
     fun `a tie between candidates recommends skipping`() {
         val recommendation = recommendStride(
-            probe(2, candidate(960, 2, 2), candidate(1152, 2, 2), decided = false),
+            probe(3, candidate(960, 2, 3), candidate(1152, 2, 3), decided = false),
         )
 
         assertEquals(StrideEvidenceLevel.MIXED, recommendation.level)
@@ -83,25 +94,37 @@ class StrideRecommendationTest {
     @Test
     fun `a root measurement wins even when the leak table agrees`() {
         val recommendation = recommendStride(
-            probe(2, candidate(960, 2, 2)),
+            probe(3, candidate(960, 3, 3)),
             confirmedValue = 960,
         )
 
         assertEquals(StrideEvidenceLevel.CONFIRMED, recommendation.level)
         assertEquals(960, recommendation.recommendedValue)
         assertEquals(960, recommendation.confirmedValue)
-        assertEquals(StrideReason.ConfirmedAgree(2), recommendation.reason)
+        assertEquals(StrideReason.ConfirmedAgree(3), recommendation.reason)
+    }
+
+    @Test
+    fun `a root measurement wins with two samples but is not corroborated`() {
+        val recommendation = recommendStride(
+            probe(2, candidate(960, 2, 2)),
+            confirmedValue = 960,
+        )
+
+        assertEquals(StrideEvidenceLevel.CONFIRMED, recommendation.level)
+        assertEquals(960, recommendation.recommendedValue)
+        assertEquals(StrideReason.ConfirmedOnly(2), recommendation.reason)
     }
 
     @Test
     fun `a root measurement wins even when the leak table does not list it`() {
         val recommendation = recommendStride(
-            probe(2, candidate(960, 2, 2)),
+            probe(3, candidate(960, 3, 3)),
             confirmedValue = 1024,
         )
 
         assertEquals(StrideEvidenceLevel.CONFIRMED, recommendation.level)
         assertEquals(1024, recommendation.recommendedValue)
-        assertEquals(StrideReason.ConfirmedOnly(2), recommendation.reason)
+        assertEquals(StrideReason.ConfirmedOnly(3), recommendation.reason)
     }
 }

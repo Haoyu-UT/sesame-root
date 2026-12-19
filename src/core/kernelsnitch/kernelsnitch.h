@@ -201,7 +201,6 @@ namespace ghostlock::kernelsnitch {
         // do some simple signal processing and reject bad ones
         size_t __times[16];
         for (size_t l = 0; l < repeat; ++l) {
-            sched_yield();
             t0 = ghostlock::kernel::rdtsc_begin();
             SYSCHK(__futex((uint32_t *) futex_addr, FUTEX_WAKE_PRIVATE, 0, nullptr, nullptr, 0));
             t1 = ghostlock::kernel::rdtsc_end();

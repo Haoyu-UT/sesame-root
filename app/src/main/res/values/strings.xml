@@ -463,10 +463,11 @@
     <string name="gen_step_save">4 Save</string>
     <string name="gen_parsing">Parsing…</string>
     <string name="gen_probing_title">Probing the kernel layout</string>
-    <string name="gen_probing_detail">Measuring the slab stride with KernelSnitch. This can take 1–2 minutes — keep the app in the foreground.</string>
+    <string name="gen_probing_detail">Measuring the slab stride with KernelSnitch. This usually takes seconds to under a minute — keep the app in the foreground.</string>
     <string name="gen_confirm_hint">Choose the route and plan</string>
     <string name="gen_generated">Profile generated</string>
     <string name="gen_save_hint">Save the file first; it takes effect only after you load it.</string>
+    <string name="gen_release_mismatch">Warning: this profile targets kernel %1$s, but this device runs %2$s. It will not match when used here.</string>
     <string name="gen_save">Save to file</string>
     <string name="gen_failed_hint">No profile was generated; check the input and retry.</string>
     <string name="gen_retry">Start over</string>

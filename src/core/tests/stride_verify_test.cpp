@@ -43,7 +43,8 @@ int main() {
     }
 
     /* One leak at object 17 leaves 960 and 1088 both unanimous; the second
-     * leak (object 8) kills 1088. */
+     * leak (object 8) kills 1088 but a third independent leak is required
+     * before the verifier decides. */
     {
         StrideVerifier v;
         assert(v.add_offset(0x3fc0));
@@ -52,10 +53,14 @@ int main() {
         assert(v.voted_count() == 2);
         assert(v.voted(0).value == 960 && v.voted(1).value == 1088);
         assert(v.add_offset(0x1e00));
-        assert(v.decided());
+        assert(!v.decided());
         assert(v.best_value() == 960);
         assert(v.best_votes() == 2);
         assert(v.votes_for(1088) == 1);
+        assert(v.add_offset(0xb40)); /* 3 * 960 */
+        assert(v.decided());
+        assert(v.best_value() == 960);
+        assert(v.best_votes() == 3);
     }
 
     /* A slab-base leak (offset 0) votes for nothing and is not a sample. */
@@ -97,9 +102,9 @@ int main() {
         assert(v.decided());
     }
 
-    /* One sample is below the consistency floor even when only one candidate
-     * divides it (the device probe's first round was exactly this shape:
-     * offset 0xb40 = 3 * 960). */
+    /* One or two samples are below the consistency floor even when only one
+     * candidate divides them (the device probe's first round was exactly this
+     * shape: offset 0xb40 = 3 * 960). */
     {
         StrideVerifier v;
         assert(v.add_offset(0xb40));
@@ -107,8 +112,10 @@ int main() {
         assert(v.voted(0).value == 960 && v.voted(0).votes == 1);
         assert(!v.decided());
         assert(v.add_offset(0x1e00)); /* 8 * 960 */
+        assert(!v.decided());
+        assert(v.add_offset(0x2d00)); /* 12 * 960 */
         assert(v.decided());
-        assert(v.best_value() == 960 && v.best_votes() == 2);
+        assert(v.best_value() == 960 && v.best_votes() == 3);
     }
 
     /* No vote threshold filters the table: one round votes for both 960 and

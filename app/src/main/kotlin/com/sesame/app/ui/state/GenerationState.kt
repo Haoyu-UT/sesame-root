@@ -7,4 +7,6 @@ import com.sesame.app.ui.GenerationStep
 @Stable
 data class GenerationState(
     val step: GenerationStep = GenerationStep.Idle,
+    /** Non-blocking release-mismatch warning shown on the save step. */
+    val releaseWarning: String? = null,
 )

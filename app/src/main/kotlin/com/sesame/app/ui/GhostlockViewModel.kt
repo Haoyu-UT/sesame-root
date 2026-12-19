@@ -449,8 +449,8 @@ class GhostlockViewModel(
         maybeAskAppListPermission()
         repository.setShizukuStatusListener { refreshAccessStatus() }
         viewModelScope.launch {
-            refreshSnapshot()
             markInterruptedRunLogs()
+            refreshSnapshot()
             seedLastRunStatus()
             maybeNoticeInterruptedRun()
         }
@@ -2253,7 +2253,9 @@ class GhostlockViewModel(
     fun onOpenGeneration() {
         cancelGenerationSession()
         pendingGeneratedProfile = null
-        mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Idle)) }
+        mutableState.update {
+            it.copy(generation = it.generation.copy(step = GenerationStep.Idle, releaseWarning = null))
+        }
         nav.push(Screen.Generation)
     }
 
@@ -2278,7 +2280,9 @@ class GhostlockViewModel(
     fun onRestartGeneration() {
         cancelGenerationSession()
         pendingGeneratedProfile = null
-        mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Idle)) }
+        mutableState.update {
+            it.copy(generation = it.generation.copy(step = GenerationStep.Idle, releaseWarning = null))
+        }
     }
 
     /**
@@ -2637,6 +2641,7 @@ class GhostlockViewModel(
         document: String,
         name: String?,
         release: String,
+        releaseWarning: String? = null,
     ) {
         val text = document
         val suggested = name?.takeIf { it.endsWith(".conf") }
@@ -2644,9 +2649,17 @@ class GhostlockViewModel(
         if (nav.current == Screen.Generation) {
             /* The stepped flow ends on its save step; the write starts there. */
             pendingGeneratedProfile = PendingGeneratedProfile(text, suggested)
-            mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Save)) }
+            mutableState.update {
+                it.copy(
+                    generation = it.generation.copy(
+                        step = GenerationStep.Save,
+                        releaseWarning = releaseWarning,
+                    ),
+                )
+            }
             return
         }
+        releaseWarning?.let { send(GhostlockEffect.ToastText(it)) }
         requestProfileWrite(
             PendingProfileWrite(
                 text = text,
@@ -3282,7 +3295,9 @@ class GhostlockViewModel(
         }
         clearLog()
         pendingStrideRecord = null
-        mutableState.update { it.copy(generation = it.generation.copy(step = GenerationStep.Parsing)) }
+        mutableState.update {
+            it.copy(generation = it.generation.copy(step = GenerationStep.Parsing, releaseWarning = null))
+        }
         try {
             when (val result = repository.generateProfile(input, ::askExtractQuestion, ::onGenerationLog)) {
                 is GenerationResult.Success -> {
@@ -3306,10 +3321,26 @@ class GhostlockViewModel(
                     }
                     appendLog("profile generated: ${result.releases.joinToString()}")
                     appendLog("result: profile generated; export it to use it")
+                    val deviceRelease = kernelSnapshot?.kernelRelease.orEmpty()
+                    val targets = result.releases.filter { it.isNotBlank() }
+                    val releaseWarning = if (
+                        deviceRelease.isNotBlank() &&
+                        targets.isNotEmpty() &&
+                        deviceRelease !in targets
+                    ) {
+                        application.getString(
+                            R.string.gen_release_mismatch,
+                            targets.joinToString(", "),
+                            deviceRelease,
+                        )
+                    } else {
+                        null
+                    }
                     finishGeneratedProfile(
                         result.documentText,
                         result.documentName,
                         result.releases.firstOrNull() ?: kernelSnapshot?.kernelRelease ?: "profile",
+                        releaseWarning,
                     )
                 }
 

@@ -960,6 +960,15 @@ fn run_pass(
 
     /* The image's release scopes the series template/IKCONFIG predicate below. */
     let release = boot.release();
+    if interactive_session.is_some() {
+        if let Some(image_release) = release.as_deref() {
+            if let Some(warning) =
+                release_mismatch_warning(image_release, running_kernel_release().as_deref())
+            {
+                eprintln!("{warning}");
+            }
+        }
+    }
     /* /proc/iomem is deliberately not a source for the physical pair. Its
      * "Kernel code" start is seeded from _text on some images and _stext on
      * others (a per-image fact, not a release rule), and its System-RAM base
@@ -3390,6 +3399,19 @@ fn final_document_node(
         document::set_stride(&mut node, value);
     }
     node
+}
+
+/// A non-blocking warning for an interactive generation whose image targets a
+/// kernel other than the one running on this device.
+fn release_mismatch_warning(image_release: &str, running: Option<&str>) -> Option<String> {
+    let running = running.filter(|value| !value.is_empty())?;
+    if running == image_release {
+        return None;
+    }
+    Some(format!(
+        "warning: image kernel release {image_release} differs from this device's running \
+         kernel {running}; the generated profile targets {image_release} and will not match here"
+    ))
 }
 
 fn running_kernel_release() -> Option<String> {

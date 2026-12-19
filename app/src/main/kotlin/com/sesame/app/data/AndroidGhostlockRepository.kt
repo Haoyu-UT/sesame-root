@@ -1415,6 +1415,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             runCatching { archive.writeSidecar(name, bytes) }.getOrDefault(false)
         }
         var runCode = -1
+        var terminalRecorded = false
         try {
             /* First line of every archived run log: which app build produced it. */
             archivedLog(
@@ -1438,7 +1439,15 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             /* Recorded before the descriptor closes: a run that ends without a
              * terminal state reads as interrupted at the next start. */
             archive.finish(if (code in completedCodes) RunLogState.COMPLETED else RunLogState.FAILED)
+            terminalRecorded = true
             runCode = code
+        } catch (error: Throwable) {
+            /* A cancelled or failed coroutine is still a terminal outcome for
+             * this process: don't leave `state=running` for the next launch. */
+            if (!terminalRecorded) {
+                runCatching { archive.finish(RunLogState.FAILED) }
+            }
+            throw error
         } finally {
             runCatching { archive.close() }
         }

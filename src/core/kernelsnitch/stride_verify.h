@@ -32,9 +32,10 @@ namespace ghostlock::kernelsnitch {
     inline constexpr std::size_t STRIDE_WINDOW_MAX = 1400;
     inline constexpr std::size_t STRIDE_GRID = 64;
     inline constexpr std::size_t STRIDE_MAX_ROUNDS = 10;
-    /* One round gives a verdict only when the validator's rare false match is
-     * ignored; two independent leaks are the documented consistency floor. */
-    inline constexpr std::size_t STRIDE_MIN_SAMPLES = 2;
+    /* Three independent leaks are the consistency floor: one round can
+     * uniquely divide an offset by chance, and two agreeing rounds can still
+     * be a rare validator false match. */
+    inline constexpr std::size_t STRIDE_MIN_SAMPLES = 3;
 
     /* The number of 64-multiples in the window: 832, 896, ..., 1344. */
     inline constexpr std::size_t STRIDE_MAX_CANDIDATES = 9;

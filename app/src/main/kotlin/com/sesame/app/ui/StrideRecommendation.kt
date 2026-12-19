@@ -27,7 +27,7 @@ sealed interface StrideReason {
     /** Two candidates tie; the evidence cannot choose between them. */
     data object Tie : StrideReason
 
-    /** Fewer than two usable measurements (or none). */
+    /** Fewer than [STRIDE_MIN_SAMPLES] usable measurements (or none). */
     data class Single(val samples: Int) : StrideReason
 }
 
@@ -67,17 +67,22 @@ data class StridePickerUiState(
     val footerRes: Int,
 )
 
+/** The minimum number of nonzero-offset rounds required before an unconfirmed
+ * stride can be recommended (mirrors the native `StrideVerifier` floor). */
+internal const val STRIDE_MIN_SAMPLES = 3
+
 /**
  * Turns the probe's vote table into one recommendation plus an honest evidence
  * level. The rules:
  *
  * - a root-measured value wins outright (`CONFIRMED`), even when the leak table
  *   does not list it;
- * - otherwise ≥ 2 usable measurements with a unique unanimous top is
- *   `CONSISTENT`;
+ * - otherwise ≥ [STRIDE_MIN_SAMPLES] usable measurements with a unique
+ *   unanimous top is `CONSISTENT`;
  * - a top candidate that matches only some measurements, or a tie at the top,
  *   is `MIXED`; a tie recommends skipping;
- * - fewer than 2 usable measurements is `INSUFFICIENT` and recommends skipping.
+ * - fewer than [STRIDE_MIN_SAMPLES] usable measurements is `INSUFFICIENT` and
+ *   recommends skipping.
  */
 internal fun recommendStride(
     probe: StrideProbe,
@@ -93,7 +98,7 @@ internal fun recommendStride(
     }
     val confirmed = confirmedValue?.takeIf { it > 0 }
     if (confirmed != null) {
-        val agrees = probe.samples >= 2 && probe.candidates.any {
+        val agrees = probe.samples >= STRIDE_MIN_SAMPLES && probe.candidates.any {
             it.value == confirmed && it.votes == probe.samples
         }
         return StrideRecommendation(
@@ -114,7 +119,7 @@ internal fun recommendStride(
 
     val top = probe.candidates.firstOrNull()
     val second = probe.candidates.getOrNull(1)
-    if (top == null || probe.samples < 2) {
+    if (top == null || probe.samples < STRIDE_MIN_SAMPLES) {
         return StrideRecommendation(
             level = StrideEvidenceLevel.INSUFFICIENT,
             recommendedValue = null,

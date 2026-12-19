@@ -149,9 +149,13 @@ pub fn parse_probe_output(lines: &[String]) -> Option<StrideProbe> {
     })
 }
 
+/// The minimum number of nonzero-offset rounds required before an unconfirmed
+/// stride can be recommended (mirrors the native `StrideVerifier` floor).
+pub const STRIDE_MIN_SAMPLES: u32 = 3;
+
 /// The app's `recommendStride` rules: a confirmed value wins, otherwise a
-/// unanimous top candidate over >=2 samples is consistent; ties and partial
-/// evidence are mixed; fewer than 2 samples is insufficient.
+/// unanimous top candidate over >= STRIDE_MIN_SAMPLES samples is consistent;
+/// ties and partial evidence are mixed; fewer samples is insufficient.
 pub fn recommend_stride(probe: &StrideProbe, confirmed_value: Option<u32>) -> StrideRecommendation {
     let base = |level: StrideEvidenceLevel,
                 recommended_value: Option<u32>,
@@ -167,7 +171,7 @@ pub fn recommend_stride(probe: &StrideProbe, confirmed_value: Option<u32>) -> St
     };
     let confirmed = confirmed_value.filter(|value| *value > 0);
     if let Some(confirmed) = confirmed {
-        let agrees = probe.samples >= 2
+        let agrees = probe.samples >= STRIDE_MIN_SAMPLES
             && probe
                 .candidates
                 .iter()
@@ -190,7 +194,7 @@ pub fn recommend_stride(probe: &StrideProbe, confirmed_value: Option<u32>) -> St
     }
     let top = probe.candidates.first();
     let second = probe.candidates.get(1);
-    if top.is_none() || probe.samples < 2 {
+    if top.is_none() || probe.samples < STRIDE_MIN_SAMPLES {
         return base(
             StrideEvidenceLevel::Insufficient,
             None,
@@ -487,6 +491,16 @@ mod tests {
         assert_eq!(single.recommended_value, None);
         assert_eq!(single.reason, StrideReason::Single { samples: 1 });
 
+        let two = recommend_stride(&probe(&[(960, 2)], 2), None);
+        assert_eq!(two.level, StrideEvidenceLevel::Insufficient);
+        assert_eq!(two.recommended_value, None);
+        assert_eq!(two.reason, StrideReason::Single { samples: 2 });
+
+        let three = recommend_stride(&probe(&[(960, 3)], 3), None);
+        assert_eq!(three.level, StrideEvidenceLevel::Consistent);
+        assert_eq!(three.recommended_value, Some(960));
+        assert_eq!(three.reason, StrideReason::Agree { samples: 3 });
+
         let confirmed = recommend_stride(&probe(&[(960, 10)], 10), Some(960));
         assert_eq!(confirmed.level, StrideEvidenceLevel::Confirmed);
         assert_eq!(confirmed.recommended_value, Some(960));
@@ -499,6 +513,12 @@ mod tests {
         assert_eq!(
             confirmed_only.reason,
             StrideReason::ConfirmedOnly { samples: 10 }
+        );
+        let confirmed_two = recommend_stride(&probe(&[(960, 2)], 2), Some(960));
+        assert_eq!(confirmed_two.level, StrideEvidenceLevel::Confirmed);
+        assert_eq!(
+            confirmed_two.reason,
+            StrideReason::ConfirmedOnly { samples: 2 }
         );
     }
 }

@@ -456,10 +456,11 @@
     <string name="gen_step_save">4 保存</string>
     <string name="gen_parsing">正在解析…</string>
     <string name="gen_probing_title">正在探测内核布局</string>
-    <string name="gen_probing_detail">正在用 KernelSnitch 测量 slab 步长，可能需要 1–2 分钟——请保持应用在前台。</string>
+    <string name="gen_probing_detail">正在用 KernelSnitch 测量 slab 步长，通常需要几秒到几十秒——请保持应用在前台。</string>
     <string name="gen_confirm_hint">请选择路由与方案</string>
     <string name="gen_generated">配置已生成</string>
     <string name="gen_save_hint">保存为文件后，用「加载配置」导入才会生效。</string>
+    <string name="gen_release_mismatch">警告：此配置面向内核 %1$s，但本机运行 %2$s。在本机使用将无法匹配。</string>
     <string name="gen_save">保存到文件</string>
     <string name="gen_failed_hint">未生成配置，请检查输入后重试。</string>
     <string name="gen_retry">重新开始</string>

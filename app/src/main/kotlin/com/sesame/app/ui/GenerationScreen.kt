@@ -86,7 +86,7 @@ internal fun GenerationScreen(
                 GenerationStep.Idle -> SourceStep(actions)
                 GenerationStep.Parsing -> ParsingStep(state)
                 GenerationStep.Confirm -> ConfirmStep()
-                GenerationStep.Save -> SaveStep(actions)
+                GenerationStep.Save -> SaveStep(generation.releaseWarning, actions)
                 GenerationStep.Failed -> FailedStep(state, actions)
             }
         }
@@ -202,7 +202,7 @@ private fun ConfirmStep() {
 }
 
 @Composable
-private fun SaveStep(actions: GenerationActions) {
+private fun SaveStep(releaseWarning: String?, actions: GenerationActions) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         insideMargin = PaddingValues(16.dp),
@@ -219,6 +219,14 @@ private fun SaveStep(actions: GenerationActions) {
                 color = secondaryText(),
                 modifier = Modifier.padding(top = 4.dp),
             )
+            if (releaseWarning != null) {
+                Text(
+                    text = releaseWarning,
+                    fontSize = 13.sp,
+                    color = OverrideHighlight,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
             TextButton(
                 text = stringResource(R.string.gen_save),
                 onClick = actions::onSaveGeneratedProfile,
