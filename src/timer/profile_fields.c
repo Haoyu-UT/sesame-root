@@ -129,7 +129,7 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
     };
     static const char *const cred_keys[] = {
         "copy_size", "usage", "uid", "security", "security_sid", "caps",
-        "refs",
+        "refs", "security_blob",
     };
     static const char *const usage_keys[] = {"offset", "size", "value"};
     static const char *const caps_keys[] = {"offset", "count", "mask"};
@@ -597,6 +597,20 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
                 goto done;
             }
             out->cred.sid_offset = (unsigned)value;
+            if (opt_u64(kcred, "security_blob", "kernel.struct.cred", &value,
+                        &present, err, errlen) != 0)
+                goto done;
+            if (present)
+            {
+                if (value + out->cred.sid_offset + 4 > 0x100)
+                {
+                    fail(err, errlen,
+                         "profile: kernel.struct.cred.security_blob is out of "
+                         "range");
+                    goto done;
+                }
+                out->cred.security_blob = (unsigned)value;
+            }
 
             if (refs)
             {

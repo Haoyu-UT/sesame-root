@@ -758,6 +758,12 @@ pub struct Options {
     /// command-line carriers (dynamic task_struct builds only). `None` when
     /// the caller has no settled command line.
     pub task_struct_bootarg: Option<TaskStructBootarg>,
+    /// `lsm=` command-line token (overrides CONFIG_LSM's LSM order).
+    pub cmdline_lsm: Option<String>,
+    /// `security=` command-line token (legacy major LSM selection).
+    pub cmdline_security: Option<String>,
+    /// `selinux=0` on the kernel command line disables SELinux.
+    pub cmdline_selinux_off: bool,
 }
 
 #[derive(Debug)]
@@ -1171,6 +1177,7 @@ fn derive_btf_layout(
         sid_offset: btf
             .field("cred_security_struct", "sid")
             .or_else(|| btf.field("task_security_struct", "sid")),
+        security_blob: None,
     });
     for field in [
         "cred_usage_size",
@@ -1316,8 +1323,80 @@ impl CredLayout {
             ucounts_offset: None,
             group_info_offset: 0,
             sid_offset: None,
+            security_blob: None,
         }
     }
+}
+
+/// The SELinux cred-blob offset inside the composite LSM `cred->security`
+/// blob (`selinux_blob_sizes.lbs_cred`), computed the way the kernel assigns
+/// it in `lsm_set_blob_size()`: walk the LSM order (CONFIG_LSM, overridden by
+/// the `lsm=`/`security=`/`selinux=` command-line tokens), accumulate each
+/// enabled cred-blob LSM's BTF size aligned to a pointer. Only landlock,
+/// selinux, smack and apparmor carry a cred blob in 6.x.
+fn derive_cred_security_blob(
+    btf: &crate::btf::Btf,
+    config: &BTreeMap<String, String>,
+    options: &Options,
+) -> std::result::Result<u32, String> {
+    if options.cmdline_selinux_off {
+        return Err("selinux=0 on the command line".to_string());
+    }
+    if let Some(major) = options.cmdline_security.as_deref() {
+        if major != "selinux" {
+            return Err(format!(
+                "security={major} on the command line selects another legacy major LSM"
+            ));
+        }
+    }
+    let cfg = |key: &str| config.get(key).map(String::as_str).unwrap_or("n");
+    let order = options
+        .cmdline_lsm
+        .clone()
+        .or_else(|| config.get("CONFIG_LSM").cloned())
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "no CONFIG_LSM in the image config".to_string())?;
+    let mut cur: u32 = 0;
+    let mut selinux: Option<u32> = None;
+    let mut seen: Vec<String> = Vec::new();
+    for name in order.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (compiled, size) = match name {
+            "landlock" => (
+                cfg("CONFIG_SECURITY_LANDLOCK") == "y",
+                btf.size("landlock_cred_security"),
+            ),
+            "selinux" => (
+                cfg("CONFIG_SECURITY_SELINUX") == "y",
+                btf.size("cred_security_struct")
+                    .or_else(|| btf.size("task_security_struct")),
+            ),
+            "smack" => (
+                cfg("CONFIG_SECURITY_SMACK") == "y",
+                btf.size("task_smack"),
+            ),
+            "apparmor" => (cfg("CONFIG_SECURITY_APPARMOR") == "y", Some(8)),
+            _ => continue,
+        };
+        if !compiled {
+            continue;
+        }
+        let size = size.ok_or_else(|| {
+            format!("BTF has no size for the {name} cred-blob struct")
+        })?;
+        let off = (cur + 7) & !7;
+        if name == "selinux" {
+            selinux = Some(off);
+        }
+        seen.push(format!("{name}@{off}+{size}"));
+        cur = off + size;
+    }
+    if let Some(off) = selinux {
+        return Ok(off);
+    }
+    Err(format!(
+        "SELinux is not an enabled LSM in the order '{order}' (cred-blob LSMs: {})",
+        if seen.is_empty() { "none".to_string() } else { seen.join(",") }
+    ))
 }
 
 /// Full analysis over an already-parsed image.
@@ -1486,6 +1565,45 @@ pub fn analyze(
                 analysis.warnings.push(
                     "no BTF and no --layout-template: sizes and offsets are not derivable".to_string(),
                 );
+            }
+        }
+        /* SELinux's cred blob offset inside cred->security: the composite
+         * LSM blob is laid out at boot by lsm_set_blob_size() in lsm_order
+         * (CONFIG_LSM, or `lsm=`): offset = ALIGN(prev, 8); size = the blob
+         * struct's BTF size.  When another cred-blob LSM (Landlock) is
+         * enabled ahead of SELinux its blob owns offset 0 and SELinux's
+         * starts later (16 on CPH2695 6.18.21). */
+        if let (Some(btf), Some(cred)) = (btf, cred.as_mut()) {
+            match derive_cred_security_blob(btf, &analysis.config, options) {
+                Ok(off) => {
+                    /* 0 is the schema default (SELinux is the first cred-blob
+                     * LSM): keep it unstated so every pre-Landlock profile is
+                     * byte-identical. */
+                    if off > 0 {
+                        cred.security_blob = Some(off);
+                        analysis
+                            .sources
+                            .insert("cred_security_blob".to_string(), Source::Btf);
+                        analysis.notes.push(format!(
+                            "timer: kernel.struct.cred.security_blob: CONFIG_LSM puts an \
+                             earlier cred-blob LSM ahead of SELinux; the SELinux cred blob \
+                             starts at offset {off} of cred->security"
+                        ));
+                    }
+                }
+                Err(reason) => {
+                    let risky = ["CONFIG_SECURITY_LANDLOCK", "CONFIG_SECURITY_SMACK",
+                                 "CONFIG_SECURITY_APPARMOR"]
+                        .iter()
+                        .any(|key| {
+                            analysis.config.get(*key).map(String::as_str) == Some("y")
+                        });
+                    if risky {
+                        analysis.warnings.push(format!(
+                            "timer: kernel.struct.cred.security_blob not derived: {reason}"
+                        ));
+                    }
+                }
             }
         }
         let mut sizes = if let Some(layout) = &layout {

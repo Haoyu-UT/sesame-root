@@ -2571,6 +2571,34 @@ fn analyze_timer(
         )?),
         None => None,
     };
+    /* LSM-order command-line overrides (setup params parse the effective
+     * command line: built-in + bootloader fragments, tokens after `--` are
+     * init arguments). Later tokens win, as the kernel's __setup handlers. */
+    let mut cmdline_lsm: Option<String> = None;
+    let mut cmdline_security: Option<String> = None;
+    let mut cmdline_selinux_off = false;
+    if cmdline_evidence.complete {
+        let text = cmdline_evidence
+            .effective()
+            .iter()
+            .map(|source| source.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for token in text.split_whitespace() {
+            if token == "--" {
+                break;
+            }
+            if let Some(value) = token.strip_prefix("lsm=") {
+                cmdline_lsm = Some(value.to_string());
+            } else if let Some(value) = token.strip_prefix("security=") {
+                cmdline_security = Some(value.to_string());
+            } else if token == "selinux=0" {
+                cmdline_selinux_off = true;
+            } else if token == "selinux=1" {
+                cmdline_selinux_off = false;
+            }
+        }
+    }
     let options = timer::derive::Options {
         detect_only: cli.timer_detect_only,
         no_layout: false,
@@ -2581,6 +2609,9 @@ fn analyze_timer(
             cmdline_evidence,
             kernel_config,
         ),
+        cmdline_lsm,
+        cmdline_security,
+        cmdline_selinux_off,
     };
     match timer::derive::analyze(&boot.kernel, boot.release(), ks, btf, &options) {
         Ok(analysis) => {

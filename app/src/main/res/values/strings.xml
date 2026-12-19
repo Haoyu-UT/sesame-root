@@ -465,6 +465,7 @@
     <string name="field_cred_uid">cred uid offset</string>
     <string name="field_cred_security">cred security offset</string>
     <string name="field_cred_security_sid">security sid offset</string>
+    <string name="field_cred_security_blob">SELinux blob offset in cred->security</string>
     <string name="field_cred_usage_offset">usage offset</string>
     <string name="field_cred_usage_size">usage size</string>
     <string name="field_cred_ref_user_offset">user ref offset</string>

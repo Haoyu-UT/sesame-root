@@ -259,6 +259,12 @@ pub struct CredLayout {
     pub group_info_offset: u32,
     /// `task_security_struct.sid`.
     pub sid_offset: Option<u32>,
+    /// Byte offset of the SELinux cred blob inside `cred->security`
+    /// (`selinux_blob_sizes.lbs_cred`, assigned at boot by
+    /// `lsm_set_blob_size()` in CONFIG_LSM order). `Some(0)` = SELinux is the
+    /// first cred-blob LSM; `Some(n)` = an earlier cred-blob LSM (e.g.
+    /// Landlock) owns the first `n` bytes. `None` = not derived.
+    pub security_blob: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -305,6 +311,7 @@ pub const TEMPLATE_5_10: Template = Template {
         ucounts_offset: None,
         group_info_offset: 0x90,
         sid_offset: Some(4),
+        security_blob: None,
     },
     timer_node_off: 0x78,
     trace_gfp_off: 0x14,

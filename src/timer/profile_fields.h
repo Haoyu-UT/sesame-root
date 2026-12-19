@@ -29,6 +29,11 @@ struct cred_layout
     unsigned ucounts_offset; /* 0 = absent */
     unsigned group_info_offset;
     unsigned sid_offset; /* inside the SELinux blob; 0 = absent */
+    /* Byte offset of the SELinux cred blob inside cred->security
+     * (selinux_blob_sizes.lbs_cred). 0 = SELinux is the first cred-blob LSM
+     * (no Landlock ahead of it); nonzero when another cred-blob LSM (e.g.
+     * Landlock) owns the earlier bytes of the composite blob. */
+    unsigned security_blob;
 };
 
 /* Where the mm_page_alloc raw record carries gfp_flags: 0x14/4 on 5.10,

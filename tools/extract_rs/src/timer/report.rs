@@ -94,6 +94,13 @@ pub fn push_fact_rows(table: &mut FactTable, analysis: &Analysis) {
         push_source_fact(table, analysis, "timer_node_offset", "timer.node_offset",
                          node, Domain::FieldOffset);
     }
+    if let Some(blob) = analysis.cred.and_then(|cred| cred.security_blob) {
+        if blob > 0 {
+            push_source_fact(table, analysis, "cred_security_blob",
+                             "kernel.struct.cred.security_blob", blob,
+                             Domain::FieldOffset);
+        }
+    }
     if let Some(sites) = analysis.sites {
         push_source_fact(table, analysis, "timer_site_lower_21bit", "timer.sites.timer",
                          format!("0x{:x}", sites.timer_low21()), Domain::ImageOffset);
@@ -460,6 +467,7 @@ struct FragFacts {
     caps_offset: Option<u32>,
     caps_count: Option<u32>,
     security_sid: Option<u32>,
+    security_blob: Option<u32>,
     refs: Vec<(&'static str, Option<u32>)>,
     trigger: &'static str,
     timer_offset: u64,
@@ -507,8 +515,8 @@ fn frag_facts(analysis: &Analysis, endgame: Endgame) -> Result<FragFacts> {
         (field, value)
     })
     .collect();
-    let (usage_size, uid, security, caps_offset, caps_count, security_sid, refs) =
-        match &analysis.cred {
+    let (usage_size, uid, security, caps_offset, caps_count, security_sid,
+         security_blob, refs) = match &analysis.cred {
         Some(cred) => (
             Some(cred.usage_size),
             analysis.layout.map(|layout| layout.cred_uid),
@@ -516,6 +524,7 @@ fn frag_facts(analysis: &Analysis, endgame: Endgame) -> Result<FragFacts> {
             Some(cred.caps_offset),
             Some(cred.caps_count),
             cred.sid_offset,
+            cred.security_blob.filter(|v| *v > 0),
             vec![
                 ("user", Some(cred.user_offset)),
                 ("user_ns", cred.user_ns_offset),
@@ -524,6 +533,7 @@ fn frag_facts(analysis: &Analysis, endgame: Endgame) -> Result<FragFacts> {
             ],
         ),
         None => (
+            None,
             None,
             None,
             None,
@@ -546,6 +556,7 @@ fn frag_facts(analysis: &Analysis, endgame: Endgame) -> Result<FragFacts> {
         caps_offset,
         caps_count,
         security_sid,
+        security_blob,
         refs,
         trigger: trigger.shape.as_str(),
         timer_offset: sites.timer_site,
@@ -618,6 +629,9 @@ pub fn render_timer_conf(analysis: &Analysis, endgame: Endgame) -> Result<String
         None => {
             let _ = writeln!(out, "      security_sid = null");
         }
+    }
+    if let Some(value) = facts.security_blob {
+        let _ = writeln!(out, "      security_blob = {value}");
     }
     let _ = writeln!(out, "      refs {{");
     for (name, value) in &facts.refs {
@@ -737,23 +751,27 @@ pub fn render_fragment(analysis: &Analysis, endgame: Endgame) -> Result<Value> {
             },
         },
     });
+    let mut cred_obj = json!({
+        "usage": {
+            "size": facts.usage_size.map(|value| json!(value)).unwrap_or(Value::Null),
+        },
+        "uid": facts.uid.map(|value| json!(value)).unwrap_or(Value::Null),
+        "security": facts.security.map(|value| json!(value)).unwrap_or(Value::Null),
+        "caps": {
+            "offset": facts.caps_offset.map(|value| json!(value)).unwrap_or(Value::Null),
+            "count": facts.caps_count.map(|value| json!(value)).unwrap_or(Value::Null),
+        },
+        "security_sid": facts.security_sid.map(|value| json!(value)).unwrap_or(Value::Null),
+        "refs": Value::Object(refs),
+    });
+    if let Some(value) = facts.security_blob {
+        cred_obj["security_blob"] = json!(value);
+    }
     Ok(json!({
         "kernel": {
             "symbols": Value::Object(symbols),
             "struct": {
-                "cred": {
-                    "usage": {
-                        "size": facts.usage_size.map(|value| json!(value)).unwrap_or(Value::Null),
-                    },
-                    "uid": facts.uid.map(|value| json!(value)).unwrap_or(Value::Null),
-                    "security": facts.security.map(|value| json!(value)).unwrap_or(Value::Null),
-                    "caps": {
-                        "offset": facts.caps_offset.map(|value| json!(value)).unwrap_or(Value::Null),
-                        "count": facts.caps_count.map(|value| json!(value)).unwrap_or(Value::Null),
-                    },
-                    "security_sid": facts.security_sid.map(|value| json!(value)).unwrap_or(Value::Null),
-                    "refs": Value::Object(refs),
-                },
+                "cred": cred_obj,
             },
         },
         "timer": timer,
@@ -845,20 +863,21 @@ pub fn render_superset(analysis: &Analysis) -> Value {
     }
 
     if let Some(cred) = analysis.cred {
-        object.insert(
-            "cred_layout".to_string(),
-            json!({
-                "usage_size": cred.usage_size,
-                "caps_offset": cred.caps_offset,
-                "caps_count": cred.caps_count,
-                "security_offset": cred.security_offset,
-                "user_offset": cred.user_offset,
-                "user_ns_offset": cred.user_ns_offset,
-                "ucounts_offset": cred.ucounts_offset,
-                "group_info_offset": cred.group_info_offset,
-                "sid_offset": cred.sid_offset,
-            }),
-        );
+        let mut layout = json!({
+            "usage_size": cred.usage_size,
+            "caps_offset": cred.caps_offset,
+            "caps_count": cred.caps_count,
+            "security_offset": cred.security_offset,
+            "user_offset": cred.user_offset,
+            "user_ns_offset": cred.user_ns_offset,
+            "ucounts_offset": cred.ucounts_offset,
+            "group_info_offset": cred.group_info_offset,
+            "sid_offset": cred.sid_offset,
+        });
+        if let Some(blob) = cred.security_blob {
+            layout["security_blob"] = json!(blob);
+        }
+        object.insert("cred_layout".to_string(), layout);
     }
     if let Some(node) = analysis.timer_node_off {
         object.insert("timer_node_offset".to_string(), json!(hex32(node as u32)));

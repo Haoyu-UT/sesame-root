@@ -266,7 +266,7 @@ namespace ghostlock::json_profile {
         };
         const char *const kCredKeys[] = {
             "copy_size", "usage", "uid", "security", "security_sid", "caps",
-            "refs",
+            "refs", "security_blob",
         };
         const char *const kUsageKeys[] = {"offset", "size", "value"};
         const char *const kCapsKeys[] = {"offset", "count", "mask"};

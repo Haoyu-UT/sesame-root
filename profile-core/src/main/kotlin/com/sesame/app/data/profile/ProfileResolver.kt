@@ -51,6 +51,11 @@ object ProfileResolver {
     private val CredKeys = listOf(
         "copy_size", "usage", "uid", "security", "security_sid", "caps", "refs",
     )
+    /* Optional: byte offset of the SELinux cred blob inside cred->security
+     * (selinux_blob_sizes.lbs_cred). Absent = 0 (SELinux is the first
+     * cred-blob LSM); a kernel with Landlock enabled ahead of SELinux needs
+     * the extractor-derived value (16 on CPH2695 6.18.21). */
+    private val OptionalCredKeys = listOf("security_blob")
     private val UsageKeys = listOf("offset", "size", "value")
     private val CapsKeys = listOf("offset", "count", "mask")
     private val RefNames = listOf("user", "user_ns", "ucounts", "group_info")
@@ -337,9 +342,16 @@ object ProfileResolver {
     }
 
     private fun validateCred(cred: Map<*, *>, errors: MutableList<ConfigError>) {
-        checkKeys(cred, CredKeys, "kernel.struct.cred", errors)
+        checkKeys(cred, CredKeys + OptionalCredKeys, "kernel.struct.cred", errors)
         for (key in CredKeys) {
             if (!cred.containsKey(key)) errors += ConfigError("kernel.struct.cred.$key", "missing")
+        }
+        val securityBlob = cred["security_blob"]
+        if (securityBlob != null) {
+            val blob = number(securityBlob)
+            if (blob == null || blob !in 0L..0xFCL) {
+                errors += ConfigError("kernel.struct.cred.security_blob", "out of range")
+            }
         }
         val copy = number(cred["copy_size"])
         block(cred, "usage", "kernel.struct.cred.usage", errors)?.let { usage ->

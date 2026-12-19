@@ -141,6 +141,7 @@ struct.cred {
   uid = 4
   security = 120
   security_sid = 4
+  security_blob = 16   # optional; absent = 0
   caps { offset = 40, count = 5, mask = "0x1ffffffffff" }
   refs {
     user       { offset = 128, image = "0xffffffc0827af5e0" }
@@ -160,6 +161,17 @@ struct.cred {
   `image` is the kernel VA the member must point at after the copy.
 - The timer analyzer supplies `security_sid`, the reference offsets and any
   block its BTF states; a value it does not state stays `null` (no opinion).
+- `security_blob` (optional, decimal, absent = 0) is the byte offset of the
+  SELinux cred blob inside the composite `cred->security` LSM blob
+  (`selinux_blob_sizes.lbs_cred`, assigned at boot by `lsm_set_blob_size()`
+  in the `CONFIG_LSM` order: `ALIGN(previous, 8)`, each LSM's cred-blob size
+  from BTF). 0 when SELinux is the first cred-blob LSM (no Landlock ahead of
+  it); on a kernel with `CONFIG_SECURITY_LANDLOCK=y` ahead of SELinux (e.g.
+  CPH2695 6.18.21) it is 16. The timer's fake cred writes the SELinux
+  `osid`/`sid` at `security_blob` and leaves the earlier bytes zero (Landlock's
+  `domain == NULL`). Emitted only when nonzero; an `lsm=`/`security=`/
+  `selinux=0` command-line override is refused by the extractor rather than
+  guessed.
 
 ### 3.4 `struct.waiter`
 

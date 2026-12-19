@@ -155,6 +155,7 @@ internal fun fieldLabelRes(path: String): Int? {
         "kernel.struct.cred.uid" -> R.string.field_cred_uid
         "kernel.struct.cred.security" -> R.string.field_cred_security
         "kernel.struct.cred.security_sid" -> R.string.field_cred_security_sid
+        "kernel.struct.cred.security_blob" -> R.string.field_cred_security_blob
         "kernel.struct.cred.caps.offset" -> R.string.field_cred_caps_offset
         "kernel.struct.cred.caps.count" -> R.string.field_cred_caps_count
         "kernel.struct.cred.caps.mask" -> R.string.field_cred_caps_value
