@@ -177,6 +177,11 @@ kotlin {
 // The exporter-agreement test compares against the freshly exported .bin set.
 tasks.withType<Test>().configureEach {
     dependsOn(":profile-core:exportKernelProfiles")
+    dependsOn(rootProject.tasks.named("buildGhostlockExtractHost"))
+    systemProperty(
+        "ghostlock.extract.bin",
+        rootProject.layout.buildDirectory.file("extract/release/ghostlock-extract").get().asFile.absolutePath,
+    )
 }
 
 tasks.named("preBuild") {

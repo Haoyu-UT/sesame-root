@@ -218,6 +218,20 @@ tasks.register<Exec>("buildGhostlockExtract") {
     outputs.file(file("build/extract/aarch64-linux-android/release/ghostlock-extract"))
 }
 
+tasks.register<Exec>("buildGhostlockExtractHost") {
+    description = "Build the host ghostlock-extract binary (the unified profile verifier)"
+    val command = mutableListOf(resolveCargoExecutable())
+    command += listOf("build", "--release")
+    workingDir(rootProject.file("tools/extract_rs"))
+    commandLine(command)
+    inputs.files(
+        fileTree("tools/extract_rs/src") { include("**/*.rs") },
+        file("tools/extract_rs/Cargo.toml"),
+        file("tools/extract_rs/Cargo.lock"),
+    )
+    outputs.file(layout.buildDirectory.file("extract/release/ghostlock-extract"))
+}
+
 tasks.register<Copy>("prepareGhostlockExtractJniLibs") {
     description = "prepareGhostlockExtractJniLibs"
     dependsOn("buildGhostlockExtract")

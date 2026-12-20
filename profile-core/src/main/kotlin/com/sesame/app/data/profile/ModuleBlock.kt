@@ -32,24 +32,18 @@ data class ModuleConfig(
 )
 
 /**
- * Fail-closed parser and validator for the block. The block is present only
- * on a profile that selects the module chain; absence is not an error here
- * (the coupling rule lives in [ProfileResolver]).
+ * Typed parser for the module chain's pair manifest (`module`).
+ *
+ * The block's validation rules live in the unified extractor verifier
+ * (`ghostlock-extract --verify-profile`): [parse] and [validate] wrap the
+ * block in a minimal document and return the verifier's `ghostlock.module*`
+ * errors. This object only decodes a valid block into [ModuleConfig]; there is
+ * no Kotlin copy of the rules.
  */
 object ModuleBlock {
     const val BLOCK_KEY = "module"
     /** The block's path inside the document. */
     const val BLOCK_PATH = "ghostlock.module"
-
-    /** The stub's `stub_ko_target` field: 64 bytes including the NUL. */
-    private const val KO_TARGET_MAX = 64
-    /* `struct modversion_info` carries `char name[56]`, so a symbol name is at
-     * most 55 bytes including content and the NUL is implicit. */
-    private const val SYMBOL_NAME_MAX = 55
-    private const val CRC_MAX = 0xFFFF_FFFFL
-    private val BlockKeys = setOf("asset", "sha256", "crcs", "vendor_files")
-    private val Sha256 = Regex("^[0-9a-fA-F]{64}$")
-    private val SymbolName = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
 
     /** A numeric field: a JSON number or a `"0x..."` / decimal string. */
     private fun asLong(value: Any?): Long? = when (value) {
@@ -69,107 +63,59 @@ object ModuleBlock {
         else -> null
     }
 
-    /** `assets/`-relative, under `modules/`, a `.ko`, and no traversal. */
-    private fun validAsset(path: String): Boolean {
-        if (!path.startsWith("modules/") || !path.endsWith(".ko")) return false
-        if (path.contains('\\') || path.contains('\u0000')) return false
-        return path.split('/').none { it.isEmpty() || it == "." || it == ".." }
+    /** A release line that matches the block's asset when the caller has none. */
+    private fun syntheticRelease(block: Map<*, *>): String {
+        val asset = (block["asset"] as? String)?.trim().orEmpty()
+        val match = Regex("^modules/(\\d+)\\.(\\d+)[.-]").find(asset)
+        return if (match != null) {
+            "${match.groupValues[1]}.${match.groupValues[2]}.0"
+        } else {
+            "0.0.0"
+        }
     }
 
-    /** A `vendor_file` path the stub can carry and the bridge may read. */
-    private fun validVendorFile(path: String): Boolean {
-        if (!path.startsWith("/vendor/") || path.endsWith("/")) return false
-        if (path.any { it.code < 0x20 || it.code > 0x7e }) return false
-        if (path.split('/').any { it == "." || it == ".." }) return false
-        return path.toByteArray(Charsets.US_ASCII).size < KO_TARGET_MAX
-    }
-
-    /** Validate the block; returns the parsed pair plus any errors. */
-    fun parse(value: Any?): Pair<ModuleConfig?, List<ConfigError>> {
-        val errors = mutableListOf<ConfigError>()
-        if (value == null) return null to errors
+    /** Validate the block; returns the parsed pair plus the verifier's errors. */
+    fun parse(value: Any?, release: String? = null): Pair<ModuleConfig?, List<ConfigError>> {
+        if (value == null) return null to emptyList()
         val block = value as? Map<*, *>
-        if (block == null) {
-            errors += ConfigError(BLOCK_PATH, "not an object")
-            return null to errors
-        }
-        for (key in block.keys) {
-            val name = key.toString()
-            if (name !in BlockKeys) errors += ConfigError("$BLOCK_PATH.$name", "unknown key")
-        }
-        fun err(field: String, message: String) {
-            errors += ConfigError("$BLOCK_PATH.$field", message)
-        }
-
-        val asset = (block["asset"] as? String)?.trim()
-        when {
-            block["asset"] == null -> err("asset", "missing")
-            asset == null -> err("asset", "not a string")
-            !validAsset(asset) -> err("asset", "must be a relative modules/<name>.ko path")
-        }
-
-        val sha = (block["sha256"] as? String)?.trim()
-        when {
-            block["sha256"] == null -> err("sha256", "missing")
-            sha == null -> err("sha256", "not a string")
-            !Sha256.matches(sha) -> err("sha256", "must be 64 hex characters")
-        }
-
+        val wrapperRelease = release ?: block?.let(::syntheticRelease) ?: "0.0.0"
+        val document = com.sesame.app.data.valueMapOf(
+            "schema_version" to ProfileResolver.ProfileSchemaVersion.toLong(),
+            "release" to wrapperRelease,
+            "devices" to null,
+            "kernel" to com.sesame.app.data.valueMapOf(
+                "image_base" to null,
+                "symbols" to null,
+                "struct" to null,
+                "heap" to null,
+                "dirtyfrag" to null,
+                "kdp" to false,
+            ),
+            "ghostlock" to com.sesame.app.data.valueMapOf(
+                "syscall" to null,
+                "carrier" to null,
+                "anchor" to null,
+                "syscalls" to null,
+                "module" to value,
+                "execution" to null,
+            ),
+            "timer" to null,
+        )
+        val errors = ProfileVerification.verify(document).errors
+            .filter { it.fieldPath.startsWith(BLOCK_PATH) }
+        if (errors.isNotEmpty() || block == null) return null to errors
+        val asset = (block["asset"] as? String)?.trim() ?: return null to errors
+        val sha = (block["sha256"] as? String)?.trim()?.lowercase() ?: return null to errors
         val crcs = LinkedHashMap<String, Long>()
-        when (val raw = block["crcs"]) {
-            null -> err("crcs", "missing")
-            !is Map<*, *> -> err("crcs", "not an object")
-            else -> {
-                if (raw.isEmpty()) err("crcs", "empty")
-                for ((key, value) in raw) {
-                    val name = key as? String
-                    val crc = asLong(value)
-                    when {
-                        name == null -> err("crcs", "$key is not a symbol name")
-                        !SymbolName.matches(name) -> err("crcs", "$name is not a symbol name")
-                        name.length > SYMBOL_NAME_MAX ->
-                            err("crcs", "$name is longer than $SYMBOL_NAME_MAX characters")
-                        crc == null -> err("crcs", "$name is not a number")
-                        crc == 0L -> err("crcs", "$name must be non-zero")
-                        crc > CRC_MAX -> err("crcs", "$name does not fit in 32 bits")
-                        else -> crcs[name] = crc
-                    }
-                }
-            }
+        (block["crcs"] as? Map<*, *>)?.forEach { (key, value) ->
+            val name = key as? String ?: return@forEach
+            val crc = asLong(value) ?: return@forEach
+            crcs[name] = crc
         }
-
-        val files = mutableListOf<String>()
-        when (val raw = block["vendor_files"]) {
-            /* Absent: the app uses its built-in ordered probe list. */
-            null -> Unit
-            !is List<*> -> err("vendor_files", "not a list")
-            else -> {
-                if (raw.isEmpty()) {
-                    err("vendor_files", "empty (omit the key to use the built-in list)")
-                }
-                val seen = mutableSetOf<String>()
-                for (entry in raw) {
-                    val path = (entry as? String)?.trim()
-                    when {
-                        path == null -> err("vendor_files", "${entry ?: "null"} is not a string")
-                        !validVendorFile(path) -> err(
-                            "vendor_files",
-                            "$path is not a /vendor/ path shorter than $KO_TARGET_MAX bytes",
-                        )
-                        !seen.add(path) -> err("vendor_files", "$path is listed twice")
-                        else -> files += path
-                    }
-                }
-            }
-        }
-
-        if (errors.isNotEmpty()) return null to errors
-        return ModuleConfig(
-            asset = asset!!,
-            assetSha256 = sha!!.lowercase(),
-            crcs = crcs,
-            vendorFiles = files,
-        ) to errors
+        val files = (block["vendor_files"] as? List<*>)?.mapNotNull { raw ->
+            (raw as? String)?.trim()
+        }.orEmpty()
+        return ModuleConfig(asset, sha, crcs, files) to errors
     }
 
     /** The block's validation errors (empty when absent or valid). */

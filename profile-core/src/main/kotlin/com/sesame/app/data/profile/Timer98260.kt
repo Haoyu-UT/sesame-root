@@ -38,16 +38,33 @@ data class TimerBlock(
 object Timer98260 {
     const val BLOCK_KEY = "timer"
 
-    /** Validate the block; returns the typed block plus any errors. */
+    /** Validate the block through the extractor verifier; returns the typed
+     *  block plus the verifier's `timer*` errors. */
     fun parse(value: Any?): Pair<TimerBlock?, List<ConfigError>> {
-        val errors = mutableListOf<ConfigError>()
-        if (value == null) return null to errors
+        if (value == null) return null to emptyList()
         val block = value as? Map<*, *>
-        if (block == null) {
-            errors += ConfigError(BLOCK_KEY, "not an object")
-            return null to errors
+        val document = com.sesame.app.data.valueMapOf(
+            "schema_version" to ProfileResolver.ProfileSchemaVersion.toLong(),
+            "release" to "0.0.0",
+            "devices" to null,
+            "kernel" to com.sesame.app.data.valueMapOf(
+                "image_base" to null,
+                "symbols" to null,
+                "struct" to null,
+                "heap" to null,
+                "dirtyfrag" to null,
+                "kdp" to false,
+            ),
+            "ghostlock" to null,
+            "timer" to value,
+        )
+        val errors = ProfileVerification.verify(
+            document,
+            VerifyOptions(requireStride = false),
+        ).errors.filter {
+            it.fieldPath == BLOCK_KEY || it.fieldPath.startsWith("$BLOCK_KEY.")
         }
-        ProfileResolver.validateTimerBlock(block, errors)
+        if (block == null) return null to errors
         val trigger = when (block["trigger"]) {
             "core_state" -> TimerTrigger.CORE_STATE
             else -> TimerTrigger.KILLABLE
@@ -78,45 +95,11 @@ object Timer98260 {
 
     /**
      * The tool's fake path needs the complete credential overlay and symbol
-     * kit from the shared `kernel` block (`kernel.symbols`, `kernel.struct.cred`,
-     * `kernel.image_base`), and the block's own sites and sizes.
+     * kit from the shared `kernel` block and the block's own sites and sizes.
+     * The rule lives in the extractor verifier; this reads its verdict.
      */
-    fun fakeSupported(document: Map<String, Any?>): Boolean {
-        /* KDP blocks the timer endgame (the fake cred panics at the first LSM
-         * hook and the real uid write cannot land on the RO cred jar). */
-        if (ProfileResolver.kdpEnabled(document)) return false
-        val kernel = document[ProfileResolver.KernelKey].asValueMap() ?: return false
-        if (unsigned(kernel["image_base"]) == null) return false
-        val symbols = kernel["symbols"].asValueMap() ?: return false
-        for (key in listOf(
-            "selinux_state", "panic_on_warn", "root_user", "init_user_ns", "init_groups",
-        )) {
-            if (unsigned(symbols[key]) == null) return false
-        }
-        val structure = kernel["struct"].asValueMap() ?: return false
-        val cred = structure["cred"].asValueMap() ?: return false
-        if (long(cred["security_sid"]) == null) return false
-        if (long(cred["security"]) == null) return false
-        val usage = cred["usage"].asValueMap() ?: return false
-        if (long(usage["size"]) == null) return false
-        val caps = cred["caps"].asValueMap() ?: return false
-        if (long(caps["offset"]) == null || long(caps["count"]) == null) return false
-        val refs = cred["refs"].asValueMap() ?: return false
-        for (name in listOf("user", "user_ns", "group_info")) {
-            val ref = refs[name].asValueMap() ?: return false
-            if (long(ref["offset"]) == null) return false
-        }
-        val ucounts = refs["ucounts"].asValueMap()
-        if (long(ucounts?.get("offset")) != null && unsigned(symbols["init_ucounts"]) == null) {
-            return false
-        }
-        val block = parse(document[ProfileResolver.TimerKey]).first ?: return false
-        if (block.timerOffset == null || block.taskAllocLowBits == null) return false
-        if (block.objectSize == null || block.taskAllocSize == null) return false
-        if (block.credRequestSize == null || block.credAllocSize == null) return false
-        if (block.gfpOffset == null || block.gfpSize == null) return false
-        return true
-    }
+    fun fakeSupported(document: Map<String, Any?>): Boolean =
+        ProfileVerification.verify(document, VerifyOptions(requireStride = false)).timerSupported
 
     private fun long(value: Any?): Long? = when (value) {
         is Number -> value.toLong()

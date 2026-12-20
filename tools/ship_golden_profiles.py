@@ -29,7 +29,10 @@ Usage:
     tools/ship_golden_profiles.py --refresh-all  # rewrite every store-derived asset
     tools/ship_golden_profiles.py --refresh --force  # drop asset-only facts explicitly
 
-Paths default to this checkout; override with --store/--assets.
+Paths default to this checkout; override with --store/--assets. Profile
+verification is delegated to the extractor's unified `--verify-profile`
+command (--extractor or GHOSTLOCK_EXTRACT_BIN, default
+build/extract/release/ghostlock-extract).
 """
 import argparse
 import copy
@@ -38,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -261,114 +265,91 @@ def _cleaned_asset(path):
     return document
 
 
-UMH_CARRIER_KEYS = (
-    "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
-    "debugfs_u64_set", "debugfs_u64_get", "default_llseek",
-    "miscdevice_minor", "miscdevice_fops", "miscdevice_list",
-    "simple_attr_set", "simple_attr_data", "simple_attr_fmt",
-    "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
-    "fops_write",
-)
+DEFAULT_EXTRACTOR = os.path.join(APP, "build", "extract", "release", "ghostlock-extract")
+SOC_FAMILIES = ("qcom", "mtk", "google", "xring", "unknown")
 
 
-def umh_stage_complete(document):
-    """Mirror ProfileResolver.umhStageComplete: the KDP-safe stage is armed
-    only when its core facts, carrier and delivery probe are all present."""
-    ghostlock = document.get("ghostlock")
-    if not isinstance(ghostlock, dict):
-        return False
-    umh = ghostlock.get("umh")
-    if not isinstance(umh, dict):
-        return False
-    sub = umh.get("subprocess_info")
-    comp = umh.get("completion")
-    carrier = umh.get("carrier")
-    delivery = umh.get("delivery")
-    if not all(isinstance(x, dict) for x in (sub, comp, carrier, delivery)):
-        return False
-    if not all(umh.get(k) is not None for k in ("text_base_delta", "exec_work", "work_func")):
-        return False
-    if not all(sub.get(k) is not None
-               for k in ("complete", "path", "argv", "envp", "wait", "init", "cleanup")):
-        return False
-    if not all(comp.get(k) is not None for k in ("done", "wait", "task_list")):
-        return False
-    if not all(carrier.get(k) is not None for k in UMH_CARRIER_KEYS):
-        return False
-    return all(delivery.get(k) is not None for k in ("entry_data", "value"))
+def resolve_extractor(explicit=None):
+    """The extractor binary that owns profile verification."""
+    path = explicit or os.environ.get("GHOSTLOCK_EXTRACT_BIN") or DEFAULT_EXTRACTOR
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        raise SystemExit(
+            f"error: extractor binary not found: {path}; build it with "
+            "`cargo build --release` in tools/extract_rs (or pass --extractor)"
+        )
+    return path
 
 
-def asset_pipeline_order(path):
-    """The fixed ladder the cleaned asset's verdict derives, or None."""
-    document = _cleaned_asset(path)
-    if document is None:
-        return None
-    ghostlock = document.get("ghostlock")
-    timer = document.get("timer")
-    kernel = document.get("kernel") or {}
-    if ghostlock is None:
-        return ["timer"] if timer is not None else None
-    if isinstance(ghostlock, dict) and ghostlock.get("module") is not None:
-        return ["module"]
-    if kernel.get("kdp") is True:
-        # Mirrors ProfileResolver.pipelineOrder: on KDP the timer is null,
-        # DirtyFrag is feasible when the kernel says so, and GhostLock is the
-        # complete KDP-safe UMH stage.
-        order = []
-        if kernel.get("dirtyfrag") == "feasible":
-            order.append("dirtyfrag")
-        if umh_stage_complete(document):
-            order.append("ghostlock")
-        return order
-    if kernel.get("dirtyfrag") == "feasible":
-        return ["dirtyfrag", "ghostlock"]
-    return ["ghostlock"]
-
-def asset_has_stride(path):
-    """Whether the cleaned asset states `kernel.heap.stride`."""
-    document = _cleaned_asset(path)
-    if document is None:
-        return False
-    heap = (document.get("kernel") or {}).get("heap")
-    return isinstance(heap, dict) and heap.get("stride") is not None
+def verify_profile(extractor, text, soc_family=None, devices=(), require_stride=True):
+    """Run the extractor's unified `--verify-profile` command on HOCON or JSON
+    text and return its JSON report."""
+    args = [extractor, "--verify-profile", "-", "--format", "json"]
+    if soc_family in SOC_FAMILIES:
+        args += ["--soc-family", soc_family]
+    devices = [device for device in devices if device]
+    if devices:
+        args += ["--device", devices[0]]
+        for device in devices[1:]:
+            args += ["--device-alias", device]
+    if not require_stride:
+        args += ["--allow-null-stride"]
+    proc = subprocess.run(args, input=text, capture_output=True, text=True)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(
+            f"extractor --verify-profile failed ({proc.returncode}): {proc.stderr.strip()}"
+        )
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"extractor --verify-profile returned invalid JSON: {error}\n{proc.stderr}"
+        ) from error
 
 
-def requires_w1(document):
-    """Mirror validate::requires_w1: the chain needs the W1 stage (and so the
-    measured mm_struct slab stride) unless it is module-only, or KDP with
-    neither DirtyFrag nor a complete UMH stage."""
-    if not isinstance(document, dict):
-        return False
-    ghostlock = document.get("ghostlock")
-    if not isinstance(ghostlock, dict):
-        return False
-    if isinstance(ghostlock.get("module"), dict):
-        return False
-    kernel = document.get("kernel")
-    if isinstance(kernel, dict) and kernel.get("kdp") is True:
-        return kernel.get("dirtyfrag") == "feasible" or umh_stage_complete(document)
-    return True
+def verify_document(extractor, document, soc_family=None, devices=(), require_stride=True):
+    return verify_profile(
+        extractor,
+        json.dumps(document),
+        soc_family=soc_family,
+        devices=devices,
+        require_stride=require_stride,
+    )
 
 
-STRIDE_MISSING = (
-    "W1 chain needs a measured mm_struct stride, but the entry records none "
-    "(meta.txt `stride` or a runtime-*.txt SLAB mm_struct line)"
-)
+def verify_asset(extractor, path, soc_family=None, devices=(), require_stride=True):
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    return verify_profile(
+        extractor, text, soc_family=soc_family, devices=devices, require_stride=require_stride,
+    )
 
 
-def profile_conf_stride_problems(store):
-    """Every handed-out store `profile.conf` whose W1 document has no
-    `kernel.heap.stride`. The ship loop skips exempt candidate entries, so
-    this catches an incomplete rendered cut on any entry."""
+def verification_errors(release, report):
+    return [
+        f"{release}: {error.get('path')}: {error.get('message')}"
+        for error in report.get("errors", [])
+    ]
+
+
+def profile_conf_problems(extractor, store):
+    """Handed-out store `profile.conf` artifacts are verified by the same
+    unified validator (including exempt candidate entries)."""
     problems = []
     for path in sorted(glob.glob(os.path.join(store, "*", "profile.conf"))):
-        document = _cleaned_asset(path)
-        if document is None or not requires_w1(document):
+        document = _asset_document(path)
+        # Pre-v4 files are historical ground-truth records, not current
+        # profile artifacts (e.g. the converted v3 records on old entries).
+        if not isinstance(document, dict) or document.get("schema_version") != 4:
             continue
-        heap = (document.get("kernel") or {}).get("heap")
-        if not isinstance(heap, dict) or heap.get("stride") is None:
+        directory = os.path.dirname(path)
+        meta_path = os.path.join(directory, "meta.txt")
+        meta = parse_meta(directory) if os.path.isfile(meta_path) else {}
+        family = soc_family_of(meta, directory) if meta else None
+        devices = entry_devices(meta, directory) if meta else []
+        report = verify_asset(extractor, path, family, devices)
+        for error in report.get("errors", []):
             problems.append(
-                f"{os.path.relpath(path, store)}: W1 profile has no kernel.heap.stride"
+                f"{os.path.relpath(path, store)}: {error.get('path')}: {error.get('message')}"
             )
     return problems
 
@@ -453,71 +434,6 @@ _W1_REQUIRED_TASK_FIELDS = (
     "pi_top_task", "pi_blocked_on", "pid", "tgid", "atomic_flags",
     "real_cred", "cred", "comm", "tasks", "seccomp",
 )
-
-
-def validate_bundled_asset(release, document, soc_family):
-    """The run-time rules the ship gate enforces on a bundled profile.
-
-    Mirrors the app's W1 contract (ProfileResolver.validateW1Facts and
-    physPairErrors) and the stride rule: a W1 chain needs the measured
-    kernel.heap.stride, the required credential/task facts, and both physical
-    halves unless the platform is Qualcomm (the only family with compiled
-    physical defaults). `soc_family == "unverified"` is a recorded hand-finished
-    upstream profile whose platform is unknown; it is checked for the stride
-    and the W1 facts only.
-    """
-    if not isinstance(document, dict):
-        return [f"{release}: profile is not an object"]
-    if not requires_w1(document):
-        return []
-    errors = []
-    kernel = document.get("kernel")
-    if not isinstance(kernel, dict):
-        return [f"{release}: kernel block missing on a W1 profile"]
-    heap = kernel.get("heap")
-    stride = heap.get("stride") if isinstance(heap, dict) else None
-    if stride is None:
-        errors.append(f"{release}: kernel.heap.stride: missing on a W1 profile")
-    elif not isinstance(stride, (int, float)) or not 64 <= int(stride) <= 8192:
-        errors.append(f"{release}: kernel.heap.stride: {stride!r} outside 64..8192")
-    symbols = kernel.get("symbols")
-    for name in _W1_REQUIRED_SYMBOLS:
-        if not isinstance(symbols, dict) or symbols.get(name) is None:
-            errors.append(f"{release}: kernel.symbols.{name}: missing (required for W1)")
-    structure = kernel.get("struct")
-    task = structure.get("task") if isinstance(structure, dict) else None
-    if not isinstance(task, dict):
-        errors.append(f"{release}: kernel.struct.task: missing (required for W1)")
-    else:
-        for field in _W1_REQUIRED_TASK_FIELDS:
-            if task.get(field) is None:
-                errors.append(f"{release}: kernel.struct.task.{field}: missing (required for W1)")
-    cred = structure.get("cred") if isinstance(structure, dict) else None
-    if not isinstance(cred, dict):
-        errors.append(f"{release}: kernel.struct.cred: missing (required for W1)")
-    else:
-        copy_size = cred.get("copy_size")
-        if copy_size is None or copy_size == 0:
-            errors.append(f"{release}: kernel.struct.cred.copy_size: missing (required for W1)")
-        caps = cred.get("caps")
-        if (not isinstance(caps, dict) or caps.get("offset") is None
-                or (caps.get("count") or 0) == 0):
-            errors.append(f"{release}: kernel.struct.cred.caps: incomplete (required for W1)")
-    if soc_family != "qcom" and soc_family != "unverified":
-        devices = document.get("devices")
-        phys = None
-        if isinstance(devices, dict) and devices:
-            first = next(iter(devices.values()))
-            if isinstance(first, dict):
-                phys = first.get("phys")
-        load = phys.get("load") if isinstance(phys, dict) else None
-        offset = phys.get("offset") if isinstance(phys, dict) else None
-        if load is None or offset is None:
-            errors.append(
-                f"{release}: devices.<id>.phys: incomplete (load={load!r}, offset={offset!r}) "
-                f"on a non-Qualcomm platform ({soc_family}); both halves are required"
-            )
-    return errors
 
 
 MISSING = object()
@@ -691,7 +607,7 @@ def asset_route_names(path):
         return []
     return [name for name, branch in syscalls.items() if branch is not None]
 
-def validate(entry):
+def validate(entry, extractor):
     options = read_options(entry["directory"])
     devices = entry_devices(entry["meta"], entry["directory"])
     if not devices:
@@ -705,8 +621,11 @@ def validate(entry):
         acceptance=entry_acceptance(entry["directory"], devices),
     )
     entry["feasible_pipelines"] = feasible_pipelines(options)
-    entry["requires_w1"] = requires_w1(options.get("document"))
     entry["soc_family"] = soc_family_of(entry["meta"], entry["directory"])
+    entry["verify"] = verify_document(
+        extractor, compose_document(entry) or {}, entry["soc_family"], devices,
+    )
+    entry["requires_w1"] = bool(entry["verify"].get("requires_w1"))
     return entry
 
 
@@ -721,11 +640,12 @@ def index_entries(assets):
     return re.findall(r'release\s*=\s*"([^"]+)"[^}]*file\s*=\s*"([^"]+)"', text)
 
 
-def index_coverage_problems(assets_dir, index_pairs, shipped_releases, only=()):
+def index_coverage_problems(extractor, assets_dir, index_pairs, shipped_releases, only=()):
     """Every index.conf asset must be a shippable golden validated above, a
     reference template, or an explicitly recorded HAND_FINISHED_ASSETS entry.
-    Hand-finished entries are validated against the same W1/stride and
-    physical-pair rules (their recorded `soc_family` decides the pair rule)."""
+    Hand-finished entries are verified by the same extractor command (their
+    recorded `soc_family` decides the physical-pair rule; "unverified" skips
+    that rule)."""
     problems = []
     listed = {release for release, _ in index_pairs}
 
@@ -739,11 +659,14 @@ def index_coverage_problems(assets_dir, index_pairs, shipped_releases, only=()):
             continue
         if release in HAND_FINISHED_ASSETS:
             spec = HAND_FINISHED_ASSETS[release]
-            document = _cleaned_asset(os.path.join(assets_dir, file_name))
-            if document is None:
+            family = None if spec["soc_family"] == "unverified" else spec["soc_family"]
+            path = os.path.join(assets_dir, file_name)
+            try:
+                report = verify_asset(extractor, path, soc_family=family)
+            except OSError:
                 problems.append(f"{release}: hand-finished asset unreadable")
                 continue
-            problems.extend(validate_bundled_asset(release, document, spec["soc_family"]))
+            problems.extend(verification_errors(release, report))
             continue
         if release not in shipped_releases:
             problems.append(
@@ -966,6 +889,11 @@ def main():
     parser.add_argument("--store", default=DEFAULT_STORE)
     parser.add_argument("--assets", default=DEFAULT_ASSETS)
     parser.add_argument(
+        "--extractor", default=None,
+        help="ghostlock-extract binary used for profile verification "
+             "(default: build/extract/release/ghostlock-extract, or GHOSTLOCK_EXTRACT_BIN)",
+    )
+    parser.add_argument(
         "--only", action="append", default=[],
         help="limit to releases matching any given substring (debugging)",
     )
@@ -978,6 +906,7 @@ def main():
     if args.check and (args.apply or args.refresh or args.refresh_all):
         parser.error("--check is mutually exclusive with --apply/--refresh/--refresh-all")
 
+    extractor = resolve_extractor(args.extractor)
     found, exempt = candidates(args.store)
     index = index_releases(args.assets)
     assets = {
@@ -995,7 +924,7 @@ def main():
             if not os.path.isfile(asset_path):
                 continue
             try:
-                validate(entry)
+                validate(entry, extractor)
                 entry["choice_pipeline_order"] = choose_pipeline_order(
                     entry["options"], entry["meta"]
                 )
@@ -1004,12 +933,7 @@ def main():
             except PipelineChoiceRequired as error:
                 failed.append((release, str(error)))
                 continue
-            if entry.get("requires_w1") and not entry.get("stride"):
-                failed.append((release, STRIDE_MISSING))
-                continue
-            errors = validate_bundled_asset(
-                release, compose_document(entry) or {}, entry.get("soc_family", "unknown")
-            )
+            errors = verification_errors(release, entry.get("verify", {}))
             if errors:
                 failed.append((release, "; ".join(errors[:3])))
                 continue
@@ -1044,7 +968,7 @@ def main():
         asset_path = os.path.join(args.assets, release + ".conf")
         has_asset = os.path.isfile(asset_path)
         try:
-            validate(entry)
+            validate(entry, extractor)
         except NotShippable as error:
             reason = str(error)
             # An asset backed by a store entry that cannot produce a shippable
@@ -1058,8 +982,22 @@ def main():
             continue
         feasible = entry["feasible_pipelines"]
         if has_asset:
-            if entry.get("requires_w1") and not entry.get("stride"):
-                entry["reasons"] = [STRIDE_MISSING]
+            errors = verification_errors(release, entry.get("verify", {}))
+            if errors:
+                entry["reasons"] = errors[:6]
+                mismatched_entries.append(entry)
+                continue
+            try:
+                asset_report = verify_asset(
+                    extractor, asset_path, entry["soc_family"], entry["devices"]
+                )
+            except Exception as error:  # noqa: BLE001
+                entry["reasons"] = [f"asset verification failed: {error}"]
+                mismatched_entries.append(entry)
+                continue
+            asset_errors = verification_errors(release, asset_report)
+            if asset_errors:
+                entry["reasons"] = asset_errors[:6]
                 mismatched_entries.append(entry)
                 continue
             if not feasible:
@@ -1072,7 +1010,7 @@ def main():
                 entry["reasons"] = [str(error)]
                 missing.append(entry)
                 continue
-            chosen = asset_pipeline_order(asset_path)
+            chosen = asset_report.get("pipeline_order")
             if chosen is None:
                 entry["reasons"] = [
                     f"asset has no pipeline line (expected {', '.join(expected)})"
@@ -1097,13 +1035,6 @@ def main():
                 entry["reasons"] = ["asset present but not in index.conf"]
                 missing.append(entry)
                 continue
-            if entry.get("stride") and not asset_has_stride(asset_path):
-                entry["reasons"] = [
-                    f"asset has no mm_struct_sz (entry stride {entry['stride']}); "
-                    "use --refresh"
-                ]
-                missing.append(entry)
-                continue
             facts = fact_mismatches(entry, asset_path)
             if facts:
                 entry["reasons"] = [
@@ -1112,13 +1043,6 @@ def main():
                 ]
                 if len(facts) > 6:
                     entry["reasons"].append(f"... {len(facts) - 6} more")
-                mismatched_entries.append(entry)
-                continue
-            errors = validate_bundled_asset(
-                release, _cleaned_asset(asset_path) or {}, entry.get("soc_family", "unknown")
-            )
-            if errors:
-                entry["reasons"] = errors[:6]
                 mismatched_entries.append(entry)
                 continue
             bundled += 1
@@ -1135,9 +1059,7 @@ def main():
         except NotShippable as error:
             exempt.append((release, str(error)))
             continue
-        entry["reasons"] = []
-        if entry.get("requires_w1") and not entry.get("stride"):
-            entry["reasons"].append(STRIDE_MISSING)
+        entry["reasons"] = verification_errors(release, entry.get("verify", {}))[:6]
         if release not in index:
             entry["reasons"].append("not in index.conf")
         entry["reasons"].append("no asset file")
@@ -1154,12 +1076,12 @@ def main():
         module_checked, module_gates, module_problems = check_module_profiles(args.assets)
         for problem in module_problems:
             print(f"MODULE {problem}")
-        conf_problems = profile_conf_stride_problems(args.store)
+        conf_problems = profile_conf_problems(extractor, args.store)
         for problem in conf_problems:
-            print(f"STRIDE {problem}")
+            print(f"PROFILE {problem}")
         index_pairs = index_entries(args.assets)
         coverage_problems = index_coverage_problems(
-            args.assets, index_pairs, bundled_releases, only=args.only
+            extractor, args.assets, index_pairs, bundled_releases, only=args.only
         )
         for problem in coverage_problems:
             print(f"COVERAGE {problem}")
@@ -1177,7 +1099,7 @@ def main():
             f"{len(module_problems)} problem(s)"
         )
         print(
-            f"profile.conf stride audit: {len(conf_problems)} problem(s)"
+            f"profile.conf audit: {len(conf_problems)} problem(s)"
         )
         print(
             f"index coverage: {hand_finished} hand-finished checked, "
@@ -1216,13 +1138,7 @@ def main():
                 if lost:
                     failures.append((entry["release"], _refuse_drop_reason(lost)))
                     continue
-        if entry.get("requires_w1") and not entry.get("stride"):
-            failures.append((entry["release"], STRIDE_MISSING))
-            continue
-        errors = validate_bundled_asset(
-            entry["release"], compose_document(entry) or {},
-            entry.get("soc_family", "unknown"),
-        )
+        errors = verification_errors(entry["release"], entry.get("verify", {}))
         if errors:
             failures.append((entry["release"], "; ".join(errors[:3])))
             continue

@@ -12,6 +12,9 @@ import com.sesame.app.data.profile.OverlayFact
 import com.sesame.app.data.profile.PerDevicePhys
 import com.sesame.app.data.profile.ProfileMerger
 import com.sesame.app.data.profile.ProfileResolver
+import com.sesame.app.data.profile.ProfileVerification
+import com.sesame.app.data.profile.VerifyOptions
+import com.sesame.app.data.profile.VerifyResult
 import com.sesame.app.data.profile.ProfileTransport
 import com.sesame.app.data.profile.Timer98260
 import com.sesame.app.domain.model.AnchorGeometry
@@ -23,7 +26,7 @@ import com.sesame.app.domain.model.ProfileDiffRow
 import com.sesame.app.domain.model.ProfileFieldNode
 import com.sesame.app.domain.model.ProfileLayers
 import com.sesame.app.domain.model.RouteCandidate
-import com.sesame.app.domain.model.physPairErrors
+import com.sesame.app.domain.model.socFamilyOf
 import com.sesame.app.domain.repository.NativeRunDocument
 import com.sesame.app.domain.repository.ProfileConfigController
 
@@ -77,6 +80,20 @@ internal class AndroidProfileConfigController(
     private val deviceCandidates: List<String> =
         DeviceIdentity.candidates(deviceCodename, deviceAliases)
 
+    /** The one profile verifier: `ghostlock-extract --verify-profile`. */
+    private fun verifyProfile(
+        document: Map<String, Any?>,
+        requireStride: Boolean = true,
+    ): VerifyResult =
+        ProfileVerification.verify(
+            document,
+            VerifyOptions(
+                socFamily = socFamilyOf(socName),
+                devices = deviceCandidates,
+                requireStride = requireStride,
+            ),
+        )
+
     override suspend fun load(release: String): ProfileConfig {
         val resolution = resolve(release)
         val full = resolution.profile
@@ -91,13 +108,13 @@ internal class AndroidProfileConfigController(
         val chosen = resolveRouteChoice(release, candidates)
         val route = selectedNativeRoute(release, candidates, chosen)
         val pipelineOrder = ProfileResolver.pipelineOrder(full)
-        val needsW1 = ProfileResolver.requiresW1(pipelineOrder)
         /* The module chain's pair manifest, when the document carries it. A
          * malformed block is already in invalidPaths; the runtime then has no
          * spec and refuses the chain. */
         val module = if ("module" in pipelineOrder) {
             ModuleBlock.parse(
                 (full[ProfileResolver.GhostlockKey] as? Map<*, *>)?.get(ModuleBlock.BLOCK_KEY),
+                full["release"] as? String,
             ).first
         } else {
             null
@@ -108,13 +125,7 @@ internal class AndroidProfileConfigController(
         val dirtyFragOn = resolveDirtyFragChoice(release, pipelineOrder)
         val (physLoad, physOffset) = ProfileResolver.physOf(full)
         val invalidPaths = mutableSetOf<String>()
-        invalidPaths += ProfileResolver.validateMerged(full).map { it.fieldPath }
-        invalidPaths += physPairErrors(
-            socName,
-            loadPresent = physLoad != null,
-            offsetPresent = physOffset != null,
-            needsW1 = needsW1,
-        ).map { it.substringBefore(':') }
+        invalidPaths += verifyProfile(full).errors.map { it.fieldPath }
         /* Invalid fields missing from the resolved document still get a row,
          * otherwise the run stays blocked with no red field to fix. */
         materializeInvalidPaths(full, invalidPaths)
@@ -358,7 +369,8 @@ internal class AndroidProfileConfigController(
         return (native + timer).sortedBy { it.name }
     }
 
-    private fun timerViable(full: ValueMap): Boolean = Timer98260.fakeSupported(full)
+    private fun timerViable(full: ValueMap): Boolean =
+        verifyProfile(full, requireStride = false).timerSupported
 
     /** The document's selected syscall. */
     private fun routeNameOf(profile: ValueMap): String? =
@@ -397,16 +409,7 @@ internal class AndroidProfileConfigController(
         val resolved = resolve(release).profile ?: return null
         val view = resolved.copyValue().asValueMap() ?: return null
         for ((path, value) in extraValues) view.setValueAt(path, value)
-        val needsW1 = ProfileResolver.requiresW1(ProfileResolver.pipelineOrder(view))
-        val (load, offset) = ProfileResolver.physOf(view)
-        val invalid = ProfileResolver.validateMerged(view).map { it.fieldPath } +
-            physPairErrors(
-                socName,
-                loadPresent = load != null,
-                offsetPresent = offset != null,
-                needsW1 = needsW1,
-            ).map { it.substringBefore(':') }
-        if (invalid.isNotEmpty()) return null
+        if (verifyProfile(view).errors.isNotEmpty()) return null
         view["schema_version"] = ProfileResolver.ProfileSchemaVersion
         view["release"] = release
         fillRouteExecutionDefaults(view)
@@ -423,12 +426,12 @@ internal class AndroidProfileConfigController(
      */
     fun renderTimerDocument(release: String): String? {
         val resolved = resolve(release).profile ?: return null
-        val block = resolved[Timer98260.BLOCK_KEY] ?: return null
+        if (resolved[Timer98260.BLOCK_KEY] !is Map<*, *>) return null
         /* Way 2 is the product gate: the timer block and the shared kernel
          * facts must supply the complete fake group. A real-only document is a
          * lab document, not an app entry. */
-        val (timer, errors) = Timer98260.parse(block)
-        if (timer == null || errors.isNotEmpty() || !Timer98260.fakeSupported(resolved)) return null
+        val report = verifyProfile(resolved)
+        if (report.errors.isNotEmpty() || !report.timerSupported) return null
         val view = resolved.copyValue().asValueMap() ?: return null
         /* The tool refuses a document whose release differs from uname -r. */
         view["release"] = release
@@ -516,7 +519,7 @@ internal class AndroidProfileConfigController(
          * probe measures, so its absence is expected here (every run, import
          * and export path keeps the default and refuses a null stride on a W1
          * chain). */
-        if (ProfileResolver.validateMerged(merged, requireStride = false).isNotEmpty()) return null
+        if (verifyProfile(merged, requireStride = false).errors.isNotEmpty()) return null
         return ProfileTransport.render(
             merged,
             route = routeNameOf(merged),
@@ -596,18 +599,9 @@ internal class AndroidProfileConfigController(
         if (config.layers?.externalReadFailure == true) {
             errors += "the profile copy cannot be read"
         }
+        /* invalidPaths already carries every verifier error, including the
+         * platform physical-pair rule applied in load(). */
         config.invalidPaths.sorted().forEach { errors += "$it: invalid" }
-        /* Only a layout the runtime cannot resolve is a rejection: on MediaTek
-         * both halves are required, elsewhere the compiled default fills a
-         * null (the bundled profiles for those devices carry nulls). */
-        errors += physPairErrors(
-            socName,
-            loadPresent = config.physLoad != null,
-            offsetPresent = config.physOffset != null,
-            /* Only a chain that translates the image address needs the pair;
-             * a timer-only profile never reads it. */
-            needsW1 = ProfileResolver.requiresW1(config.pipelineOrder),
-        )
         return errors
     }
 
@@ -654,7 +648,7 @@ internal class AndroidProfileConfigController(
          * validates (a concurrent selection change); fail closed then. */
         val overlay = MeasuredOverlay.apply(resolved, measured)
         if (overlay.records.isNotEmpty() &&
-            ProfileResolver.validateMerged(overlay.document).isNotEmpty()
+            verifyProfile(overlay.document).errors.isNotEmpty()
         ) {
             return@synchronized null
         }

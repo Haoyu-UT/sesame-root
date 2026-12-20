@@ -31,6 +31,7 @@ class MeasuredOverlayRunDocumentTest {
             preferences = context.getSharedPreferences("overlay-run-doc", 0)
                 .also { it.edit().clear().commit() },
             deviceCodename = "diting",
+            socName = "Qualcomm SM8475",
         )
 
     private fun document(bytes: ByteArray): ValueMap =

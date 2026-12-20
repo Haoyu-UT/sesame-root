@@ -23,9 +23,7 @@ import com.sesame.app.domain.model.HandoffResolution
 import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.ImportedEvidence
 import com.sesame.app.domain.model.KernelSnapshot
-import com.sesame.app.domain.model.PhysSource
 import com.sesame.app.domain.model.physRequiredFromLines
-import com.sesame.app.domain.model.physRule
 import com.sesame.app.domain.model.physSourceFromLines
 import com.sesame.app.domain.model.requiredImagesFromLines
 import com.sesame.app.domain.model.requiresBootImageFromLines
@@ -2409,7 +2407,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
      * it never produces a missing-field warning there.
      */
     private fun missingSidecarFields(entries: List<ValueMap>, socName: String): Set<String> =
-        if (physRule(socName).load == PhysSource.Required &&
+        if (socFamilyOf(socName) != "qcom" &&
             entries.isNotEmpty() &&
             entries.all { ProfileResolver.physOf(it).first == null }
         ) {

@@ -53,6 +53,7 @@ class TimerDocumentTest {
             preferences = context.getSharedPreferences("timer-document-$file", 0)
                 .also { it.edit().clear().commit() },
             deviceCodename = device,
+            socName = "Qualcomm SM8475",
         )
     }
 

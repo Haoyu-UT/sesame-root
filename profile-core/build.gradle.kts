@@ -46,3 +46,16 @@ tasks.register<JavaExec>("exportKernelProfiles") {
         outputDir.get().asFile.absolutePath,
     )
 }
+
+// The unified profile verifier is the host extractor binary.
+val hostExtractor = rootProject.layout.buildDirectory.file("extract/release/ghostlock-extract")
+tasks.withType<Test>().configureEach {
+    dependsOn(rootProject.tasks.named("buildGhostlockExtractHost"))
+    systemProperty("ghostlock.extract.bin", hostExtractor.get().asFile.absolutePath)
+    inputs.file(hostExtractor).withPropertyName("profileVerifierBinary")
+}
+tasks.named<JavaExec>("exportKernelProfiles") {
+    dependsOn(rootProject.tasks.named("buildGhostlockExtractHost"))
+    systemProperty("ghostlock.extract.bin", hostExtractor.get().asFile.absolutePath)
+    inputs.file(hostExtractor).withPropertyName("profileVerifierBinary")
+}
