@@ -64,6 +64,15 @@ class NotShippable(Exception):
     pass
 
 
+# Mechanical meta keys the tool interprets may carry a trailing `# comment`
+# (`corpus = excluded  # ...`). Prose keys keep `#` inside their sentences
+# (`GitHub issue #50`), so only these keys are stripped.
+_COMMENTED_META_KEYS = {
+    "release", "corpus", "profile_provenance", "phys", "phys_offset", "soc",
+    "soc_family", "device", "devices", "stride", "pipeline", "accept",
+}
+
+
 def parse_meta(directory):
     fields = {}
     for line in open(os.path.join(directory, "meta.txt"), encoding="utf-8", errors="replace"):
@@ -71,7 +80,10 @@ def parse_meta(directory):
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        fields.setdefault(key.strip(), value.strip())
+        key, value = key.strip(), value.strip()
+        if key in _COMMENTED_META_KEYS:
+            value = value.split("#", 1)[0].strip()
+        fields.setdefault(key, value)
     return fields
 
 
@@ -360,6 +372,154 @@ def profile_conf_stride_problems(store):
             )
     return problems
 
+
+# Hand-finished bundled assets: shipped in index.conf with no shippable store
+# entry to derive them from. Every index.conf asset that is neither a shippable
+# golden, a template, nor listed here fails --check. `soc_family` is the
+# platform the physical-pair rule is decided on ("unverified" records an
+# upstream device-less profile whose platform cannot be checked and whose pair
+# rule is therefore not applied; the app itself still fails closed on a
+# non-Qualcomm device).
+HAND_FINISHED_ASSETS = {
+    "5.4.233-qgki-gbb70cde46897": {
+        "soc_family": "qcom",
+        "note": "hand-finished DirtyFrag module chain (Mi 11 Pro, SM8350)",
+    },
+    "5.4.274-qgki-g76ac0b265f44": {
+        "soc_family": "qcom",
+        "note": "hand-finished DirtyFrag module chain (Mi 11, SM8350)",
+    },
+    "6.1.145-android14-11-geaa643a2c0ee-ab14763719": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.138-android14-11-g2ecae636cf9b-ab14676408": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.138-android14-11-g151cf2b6bfbe-ab13719792": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.145-android14-11-g74d1702dab4d-ab14669069": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.145-android14-11-g09f1c0074ad7-ab14226177": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.157-android14-11-ga8b0b542991e-ab15601211": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+    "6.1.145-android14-11-g9b69cc399ae1-ab14819715": {
+        "soc_family": "unverified",
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+    },
+}
+
+
+def soc_family_of(meta, directory):
+    """The platform family for the physical-pair rule.
+
+    Mirrors the app's `physRule` + the store harness's meta derivation: the
+    `soc` line names the vendor; when it is absent a Qualcomm sidecar
+    (`xbl_config.*` / `uefi*`) identifies qcom, else the family is unknown
+    (which needs both physical halves like every non-Qualcomm platform)."""
+    text = (meta.get("soc") or "").strip().lower()
+    if any(token in text for token in ("unisoc", "sprd", "spreadtrum")):
+        return "unknown"
+    if any(token in text for token in ("mediatek", "mtk", "dimensity", "helio")):
+        return "mtk"
+    if any(token in text for token in ("google", "tensor")):
+        return "google"
+    if "xring" in text:
+        return "xring"
+    if any(token in text for token in ("qualcomm", "qcom", "snapdragon")) or text.startswith("qc"):
+        return "qcom"
+    for pattern in ("xbl_config.*", "uefi*"):
+        if (glob.glob(os.path.join(directory, pattern))
+                or glob.glob(os.path.join(directory, "devices", "*", pattern))):
+            return "qcom"
+    if glob.glob(os.path.join(directory, "devices", "*", "vendor_boot.*")):
+        return "mtk"
+    return "unknown"
+
+
+_W1_REQUIRED_SYMBOLS = ("init_task", "init_cred", "root_task_group", "selinux_state")
+_W1_REQUIRED_TASK_FIELDS = (
+    "prio", "normal_prio", "sched_task_group", "pi_lock", "pi_waiters",
+    "pi_top_task", "pi_blocked_on", "pid", "tgid", "atomic_flags",
+    "real_cred", "cred", "comm", "tasks", "seccomp",
+)
+
+
+def validate_bundled_asset(release, document, soc_family):
+    """The run-time rules the ship gate enforces on a bundled profile.
+
+    Mirrors the app's W1 contract (ProfileResolver.validateW1Facts and
+    physPairErrors) and the stride rule: a W1 chain needs the measured
+    kernel.heap.stride, the required credential/task facts, and both physical
+    halves unless the platform is Qualcomm (the only family with compiled
+    physical defaults). `soc_family == "unverified"` is a recorded hand-finished
+    upstream profile whose platform is unknown; it is checked for the stride
+    and the W1 facts only.
+    """
+    if not isinstance(document, dict):
+        return [f"{release}: profile is not an object"]
+    if not requires_w1(document):
+        return []
+    errors = []
+    kernel = document.get("kernel")
+    if not isinstance(kernel, dict):
+        return [f"{release}: kernel block missing on a W1 profile"]
+    heap = kernel.get("heap")
+    stride = heap.get("stride") if isinstance(heap, dict) else None
+    if stride is None:
+        errors.append(f"{release}: kernel.heap.stride: missing on a W1 profile")
+    elif not isinstance(stride, (int, float)) or not 64 <= int(stride) <= 8192:
+        errors.append(f"{release}: kernel.heap.stride: {stride!r} outside 64..8192")
+    symbols = kernel.get("symbols")
+    for name in _W1_REQUIRED_SYMBOLS:
+        if not isinstance(symbols, dict) or symbols.get(name) is None:
+            errors.append(f"{release}: kernel.symbols.{name}: missing (required for W1)")
+    structure = kernel.get("struct")
+    task = structure.get("task") if isinstance(structure, dict) else None
+    if not isinstance(task, dict):
+        errors.append(f"{release}: kernel.struct.task: missing (required for W1)")
+    else:
+        for field in _W1_REQUIRED_TASK_FIELDS:
+            if task.get(field) is None:
+                errors.append(f"{release}: kernel.struct.task.{field}: missing (required for W1)")
+    cred = structure.get("cred") if isinstance(structure, dict) else None
+    if not isinstance(cred, dict):
+        errors.append(f"{release}: kernel.struct.cred: missing (required for W1)")
+    else:
+        copy_size = cred.get("copy_size")
+        if copy_size is None or copy_size == 0:
+            errors.append(f"{release}: kernel.struct.cred.copy_size: missing (required for W1)")
+        caps = cred.get("caps")
+        if (not isinstance(caps, dict) or caps.get("offset") is None
+                or (caps.get("count") or 0) == 0):
+            errors.append(f"{release}: kernel.struct.cred.caps: incomplete (required for W1)")
+    if soc_family != "qcom" and soc_family != "unverified":
+        devices = document.get("devices")
+        phys = None
+        if isinstance(devices, dict) and devices:
+            first = next(iter(devices.values()))
+            if isinstance(first, dict):
+                phys = first.get("phys")
+        load = phys.get("load") if isinstance(phys, dict) else None
+        offset = phys.get("offset") if isinstance(phys, dict) else None
+        if load is None or offset is None:
+            errors.append(
+                f"{release}: devices.<id>.phys: incomplete (load={load!r}, offset={offset!r}) "
+                f"on a non-Qualcomm platform ({soc_family}); both halves are required"
+            )
+    return errors
+
+
 MISSING = object()
 
 # `schema_version` and the addresses' key order are structural, so neither is
@@ -546,12 +706,54 @@ def validate(entry):
     )
     entry["feasible_pipelines"] = feasible_pipelines(options)
     entry["requires_w1"] = requires_w1(options.get("document"))
+    entry["soc_family"] = soc_family_of(entry["meta"], entry["directory"])
     return entry
 
 
 def index_releases(assets):
     text = open(os.path.join(assets, "index.conf"), encoding="utf-8").read()
     return set(re.findall(r'release\s*=\s*"([^"]+)"', text))
+
+
+def index_entries(assets):
+    """The `(release, file)` pairs of index.conf, in order."""
+    text = open(os.path.join(assets, "index.conf"), encoding="utf-8").read()
+    return re.findall(r'release\s*=\s*"([^"]+)"[^}]*file\s*=\s*"([^"]+)"', text)
+
+
+def index_coverage_problems(assets_dir, index_pairs, shipped_releases, only=()):
+    """Every index.conf asset must be a shippable golden validated above, a
+    reference template, or an explicitly recorded HAND_FINISHED_ASSETS entry.
+    Hand-finished entries are validated against the same W1/stride and
+    physical-pair rules (their recorded `soc_family` decides the pair rule)."""
+    problems = []
+    listed = {release for release, _ in index_pairs}
+
+    def selected(release):
+        return not only or any(needle in release for needle in only)
+
+    for release, file_name in index_pairs:
+        if not selected(release):
+            continue
+        if release.endswith("-template"):
+            continue
+        if release in HAND_FINISHED_ASSETS:
+            spec = HAND_FINISHED_ASSETS[release]
+            document = _cleaned_asset(os.path.join(assets_dir, file_name))
+            if document is None:
+                problems.append(f"{release}: hand-finished asset unreadable")
+                continue
+            problems.extend(validate_bundled_asset(release, document, spec["soc_family"]))
+            continue
+        if release not in shipped_releases:
+            problems.append(
+                f"{release}: asset in index.conf is not a shippable store golden and "
+                "not a recorded hand-finished exception"
+            )
+    for release in sorted(HAND_FINISHED_ASSETS):
+        if selected(release) and release not in listed:
+            problems.append(f"{release}: recorded hand-finished asset is not in index.conf")
+    return problems
 
 
 def add_index_entries(text, releases):
@@ -805,6 +1007,12 @@ def main():
             if entry.get("requires_w1") and not entry.get("stride"):
                 failed.append((release, STRIDE_MISSING))
                 continue
+            errors = validate_bundled_asset(
+                release, compose_document(entry) or {}, entry.get("soc_family", "unknown")
+            )
+            if errors:
+                failed.append((release, "; ".join(errors[:3])))
+                continue
             if not args.force:
                 lost = asset_only_facts(entry, asset_path)
                 if lost:
@@ -826,6 +1034,7 @@ def main():
         return 1 if failed else 0
 
     bundled = 0
+    bundled_releases = set()
     missing = []
     mismatched_entries = []
     for entry in found:
@@ -838,19 +1047,12 @@ def main():
             validate(entry)
         except NotShippable as error:
             reason = str(error)
-            # A hand-finished asset is the documented exception when the store
-            # entry has no superset / no sidecar set / mixed physical pairs.
-            # A stale asset on a kernel with no feasible route or pipeline is
-            # a real content failure.
-            hand_finished = has_asset and not any(
-                phrase in reason
-                for phrase in ("no feasible route", "no feasible pipeline")
-            )
-            if hand_finished:
-                bundled += 1
-            elif has_asset:
+            # An asset backed by a store entry that cannot produce a shippable
+            # profile is a failure, not a hand-finished exception: the
+            # hand-finished assets are the explicit HAND_FINISHED_ASSETS table.
+            if has_asset:
                 entry["reasons"] = [f"asset present but entry is not shippable: {reason}"]
-                missing.append(entry)
+                mismatched_entries.append(entry)
             else:
                 exempt.append((release, reason))
             continue
@@ -912,7 +1114,15 @@ def main():
                     entry["reasons"].append(f"... {len(facts) - 6} more")
                 mismatched_entries.append(entry)
                 continue
+            errors = validate_bundled_asset(
+                release, _cleaned_asset(asset_path) or {}, entry.get("soc_family", "unknown")
+            )
+            if errors:
+                entry["reasons"] = errors[:6]
+                mismatched_entries.append(entry)
+                continue
             bundled += 1
+            bundled_releases.add(release)
             continue
         try:
             entry["choice_pipeline_order"] = choose_pipeline_order(
@@ -947,6 +1157,17 @@ def main():
         conf_problems = profile_conf_stride_problems(args.store)
         for problem in conf_problems:
             print(f"STRIDE {problem}")
+        index_pairs = index_entries(args.assets)
+        coverage_problems = index_coverage_problems(
+            args.assets, index_pairs, bundled_releases, only=args.only
+        )
+        for problem in coverage_problems:
+            print(f"COVERAGE {problem}")
+        hand_finished = sum(
+            1 for release, _ in index_pairs
+            if release in HAND_FINISHED_ASSETS
+            and (not args.only or any(needle in release for needle in args.only))
+        )
         print(
             f"{bundled} bundled, {len(missing)} missing, "
             f"{len(mismatched_entries)} mismatched, {len(exempt)} exempt"
@@ -958,7 +1179,14 @@ def main():
         print(
             f"profile.conf stride audit: {len(conf_problems)} problem(s)"
         )
-        return 1 if missing or mismatched_entries or module_problems or conf_problems else 0
+        print(
+            f"index coverage: {hand_finished} hand-finished checked, "
+            f"{len(coverage_problems)} problem(s)"
+        )
+        return 1 if (
+            missing or mismatched_entries or module_problems or conf_problems
+            or coverage_problems
+        ) else 0
 
     if not missing:
         for entry in mismatched_entries:
@@ -990,6 +1218,13 @@ def main():
                     continue
         if entry.get("requires_w1") and not entry.get("stride"):
             failures.append((entry["release"], STRIDE_MISSING))
+            continue
+        errors = validate_bundled_asset(
+            entry["release"], compose_document(entry) or {},
+            entry.get("soc_family", "unknown"),
+        )
+        if errors:
+            failures.append((entry["release"], "; ".join(errors[:3])))
             continue
         if "choice_pipeline_order" not in entry:
             try:

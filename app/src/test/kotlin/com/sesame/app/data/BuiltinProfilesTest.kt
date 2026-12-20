@@ -41,16 +41,36 @@ class BuiltinProfilesTest {
             .filterNot { it.release.endsWith("-template") }
     }
 
+    private fun documentOf(file: String): ValueMap? = HoconSupport.parseValue(
+        AssetConfigLoader(context).load("kernel_profiles/$file"),
+    ).asValueMap()
+
+    /**
+     * The platform identity the profile is exercised under. A profile that
+     * carries both physical halves runs on a non-Qualcomm platform — it must
+     * not depend on the compiled Qualcomm defaults; one that leaves a half
+     * null is exercised under Qualcomm, the only family that owns a compiled
+     * default. [non-Qualcomm identity refuses a missing physical pair] checks
+     * the fail-closed direction for the defaulted profiles.
+     */
+    private fun socNameFor(document: ValueMap?): String {
+        val (load, offset) = com.sesame.app.data.profile.ProfileResolver.physOf(
+            document ?: linkedMapOf(),
+        )
+        return if (load != null && offset != null) "MediaTek MT6835" else "Qualcomm SM8475"
+    }
+
     /**
      * A controller whose device identity is one the profile's own physical map
      * names — a `devices` map that names no identity of the running device is
      * refused by PerDevicePhys. A profile without a map resolves
      * device-neutrally.
      */
-    private fun controllerFor(file: String): AndroidProfileConfigController {
-        val document = HoconSupport.parseValue(
-            AssetConfigLoader(context).load("kernel_profiles/$file"),
-        ).asValueMap()
+    private fun controllerFor(
+        file: String,
+        socName: String = "Qualcomm SM8475",
+    ): AndroidProfileConfigController {
+        val document = documentOf(file)
         val device = document?.get("devices").asValueMap()?.keys?.firstOrNull()
         return AndroidProfileConfigController(
             context = context,
@@ -58,10 +78,7 @@ class BuiltinProfilesTest {
             preferences = context.getSharedPreferences("builtin-profiles-$file", 0)
                 .also { it.edit().clear().commit() },
             deviceCodename = device,
-            /* A Qualcomm identity: profiles whose pair is defaulted are tested
-             * under the platform that owns the compiled default; every other
-             * bundled profile carries both halves explicitly. */
-            socName = "Qualcomm SM8475",
+            socName = socName,
         )
     }
 
@@ -73,7 +90,7 @@ class BuiltinProfilesTest {
             assertTrue("index.conf lists no builtin profiles", entries.isNotEmpty())
             val moduleAssets = mutableSetOf<String>()
             for (entry in entries) {
-                val controller = controllerFor(entry.file)
+                val controller = controllerFor(entry.file, socNameFor(documentOf(entry.file)))
                 val config = controller.load(entry.release)
                 assertTrue("${entry.release}: profile did not resolve", config.hasProfile)
                 assertEquals(
@@ -142,6 +159,41 @@ class BuiltinProfilesTest {
         }
     }
 
+    /**
+     * Lift the Qualcomm assumption: a non-Qualcomm identity has no compiled
+     * physical defaults, so every W1 profile that omits either physical half
+     * must be refused there, and one carrying both halves must resolve
+     * cleanly there.
+     */
+    @Test
+    fun `non-Qualcomm identity refuses a missing physical pair`() = runBlocking {
+        for (entry in builtinEntries()) {
+            val document = documentOf(entry.file)
+            val order = com.sesame.app.data.profile.ProfileResolver.pipelineOrder(
+                document ?: linkedMapOf(),
+            )
+            if (!com.sesame.app.data.profile.ProfileResolver.requiresW1(order)) continue
+            val (load, offset) = com.sesame.app.data.profile.ProfileResolver.physOf(
+                document ?: linkedMapOf(),
+            )
+            val controller = controllerFor(entry.file, socName = "MediaTek MT6835")
+            val config = controller.load(entry.release)
+            if (load != null && offset != null) {
+                assertTrue(
+                    "${entry.release}: explicit pair refused on a non-Qualcomm platform: " +
+                        "${config.invalidPaths}",
+                    config.invalidPaths.isEmpty(),
+                )
+            } else {
+                assertTrue(
+                    "${entry.release}: missing physical half accepted on a non-Qualcomm " +
+                        "platform (invalid=${config.invalidPaths})",
+                    config.invalidPaths.any { it.contains(".phys.") },
+                )
+            }
+        }
+    }
+
     private fun flattenPaths(nodes: List<com.sesame.app.domain.model.ProfileFieldNode>): List<String> =
         nodes.flatMap { node -> listOf(node.path) + flattenPaths(node.children) }
 
@@ -196,7 +248,7 @@ class BuiltinProfilesTest {
         val root = Files.createTempDirectory("editor-fields").toFile()
         try {
             for (entry in builtinEntries()) {
-                val controller = controllerFor(entry.file)
+                val controller = controllerFor(entry.file, socNameFor(documentOf(entry.file)))
                 val config = controller.load(entry.release)
                 /* The editor's geometry tree is a W1-chain view; a module-only
                  * or timer-only profile carries no route geometry. */
