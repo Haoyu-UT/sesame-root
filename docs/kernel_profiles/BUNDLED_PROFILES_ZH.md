@@ -6,7 +6,7 @@ APK 内置 **78 份内核配置**，另有四份内核族模板。内置配置�
 不做模糊匹配；列表之外的内核，可以用本机镜像自行生成配置（见 README 的「自行生成配置」）。权威
 列表是 `app/src/main/assets/kernel_profiles/index.conf`，本页只是它的可读版本。
 
-78 份里，71 份跑原生路线（62 份完全免页面、2 份半页面、7 份基于页面）；5 份只跑定时器
+78 份里，71 份跑原生路线（63 份完全免页面、1 份半页面、7 份基于页面）；5 份只跑定时器
 （CVE-2026-98260），2 份只跑模块链（DirtyFrag）。原生路线见下表，定时器与模块链配置另列一节。
 
 - **路线**：这份配置实际跑的路线。标「兼容」的 `select_stack` / `multicast_waiter`，指的是
@@ -73,7 +73,7 @@ APK 内置 **78 份内核配置**，另有四份内核族模板。内置配置�
 | `6.6.89-android15-8-g8e4be6b47e40-ab14134548-4k` | select_stack | 完全免页面 | QEMU | POCO X8 Pro |
 | `6.6.92-android15-8-g3637f4904cf5-ab13944661-4k` | select_stack | 完全免页面 | QEMU | Red Magic Tablet 3 Pro、Red Magic 10 Pro、Red Magic 11 Air |
 | `6.6.102-android15-8-g32d1c845cb64-abogki446052083-lotus-4k` | select_stack | 完全免页面 | QEMU | OnePlus 13s / 13T |
-| `6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k` | select_stack | 半页面 | QEMU | Nothing Phone 3 |
+| `6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k` | select_stack | 完全免页面 | QEMU | Nothing Phone 3 |
 | `6.6.102-android15-8-gb01b41c2647c-ab15574720-4k` | select_stack | 完全免页面 | QEMU | Xiaomi 17T |
 | `6.6.102-android15-8-gfe76d1bc97fd-ab14689815-4k` | select_stack | 完全免页面 | QEMU | Xiaomi 17T |
 | `6.6.118-android15-8-gc44b714366cc-abogki519650608-4k` | select_stack | 完全免页面 | QEMU | REDMI K80 Pro / Turbo 5 Max、POCO X8 Pro Max、Xiaomi Pad 7 Ultra |

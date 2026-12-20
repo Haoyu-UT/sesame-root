@@ -87,6 +87,9 @@
 # Re-frozen 2026-12-18: diting 5.10.236 lost its stale incomplete umh block
 # (non-KDP profiles carry no umh; the block had no delivery and was inert);
 # only that row moved.
+# Re-frozen 2026-12-20 (Nothing Phone 3): the 6.6.102-android15-8-gab8eb70a71b8 asset was
+# refreshed from the store golden (xbl_config FDT physical load, in-anchor scratch,
+# schema-4 facts); only its row moved.
 5.10.66-android12-9-00001-g41ff3fa8fff9-ab8171928 dc682957c53cd8476c44b7da30d0aea971360bd009e997c40c99fd66dbb3980c
 5.10.81-android12-9-00001-g6cd504626bae-ab8485363 489da10b9f44c9cdabb79ae9e829d1756b227c0ddcf9484244703d5ca9c54b96
 5.10.101-android12-9-00005-ga829d48e78bd-ab9206161 da9ec539dcded25d54a6dd9d9d580a30881acf1095aba6545780ff1a38f7b275
@@ -116,7 +119,7 @@
 6.12.23-android16-5-gf1bdb13583da-ab13761046-4k c1948873b6037eda6741e9281068722734c0f6c34004c35588a99549942511a5
 6.12.30-android16-5-g6e872b4863d6-ab13847919-4k 1cb40b15a213af43d27be359a23d4a946d1ce80837eb44e4ca0c51dac449a21d
 6.12.38-android16-5-g3c4da6410bcb-ab13872285-4k e7d791cb7cf2c8f01baa3b9afa122a1c4a88147dab2a6b992d694110ae477213
-6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k 9ccf262cfeba08879f1d0fc0372d8bf1059ca846261ebfb096ea8d13a581f678
+6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k b1e1b8ba20913fd5bb97d2162fba5da7f0536fda2be3a8b3148d8550c9b0ce86
 6.6.102-android15-8-gb01b41c2647c-ab15574720-4k bab562b5ab8d21f3ac96971a682e5d2dfa27444ddb7b35a417bc65570872f4c0
 6.6.102-android15-8-gfe76d1bc97fd-ab14689815-4k a44fd86a25912f599a26fa2b08f9ece45b85efeec4e72d4b06a55937d1c791c3
 6.6.118-android15-8-gc44b714366cc-abogki519650608-4k 9f58fa7c8bc524612418ff6ec18de4f22c51bbc51583e3ff0b0d0873bb513cf0

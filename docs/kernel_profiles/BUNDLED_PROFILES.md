@@ -7,7 +7,7 @@ The APK ships **78 kernel profiles** plus four family templates. A profile is ma
 (see the README's *Generating a profile*). The authoritative list is
 `app/src/main/assets/kernel_profiles/index.conf`; this page is its readable form.
 
-Of the 78, 71 run a native route (62 page-free, 2 half-page, 7 page-based); 5 are timer-only
+Of the 78, 71 run a native route (63 page-free, 1 half-page, 7 page-based); 5 are timer-only
 (CVE-2026-98260) and 2 are module-only (DirtyFrag). The native table is below; the timer-only and
 module-only profiles follow in their own section.
 
@@ -75,7 +75,7 @@ module-only profiles follow in their own section.
 | `6.6.89-android15-8-g8e4be6b47e40-ab14134548-4k` | select_stack | page-free | QEMU | POCO X8 Pro |
 | `6.6.92-android15-8-g3637f4904cf5-ab13944661-4k` | select_stack | page-free | QEMU | Red Magic Tablet 3 Pro, Red Magic 10 Pro, Red Magic 11 Air |
 | `6.6.102-android15-8-g32d1c845cb64-abogki446052083-lotus-4k` | select_stack | page-free | QEMU | OnePlus 13s / 13T |
-| `6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k` | select_stack | half | QEMU | Nothing Phone 3 |
+| `6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k` | select_stack | page-free | QEMU | Nothing Phone 3 |
 | `6.6.102-android15-8-gb01b41c2647c-ab15574720-4k` | select_stack | page-free | QEMU | Xiaomi 17T |
 | `6.6.102-android15-8-gfe76d1bc97fd-ab14689815-4k` | select_stack | page-free | QEMU | Xiaomi 17T |
 | `6.6.118-android15-8-gc44b714366cc-abogki519650608-4k` | select_stack | page-free | QEMU | REDMI K80 Pro / Turbo 5 Max, POCO X8 Pro Max, Xiaomi Pad 7 Ultra |
