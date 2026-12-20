@@ -320,6 +320,46 @@ def asset_has_stride(path):
     heap = (document.get("kernel") or {}).get("heap")
     return isinstance(heap, dict) and heap.get("stride") is not None
 
+
+def requires_w1(document):
+    """Mirror validate::requires_w1: the chain needs the W1 stage (and so the
+    measured mm_struct slab stride) unless it is module-only, or KDP with
+    neither DirtyFrag nor a complete UMH stage."""
+    if not isinstance(document, dict):
+        return False
+    ghostlock = document.get("ghostlock")
+    if not isinstance(ghostlock, dict):
+        return False
+    if isinstance(ghostlock.get("module"), dict):
+        return False
+    kernel = document.get("kernel")
+    if isinstance(kernel, dict) and kernel.get("kdp") is True:
+        return kernel.get("dirtyfrag") == "feasible" or umh_stage_complete(document)
+    return True
+
+
+STRIDE_MISSING = (
+    "W1 chain needs a measured mm_struct stride, but the entry records none "
+    "(meta.txt `stride` or a runtime-*.txt SLAB mm_struct line)"
+)
+
+
+def profile_conf_stride_problems(store):
+    """Every handed-out store `profile.conf` whose W1 document has no
+    `kernel.heap.stride`. The ship loop skips exempt candidate entries, so
+    this catches an incomplete rendered cut on any entry."""
+    problems = []
+    for path in sorted(glob.glob(os.path.join(store, "*", "profile.conf"))):
+        document = _cleaned_asset(path)
+        if document is None or not requires_w1(document):
+            continue
+        heap = (document.get("kernel") or {}).get("heap")
+        if not isinstance(heap, dict) or heap.get("stride") is None:
+            problems.append(
+                f"{os.path.relpath(path, store)}: W1 profile has no kernel.heap.stride"
+            )
+    return problems
+
 MISSING = object()
 
 # `schema_version` and the addresses' key order are structural, so neither is
@@ -505,6 +545,7 @@ def validate(entry):
         acceptance=entry_acceptance(entry["directory"], devices),
     )
     entry["feasible_pipelines"] = feasible_pipelines(options)
+    entry["requires_w1"] = requires_w1(options.get("document"))
     return entry
 
 
@@ -761,6 +802,9 @@ def main():
             except PipelineChoiceRequired as error:
                 failed.append((release, str(error)))
                 continue
+            if entry.get("requires_w1") and not entry.get("stride"):
+                failed.append((release, STRIDE_MISSING))
+                continue
             if not args.force:
                 lost = asset_only_facts(entry, asset_path)
                 if lost:
@@ -812,6 +856,10 @@ def main():
             continue
         feasible = entry["feasible_pipelines"]
         if has_asset:
+            if entry.get("requires_w1") and not entry.get("stride"):
+                entry["reasons"] = [STRIDE_MISSING]
+                mismatched_entries.append(entry)
+                continue
             if not feasible:
                 entry["reasons"] = ["asset present but no feasible pipeline"]
                 missing.append(entry)
@@ -878,6 +926,8 @@ def main():
             exempt.append((release, str(error)))
             continue
         entry["reasons"] = []
+        if entry.get("requires_w1") and not entry.get("stride"):
+            entry["reasons"].append(STRIDE_MISSING)
         if release not in index:
             entry["reasons"].append("not in index.conf")
         entry["reasons"].append("no asset file")
@@ -894,6 +944,9 @@ def main():
         module_checked, module_gates, module_problems = check_module_profiles(args.assets)
         for problem in module_problems:
             print(f"MODULE {problem}")
+        conf_problems = profile_conf_stride_problems(args.store)
+        for problem in conf_problems:
+            print(f"STRIDE {problem}")
         print(
             f"{bundled} bundled, {len(missing)} missing, "
             f"{len(mismatched_entries)} mismatched, {len(exempt)} exempt"
@@ -902,7 +955,10 @@ def main():
             f"module profiles: {module_checked} checked, {module_gates} layout gate(s), "
             f"{len(module_problems)} problem(s)"
         )
-        return 1 if missing or mismatched_entries or module_problems else 0
+        print(
+            f"profile.conf stride audit: {len(conf_problems)} problem(s)"
+        )
+        return 1 if missing or mismatched_entries or module_problems or conf_problems else 0
 
     if not missing:
         for entry in mismatched_entries:
@@ -932,6 +988,9 @@ def main():
                 if lost:
                     failures.append((entry["release"], _refuse_drop_reason(lost)))
                     continue
+        if entry.get("requires_w1") and not entry.get("stride"):
+            failures.append((entry["release"], STRIDE_MISSING))
+            continue
         if "choice_pipeline_order" not in entry:
             try:
                 entry["choice_pipeline_order"] = choose_pipeline_order(

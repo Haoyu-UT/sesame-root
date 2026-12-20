@@ -3225,23 +3225,23 @@ fn build_conf_profile(
             }
         }
     }
+    let final_node = final_document_node(
+        &option_superset,
+        &inputs,
+        cli,
+        phys_timer_only,
+        timer_fragment.as_ref(),
+        &anchor_edit,
+        stride_value,
+        feasible_routes,
+    );
+    let errors = validate::validate_document(
+        &final_node,
+        true,
+        soc_family,
+        cli.device.as_deref(),
+    );
     if interactive_session.is_some() {
-        let final_node = final_document_node(
-            &option_superset,
-            &inputs,
-            cli,
-            phys_timer_only,
-            timer_fragment.as_ref(),
-            &anchor_edit,
-            stride_value,
-            feasible_routes,
-        );
-        let errors = validate::validate_document(
-            &final_node,
-            true,
-            soc_family,
-            cli.device.as_deref(),
-        );
         if !errors.is_empty() {
             return Err(ExtractError::new(format!(
                 "generated profile failed validation:\n{}",
@@ -3251,6 +3251,24 @@ fn build_conf_profile(
                     .collect::<Vec<_>>()
                     .join("\n")
             )));
+        }
+    } else if !errors.is_empty() {
+        /* Non-interactive output is a candidate: the app's run path decides
+         * whether it can run, and it refuses a W1 profile without the measured
+         * `kernel.heap.stride`. Say so on stderr so an incomplete candidate
+         * cannot leave looking runnable. */
+        eprintln!(
+            "warning: candidate profile fails the app's run-time validation \
+             (the app will refuse it):"
+        );
+        for error in &errors {
+            eprintln!("warning:   {error}");
+        }
+        if errors.iter().any(|error| error.path == "kernel.heap.stride") {
+            eprintln!(
+                "warning: pass --stride <bytes> (the device's /proc/slabinfo \
+                 mm_struct objsize) to write kernel.heap.stride"
+            );
         }
     }
     emit_explain(cli, facts, &inputs);

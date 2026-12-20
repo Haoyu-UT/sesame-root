@@ -84,15 +84,58 @@ fn golden_entries(root: &Path) -> Vec<common::Meta> {
     out
 }
 
-/// The decided warning allowance: a timer-only golden may carry the extractor's
-/// "kernel already fixed the vulnerability" warning (the real warning class for
-/// a kernel whose native chain is cut). Nothing else is allowed.
+/// The decided warning allowances:
+/// - a timer-only golden may carry the extractor's "kernel already fixed the
+///   vulnerability" warning (the real warning class for a kernel whose native
+///   chain is cut);
+/// - a golden whose store entry records the measured mm_struct stride (meta
+///   `stride`, or a QEMU `SLAB mm_struct` runtime line — the store overlay
+///   `ship_golden_profiles.py` applies) may carry the non-interactive
+///   candidate-profile warning for `kernel.heap.stride`: the extractor
+///   deliberately emits the stride null and the store supplies the measured
+///   value at ship time. Every other warning is still a failure.
 fn is_timer_only(meta: &common::Meta) -> bool {
     corpus_kind(meta) == "timer-only"
 }
 
+fn store_supplies_stride(meta: &common::Meta) -> bool {
+    if meta.stride.is_some() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(&meta.dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with("runtime-") && name.ends_with(".txt")) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("SLAB") && parts.next() == Some("mm_struct") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn allowed_warning(meta: &common::Meta, line: &str) -> bool {
-    is_timer_only(meta) && line.starts_with("warning: kernel already fixed the vulnerability")
+    if is_timer_only(meta) && line.starts_with("warning: kernel already fixed the vulnerability") {
+        return true;
+    }
+    if store_supplies_stride(meta) {
+        return line.starts_with("warning: candidate profile fails the app's run-time validation")
+            || line == "warning:   kernel.heap.stride: missing: the chain needs W1, and the spray is sized by the measured stride"
+            || line.starts_with("warning: pass --stride <bytes>");
+    }
+    false
 }
 
 #[test]

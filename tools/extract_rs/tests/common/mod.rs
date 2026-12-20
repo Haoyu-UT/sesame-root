@@ -22,6 +22,9 @@ pub struct Meta {
     pub profile_provenance: Option<String>,
     pub phys: Option<u64>,
     pub phys_offset: Option<u64>,
+    /// The measured mm_struct slab stride recorded in meta.txt (`stride`), the
+    /// device-side fact the store overlays on a W1 profile at ship time.
+    pub stride: Option<u64>,
     /// Explicit SoC family for the physical-pair fail-closed rule. Derived
     /// from the entry's `soc` line when absent.
     pub soc_family: Option<String>,
@@ -100,6 +103,7 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
     let mut profile_provenance = None;
     let mut phys = None;
     let mut phys_offset = None;
+    let mut stride = None;
     let mut soc = None;
     let mut soc_family = None;
     let mut device = None;
@@ -122,6 +126,7 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
             }
             "phys" => phys = parse_phys(value),
             "phys_offset" => phys_offset = parse_phys(value),
+            "stride" => stride = parse_phys(value),
             "soc" => soc = Some(value.to_string()),
             "soc_family" => {
                 soc_family = Some(value.trim_matches('"').to_string())
@@ -216,6 +221,7 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
         profile_provenance,
         phys,
         phys_offset,
+        stride,
         soc_family,
         device,
         devices,
