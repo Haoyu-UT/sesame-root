@@ -2166,7 +2166,8 @@ fn build_timer_only_profile(
         if let Some(value) = cli.stride {
             document::set_stride(&mut node, value);
         }
-        let errors = validate::validate_document(&node, true, soc_family, cli.device.as_deref());
+        let devices: Vec<String> = cli.device.iter().cloned().collect();
+        let errors = validate::verify_document(&node, true, Some(soc_family), &devices).errors;
         if !errors.is_empty() {
             return Err(ExtractError::new(format!(
                 "generated profile failed validation:\n{}",
@@ -3251,12 +3252,14 @@ fn build_conf_profile(
         stride_value,
         feasible_routes,
     );
-    let errors = validate::validate_document(
+    let devices: Vec<String> = cli.device.iter().cloned().collect();
+    let errors = validate::verify_document(
         &final_node,
         true,
-        soc_family,
-        cli.device.as_deref(),
-    );
+        Some(soc_family),
+        &devices,
+    )
+    .errors;
     if interactive_session.is_some() {
         if !errors.is_empty() {
             return Err(ExtractError::new(format!(

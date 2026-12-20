@@ -1,8 +1,8 @@
-//! The v4 profile validation gate (port of Kotlin `ProfileResolver.validateMerged`),
-//! plus the platform physical-pair rule the app applies at import
-//! (`physPairErrors`). The interactive CLI runs this on the generated document
-//! before writing it, so a hollow or inconsistent profile is refused here as it
-//! would be refused by the app's import gate.
+//! The one v4 profile verification gate: the schema/core rules (the former
+//! Kotlin `validateMerged` port), the platform physical-pair rule, device-map
+//! selection and the derived pipeline facts. Every caller -- the extractor's
+//! generation/cut paths, the `--verify-profile` command, the app pre-flight and
+//! the ship tool's calls to that command -- goes through [verify_document].
 
 use crate::document::Node;
 
@@ -1450,30 +1450,6 @@ fn push_platform_pair(entry: Option<&Node>, errors: &mut Vec<ValidationError>) {
     }
 }
 
-fn validate_platform_pair(
-    document: &Node,
-    device: Option<&str>,
-    soc_family: &str,
-    errors: &mut Vec<ValidationError>,
-) {
-    if soc_family == "qcom" || !requires_w1(document) {
-        return;
-    }
-    let pair = member(document, "devices")
-        .filter(|devices| matches!(devices, Node::Obj(_)))
-        .and_then(|devices| {
-            let device = device?.trim();
-            if device.is_empty() {
-                return None;
-            }
-            members(devices)?
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(device))
-                .map(|(_, entry)| entry)
-        });
-    push_platform_pair(pair, errors);
-}
-
 fn validate_platform_pair_devices(
     document: &Node,
     devices: &[String],
@@ -1632,18 +1608,6 @@ fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> 
     errors
 }
 
-/// The complete v4 validation gate for a generated profile document.
-pub fn validate_document(
-    document: &Node,
-    require_stride: bool,
-    soc_family: &str,
-    device: Option<&str>,
-) -> Vec<ValidationError> {
-    let mut errors = validate_core(document, require_stride);
-    validate_platform_pair(document, device, soc_family, &mut errors);
-    errors
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,16 +1621,26 @@ mod tests {
         Node::from_json(&serde_json::from_str(&text).unwrap())
     }
 
+    fn errors_for(
+        document: &Node,
+        require_stride: bool,
+        soc_family: &str,
+        device: Option<&str>,
+    ) -> Vec<ValidationError> {
+        let devices: Vec<String> = device.map(|name| vec![name.to_string()]).unwrap_or_default();
+        verify_document(document, require_stride, Some(soc_family), &devices).errors
+    }
+
     #[test]
     fn generated_golden_documents_pass_without_stride() {
-        for name in [
-            "diting__5.10.236.document.json",
-            "aristotle__6.12.38.document.json",
-            "diting__5.10.101-sigreturn.document.json",
-            "diting__nodevice-5.10.236.document.json",
+        for (name, device) in [
+            ("diting__5.10.236.document.json", Some("diting")),
+            ("aristotle__6.12.38.document.json", Some("aristotle")),
+            ("diting__5.10.101-sigreturn.document.json", Some("diting")),
+            ("diting__nodevice-5.10.236.document.json", None),
         ] {
             let document = parse_fixture(name);
-            let errors = validate_document(&document, false, "qcom", Some("diting"));
+            let errors = errors_for(&document, false, "qcom", device);
             assert!(errors.is_empty(), "{name}: {errors:?}");
         }
     }
@@ -1674,11 +1648,11 @@ mod tests {
     #[test]
     fn a_w1_document_without_stride_is_refused() {
         let document = parse_fixture("diting__5.10.236.document.json");
-        let errors = validate_document(&document, true, "qcom", Some("diting"));
+        let errors = errors_for(&document, true, "qcom", Some("diting"));
         assert!(errors.iter().any(|error| error.path == "kernel.heap.stride"), "{errors:?}");
         let mut with_stride = document.clone();
         crate::document::set_stride(&mut with_stride, 960);
-        let errors = validate_document(&with_stride, true, "qcom", Some("diting"));
+        let errors = errors_for(&with_stride, true, "qcom", Some("diting"));
         assert!(errors.is_empty(), "{errors:?}");
     }
 
@@ -1699,7 +1673,7 @@ mod tests {
                 }
             }
         }
-        let errors = validate_document(&document, true, "qcom", Some("diting"));
+        let errors = errors_for(&document, true, "qcom", Some("diting"));
         assert!(
             errors.iter().any(|error| error.path == "kernel.symbols.init_task"),
             "{errors:?}"
@@ -1710,7 +1684,7 @@ mod tests {
     fn non_qualcomm_requires_the_full_physical_pair() {
         let mut document = parse_fixture("diting__5.10.236.document.json");
         crate::document::set_stride(&mut document, 960);
-        let errors = validate_document(&document, true, "mtk", Some("diting"));
+        let errors = errors_for(&document, true, "mtk", Some("diting"));
         assert!(
             errors.iter().any(|error| error.path == "devices.<id>.phys.load")
                 && errors.iter().any(|error| error.path == "devices.<id>.phys.offset"),
@@ -1719,7 +1693,7 @@ mod tests {
         // A full pair on aristotle's document passes on mtk.
         let mut mtk = parse_fixture("aristotle__6.12.38.document.json");
         crate::document::set_stride(&mut mtk, 1024);
-        let errors = validate_document(&mtk, true, "mtk", Some("aristotle"));
+        let errors = errors_for(&mtk, true, "mtk", Some("aristotle"));
         assert!(errors.is_empty(), "{errors:?}");
     }
 
@@ -1794,7 +1768,7 @@ mod tests {
                 .unwrap();
             *ghostlock = module;
         }
-        let errors = validate_document(&document, true, "qcom", Some("diting"));
+        let errors = errors_for(&document, true, "qcom", Some("diting"));
         let vendor: Vec<_> = errors
             .iter()
             .filter(|error| error.path == "ghostlock.module.vendor_files")

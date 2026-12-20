@@ -193,12 +193,14 @@ pub fn resolve_profile_node(
         ));
     }
     transport::fill_execution(&mut document, &request.devices)?;
-    let errors = validate::validate_document(
+    let devices: Vec<String> = device_key.iter().cloned().collect();
+    let errors = validate::verify_document(
         &document,
         true,
-        &request.soc_family,
-        device_key.as_deref(),
-    );
+        Some(request.soc_family.as_str()),
+        &devices,
+    )
+    .errors;
     if !errors.is_empty() {
         let detail = errors
             .iter()
