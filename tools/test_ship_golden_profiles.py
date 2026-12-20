@@ -91,7 +91,7 @@ class ShipVerifierCallersTest(unittest.TestCase):
         code, stdout, stderr = self.run_ship("--check")
         self.assertEqual(code, 0, f"stdout:\n{stdout}\nstderr:\n{stderr}")
         self.assertIn("1 bundled", stdout)
-        self.assertIn("index coverage: 9 hand-finished checked, 0 problem(s)", stdout)
+        self.assertIn("index coverage: 10 hand-finished checked, 0 problem(s)", stdout)
 
     def test_check_rejects_invalid_golden_asset(self):
         path = os.path.join(self.assets, GOLDEN + ".conf")

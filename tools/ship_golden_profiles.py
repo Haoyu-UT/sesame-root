@@ -398,6 +398,10 @@ HAND_FINISHED_ASSETS = {
         "soc_family": "unverified",
         "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
     },
+    "5.10.246-android12-9-00032-gc8d19ae79d9f-ab15925918": {
+        "soc_family": "qcom",
+        "note": "issue #10 app-generated timer-only profile (schema 3 migrated to 4); device-confirmed 2026-12-09; no boot.img in hand, so hand-finished instead of a store entry",
+    },
 }
 
 

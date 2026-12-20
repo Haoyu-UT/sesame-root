@@ -2,12 +2,12 @@
 
 > 中文版本：[BUNDLED_PROFILES_ZH.md](BUNDLED_PROFILES_ZH.md)
 
-The APK ships **83 kernel profiles** plus four family templates. A profile is matched by the exact
+The APK ships **84 kernel profiles** plus four family templates. A profile is matched by the exact
 `uname -r` and nothing else; a kernel that is not on this list can still generate its own profile
 (see the README's *Generating a profile*). The authoritative list is
 `app/src/main/assets/kernel_profiles/index.conf`; this page is its readable form.
 
-Of the 83, 74 run a native route (66 page-free, 1 half-page, 7 page-based); 7 are timer-only
+Of the 84, 74 run a native route (66 page-free, 1 half-page, 7 page-based); 8 are timer-only
 (CVE-2026-98260) and 2 are module-only (DirtyFrag). The native table is below; the timer-only and
 module-only profiles follow in their own section.
 
@@ -102,6 +102,7 @@ These carry no native GhostLock route; the app runs their engine instead.
 | Kernel (`uname -r`) | Engine | Verified | Devices |
 |---|---|---|---|
 | `5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348` | timer (CVE-2026-98260) | device (timer gate) | Redmi K50 Ultra — Global `OS3.0.7.0` |
+| `5.10.246-android12-9-00032-gc8d19ae79d9f-ab15925918` | timer (CVE-2026-98260) | device (hand-finished) | vivo T3x 5G (V2338, SM6450) — GitHub issue #10 |
 | `5.15.194-android13-8-00038-g853eb7b6b965-ab15936612` | timer (CVE-2026-98260) | device | Honor 400 (DNY-NX9) — GitHub issue #39 |
 | `6.6.118-android15-8-g0908354dac1b-ab16143355-4k` | timer (CVE-2026-98260) | device | Xiaomi 15T Pro (`klimt`) — GitHub issue #11 |
 | `6.18.21-android17-5-o-g4db87b1471c8-4k` | timer (CVE-2026-98260) | device | OPPO A5 Pro 5G (CPH2695) — GitHub issue #21 |
