@@ -14,10 +14,14 @@
 //! - every 6.1 image whose `tcp_zerocopy_receive` is a real symbol: Feasible
 //!   (the 6.1 train matches the device-proven route); the 6.1.134 image
 //!   inlines the handler and its derived relation is Infeasible;
-//! - every 6.6/6.12 image: Infeasible (the relation is off by 0x10..0x38);
-//! - the 6.1.138 image: `tcp_zerocopy` and `select_stack` are both Feasible,
-//!   and a `--format conf` pass without `--route` exits 7 with both in the
-//!   feasible report, so the app's existing dialog asks;
+//! - timer-only store entries (`corpus = timer-only` / `pipeline = timer`) are
+//!   GhostLock-refused by construction and are left out of the family rule;
+//!   the sweep still requires their analysis to carry a tcp verdict line;
+//! - every other 6.6/6.12 image: Infeasible (the relation is off by 0x10..0x38);
+//! - the duchamp 6.1.138 image: `tcp_zerocopy` and `select_stack` are both
+//!   Feasible, a `--format conf` pass with `--soc-family qcom` and no
+//!   `--route` exits 0 and writes the superset with both branches, and forcing
+//!   `--route tcp_zerocopy` selects the tcp branch;
 //! - an image whose derivation cannot run reports Unknown, never a guess.
 
 use std::path::{Path, PathBuf};
@@ -66,6 +70,27 @@ fn tcp_line<'a>(text: &'a str) -> Option<&'a str> {
         .find(|line| line.starts_with("route tcp_zerocopy"))
 }
 
+/// The entry's `meta.txt` marks a GhostLock-refused timer-only image. Its
+/// route geometry is not the native-route expectation of this family sweep.
+fn is_timer_only(image: &Path) -> bool {
+    let Some(dir) = image.parent() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("meta.txt")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        match key.trim() {
+            "corpus" => value.trim().starts_with("timer-only"),
+            "pipeline" => value.trim() == "timer",
+            _ => false,
+        }
+    })
+}
+
 #[test]
 fn tcp_verdicts_match_the_family_expectations() {
     let Some(dir) = std::env::var_os("GHOSTLOCK_IMAGE_DIR") else {
@@ -87,6 +112,10 @@ fn tcp_verdicts_match_the_family_expectations() {
             panic!("{release}: the analysis has no tcp_zerocopy verdict line");
         };
         checked += 1;
+        if is_timer_only(image) {
+            eprintln!("note: {release}: timer-only entry, tcp verdict without family rule: {line}");
+            continue;
+        }
         if release.starts_with("5.10.") {
             assert!(
                 line.contains(" infeasible "),
@@ -127,16 +156,14 @@ fn the_6_1_image_writes_the_route_superset() {
         return;
     };
     let binary = env!("CARGO_BIN_EXE_ghostlock-extract");
-    let mut images = Vec::new();
-    collect_images(Path::new(&dir), &mut images);
-    let Some(image) = images
-        .iter()
-        .find(|path| release_of(path).is_some_and(|r| r.starts_with("6.1.138-")))
-    else {
-        eprintln!("skipping: no 6.1.138 image in the store");
+    let release = "6.1.138-android14-11-g44bda9e8f6e9-ab13792638";
+    let image = Path::new(&dir)
+        .join(release)
+        .join(format!("Image-{release}"));
+    if !image.is_file() {
+        eprintln!("skipping: {release} is not in the store");
         return;
-    };
-    let release = release_of(image).unwrap();
+    }
     let work = std::env::temp_dir().join(format!(
         "ghostlock-route-verdicts-{}-{}",
         std::process::id(),
@@ -147,7 +174,9 @@ fn the_6_1_image_writes_the_route_superset() {
     let feasible = work.join("feasible.json");
 
     let first = Command::new(binary)
-        .arg(image)
+        .arg(&image)
+        .arg("--soc-family")
+        .arg("qcom")
         .arg("--format")
         .arg("conf")
         .arg("--out")
@@ -181,7 +210,9 @@ fn the_6_1_image_writes_the_route_superset() {
     );
 
     let forced = Command::new(binary)
-        .arg(image)
+        .arg(&image)
+        .arg("--soc-family")
+        .arg("qcom")
         .arg("--format")
         .arg("conf")
         .arg("--route")

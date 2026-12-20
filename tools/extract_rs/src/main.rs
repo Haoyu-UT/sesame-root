@@ -524,8 +524,6 @@ fn run(cli: &Cli) -> Result<i32> {
     }
 }
 
-/// How one generation pass ended: a normal exit, or an interactive answer
-/// attached a sidecar image and the pass must run again with it.
 enum PassOutcome {
     Exit(i32),
     Restart {
@@ -534,28 +532,225 @@ enum PassOutcome {
     },
 }
 
-fn run_pass(
+enum PipelineOrderChoice {
+    Order(Vec<String>),
+    Exit(i32),
+    EmptyAmbiguous,
+}
+
+/// Engine-independent kernel facts, collected once before any profile is built.
+/// No route selection, anchor/stride decision, or GhostLock-only field belongs
+/// here: the profile engines consume these facts and decide what can run.
+struct KernelFacts {
+    boot: BootImage,
+    symbols: BTreeMap<String, BTreeSet<u64>>,
+    btf: Option<Btf>,
+    btf_size: usize,
+    release: Option<String>,
+    release_major: Option<u32>,
+    base: u64,
+    rel_symbols: BTreeMap<String, BTreeSet<u64>>,
+    sorted_offsets: Vec<u64>,
+    symbol_offsets: BTreeMap<String, Option<u64>>,
+    struct_offsets: BTreeMap<String, Option<u32>>,
+    field_sources: BTreeMap<String, String>,
+    pselect_outcome: analysis::PselectOutcome,
+    pselect_shift: Option<i64>,
+    kernel_phys_load: Option<u64>,
+    kernel_phys_offset: Option<u64>,
+    phys_source: &'static str,
+    primitive_ok: Option<u64>,
+    primitive_refusal: Option<String>,
+    primitive_error: Option<String>,
+    cve_fixed: bool,
+    umh_facts: Option<umh::UhmFacts>,
+    kdp_enabled: bool,
+    pipeline_facts: pipeline::PipelineFacts,
+    timer_analysis: Option<timer::Analysis>,
+    timer_fragment: Option<document::Node>,
+    timer_evidence: Option<serde_json::Value>,
+    proxy_guard: Option<String>,
+    task_size_guard: Option<String>,
+    pending_cmdline_sidecar: Option<Vec<&'static str>>,
+    effective_family: &'static str,
+    layouts: Option<layout::LayoutFacts>,
+    cred: Vec<(String, String)>,
+    extra_offsets: report::ConfExtraOffsets,
+    selinux_fields: Option<(u32, u32, String)>,
+}
+
+fn emit_output(cli: &Cli, output: &str) -> Result<()> {
+    if let Some(out) = &cli.out {
+        std::fs::write(out, output).map_err(|err| ExtractError::new(format!("{err}")))?;
+    } else {
+        print!("{output}");
+    }
+    Ok(())
+}
+
+fn resolve_soc_family(
     cli: &Cli,
-    sources: &PreparedInputs,
+    effective_family: &'static str,
     mut interactive_session: Option<&mut interactive::Interactive>,
-) -> Result<PassOutcome> {
-    let accepted = match cli.accept_conditioned.as_deref() {
-        Some(text) => Some(options::Acceptance::parse(text).map_err(ExtractError::new)?),
-        None => None,
-    };
-    if accepted.is_some() && cli.options_out.is_none() && !cli.anchor {
-        return Err(ExtractError::new(
-            "--accept-conditioned affects the superset document or the conf cut; pass --options-out or --anchor",
-        ));
+) -> Result<&'static str> {
+    match interactive_session.as_deref_mut() {
+        Some(session) => {
+            if let Some(answered) = session.soc_family.as_deref() {
+                soc_family_static(answered)
+            } else if effective_family == "unknown"
+                && cli.soc_family.is_none()
+                && !session.soc_family_skipped
+            {
+                let question = interactive::Question::SocFamily {
+                    options: vec!["qcom", "mtk", "google", "xring", "unknown"],
+                };
+                match session.ask(&question)? {
+                    interactive::Answer::Skip => {
+                        session.soc_family_skipped = true;
+                        eprintln!(
+                            "info: interactive: soc_family=unknown (fail-closed; the \
+                             physical pair is required)"
+                        );
+                        Ok("unknown")
+                    }
+                    interactive::Answer::Pick(choice) => {
+                        let family = soc_family_static(&choice)?;
+                        session.soc_family = Some(family.to_string());
+                        eprintln!("info: interactive: soc_family={family}");
+                        Ok(family)
+                    }
+                    other => Err(ExtractError::new(format!(
+                        "unexpected SoC family answer: {other:?}"
+                    ))),
+                }
+            } else {
+                Ok(effective_family)
+            }
+        }
+        None => Ok(effective_family),
     }
-    if cli.stride.is_some() && cli.format != "conf" {
-        eprintln!("warning: --stride only affects --format conf; ignoring");
-    }
-    if cli.format == "conf" {
-        if let Some(value) = cli.stride {
-            validate_stride(value, "--stride")?;
+}
+
+fn select_pipeline_order(
+    cli: &Cli,
+    pipeline_verdicts: &[pipeline::PipelineOption],
+) -> Result<PipelineOrderChoice> {
+    if let Some(order) = cli.pipeline_order.as_deref() {
+        if cli.pipeline.is_some() {
+            eprintln!("error: pass --pipeline or --pipeline-order, not both");
+            return Ok(PipelineOrderChoice::Exit(3));
+        }
+        if order.is_empty() {
+            eprintln!("error: --pipeline-order is empty");
+            return Ok(PipelineOrderChoice::Exit(3));
+        }
+        for name in order {
+            match pipeline_verdicts
+                .iter()
+                .find(|entry| entry.pipeline == *name)
+            {
+                Some(entry) if entry.verdict == "infeasible" => {
+                    eprintln!(
+                        "error: pipeline-order entry {name} is infeasible on this \
+                         kernel: {}",
+                        entry.reason
+                    );
+                    return Ok(PipelineOrderChoice::Exit(3));
+                }
+                Some(entry) if entry.verdict == "unknown" => {
+                    eprintln!(
+                        "warning: pipeline-order entry {name} is unverified (unknown): {}",
+                        entry.reason
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    eprintln!("error: unknown pipeline {name}");
+                    return Ok(PipelineOrderChoice::Exit(3));
+                }
+            }
+        }
+        Ok(PipelineOrderChoice::Order(order.to_vec()))
+    } else if let Some(forced) = cli.pipeline.as_deref() {
+        match pipeline_verdicts
+            .iter()
+            .find(|entry| entry.pipeline == forced)
+        {
+            Some(entry) if entry.verdict == "infeasible" => {
+                eprintln!(
+                    "error: forced pipeline {forced} is infeasible on this kernel: {}",
+                    entry.reason
+                );
+                Ok(PipelineOrderChoice::Exit(3))
+            }
+            Some(entry) if entry.verdict == "unknown" => {
+                eprintln!(
+                    "warning: forced pipeline {forced} is unverified (unknown): {}",
+                    entry.reason
+                );
+                Ok(PipelineOrderChoice::Order(vec![forced.to_string()]))
+            }
+            Some(_) => Ok(PipelineOrderChoice::Order(vec![forced.to_string()])),
+            None => {
+                eprintln!("error: unknown pipeline {forced}");
+                Ok(PipelineOrderChoice::Exit(3))
+            }
+        }
+    } else if cli.no_disasm {
+        eprintln!("warning: --no-disasm: pipeline not measured; the profile omits it");
+        Ok(PipelineOrderChoice::Order(Vec::new()))
+    } else {
+        let order = pipeline::default_order(pipeline_verdicts);
+        if order.is_empty()
+            && pipeline_verdicts
+                .iter()
+                .any(|entry| entry.pipeline == "timer" && entry.verdict == "feasible")
+        {
+            Ok(PipelineOrderChoice::Order(vec!["timer".to_string()]))
+        } else if order.is_empty() {
+            eprintln!(
+                "error: no feasible pipeline on this kernel; the profile cannot \
+                 select one"
+            );
+            if cli.options_out.is_some() {
+                Ok(PipelineOrderChoice::EmptyAmbiguous)
+            } else {
+                Ok(PipelineOrderChoice::Exit(7))
+            }
+        } else {
+            Ok(PipelineOrderChoice::Order(order))
         }
     }
+}
+
+fn emit_explain(cli: &Cli, facts: &KernelFacts, inputs: &report::ConfInputs<'_>) {
+    if !cli.explain {
+        return;
+    }
+    let Some(layouts) = facts.layouts.as_ref() else {
+        return;
+    };
+    let provenance = fact::Provenance {
+        btf_present: facts.btf.is_some(),
+        phys_source: facts.phys_source,
+        route_forced: cli.route.is_some(),
+        field_sources: &facts.field_sources,
+        release: inputs.release,
+        layouts,
+    };
+    let mut table = fact::explain_conf(inputs, &provenance, cli.device.as_deref());
+    if let Some(analysis) = facts.timer_analysis.as_ref() {
+        timer::report::push_fact_rows(&mut table, analysis);
+    }
+    eprint!("{}", table.render());
+}
+
+/// Stage 1: collect the engine-independent facts from the image and sidecars.
+fn collect_kernel_facts(
+    cli: &Cli,
+    sources: &PreparedInputs,
+    interactive: bool,
+) -> Result<KernelFacts> {
     let boot = BootImage::load(&sources.boot)?;
     if let Some(path) = &cli.kernel_out {
         std::fs::write(path, &boot.kernel)
@@ -904,7 +1099,7 @@ fn run_pass(
             /* Machine-readable for the app's prompt flow: the images that
              * would complete the boot command-line carriers. */
             eprintln!("info: sidecar_required={}", missing_images.join(","));
-            if interactive_session.is_some() {
+            if interactive {
                 pending_cmdline_sidecar = Some(missing_images.clone());
             }
         }
@@ -960,7 +1155,7 @@ fn run_pass(
 
     /* The image's release scopes the series template/IKCONFIG predicate below. */
     let release = boot.release();
-    if interactive_session.is_some() {
+    if interactive {
         if let Some(image_release) = release.as_deref() {
             if let Some(warning) =
                 release_mismatch_warning(image_release, running_kernel_release().as_deref())
@@ -983,6 +1178,8 @@ fn run_pass(
      * 98260 timer) is open: `ghostlock = null`, the full shared kernel block,
      * and the timer block. With no engine at all the pass exits 6 below. */
     let cve_fixed = primitive.is_err();
+    let primitive_ok = primitive.as_ref().ok().copied();
+    let primitive_error = primitive.as_ref().err().map(|err| err.to_string());
     /* The refusal sentence is the pipeline verdict's reason: the pipeline
      * classifier must see the primitive fact, or it reports a native route
      * feasible on an image whose document says `ghostlock = null`. */
@@ -991,7 +1188,6 @@ fn run_pass(
         Err(ExtractError::AlreadyFixed(reason)) => Some(reason.clone()),
         Err(err) => Some(err.to_string()),
     };
-    let facts_only = cve_fixed && !cli.analysis;
     match &primitive {
         Ok(remove_waiter) => eprintln!(
             "info: CVE-2026-43499 primitive present \
@@ -999,72 +1195,6 @@ fn run_pass(
         ),
         Err(err) => eprintln!("warning: {err}"),
     }
-    if facts_only && timer_fragment.is_none() {
-        if let Some(session) = interactive_session.as_deref_mut() {
-            if let Some(tokens) = pending_cmdline_sidecar.as_deref() {
-                /* A raw image without a boot header cannot be fixed by a
-                 * sidecar; the app reports that failure instead of asking. */
-                if !tokens.contains(&"boot") {
-                    if let Some(slot) = interactive::next_required_image(tokens, &session.offered)
-                    {
-                        session.mark_offered(slot);
-                        let question = interactive::Question::Sidecar {
-                            image: slot.id(),
-                            role: "required",
-                            reason: "cmdline",
-                            skip_outcome: "no_profile",
-                        };
-                        match session.ask(&question)? {
-                            interactive::Answer::Skip => {
-                                eprintln!(
-                                    "warning: skipped required {}; no profile can be generated",
-                                    slot.file_name()
-                                );
-                            }
-                            interactive::Answer::Attach(path) => {
-                                return Ok(PassOutcome::Restart { slot, path });
-                            }
-                            other => {
-                                return Err(ExtractError::new(format!(
-                                    "unexpected answer for {}: {other:?}",
-                                    slot.file_name()
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if kdp_source.is_some() {
-            eprintln!(
-                "error: no engine can run: the native route is patched and the \
-                 timer route cannot bypass KDP"
-            );
-        } else if let Some(reason) = &proxy_guard {
-            eprintln!(
-                "error: no engine can run: the native route is patched and the \
-                 timer route is blocked by the proxy-execution guard: {reason}"
-            );
-        } else if let Some(reason) = &task_size_guard {
-            eprintln!(
-                "error: no engine can run: the native route is patched and the \
-                 timer route is blocked by the dynamic task_struct size guard: {reason}"
-            );
-        } else {
-            eprintln!(
-                "error: no engine can run: the native route is patched and the timer \
-                 block is not derivable"
-            );
-        }
-        return Ok(PassOutcome::Exit(6));
-    }
-    if facts_only {
-        eprintln!(
-            "info: the native route is patched; emitting ghostlock = null \
-             (devices = null; not runnable natively)"
-        );
-    }
-
     // The patch range is only the lowest-priority fallback for a blob-less
     // image; the embedded IKCONFIG was read before the timer pass.
     let series = release
@@ -1174,51 +1304,6 @@ fn run_pass(
     }
     if cli.route.is_some() && cli.format != "conf" {
         eprintln!("warning: --route only affects --format conf; ignoring");
-    }
-
-    if cli.analysis {
-        let analysis_report = analysis::build(analysis::Input {
-            release: release.as_deref(),
-            kernel: &boot.kernel,
-            symbols: &symbols,
-            rel_symbols: &rel_symbols,
-            sorted_offsets: &sorted_offsets,
-            btf: btf.as_ref(),
-            phys: kernel_phys_load,
-            phys_source,
-            primitive,
-            allow_disasm: !cli.no_disasm,
-        });
-        let text = analysis::render(&analysis_report);
-        if let Some(path) = &cli.feasible_out {
-            write_feasible_out(
-                path,
-                release.as_deref().unwrap_or(""),
-                &analysis_report.verdicts,
-                analysis_report.suggestion,
-            )?;
-        }
-        if let Some(out) = &cli.out {
-            std::fs::write(out, text).map_err(|err| ExtractError::new(format!("{err}")))?;
-        } else {
-            print!("{text}");
-        }
-        return Ok(PassOutcome::Exit(0));
-    }
-
-    if cli.anchor_scan {
-        let text = anchor_scan(
-            &rel_symbols,
-            &boot.kernel,
-            cli.anchor_min_extent,
-            cli.anchor_symbol.as_deref(),
-        );
-        if let Some(out) = &cli.out {
-            std::fs::write(out, text).map_err(|err| ExtractError::new(format!("{err}")))?;
-        } else {
-            print!("{text}");
-        }
-        return Ok(PassOutcome::Exit(0));
     }
 
     let mut symbol_offsets = resolve_symbols(&symbols, base);
@@ -1471,26 +1556,6 @@ fn run_pass(
         }
     }
 
-    let route_verdicts = analysis::route_verdicts(
-        &boot.kernel,
-        &rel_symbols,
-        &sorted_offsets,
-        btf.as_ref(),
-        &pselect_outcome,
-        !cli.no_disasm,
-        release.as_deref(),
-    );
-    if cli.format == "conf" {
-        for verdict in &route_verdicts {
-            eprintln!(
-                "info: route {} {}: {}",
-                verdict.route,
-                verdict.verdict.label(),
-                verdict.reason
-            );
-        }
-    }
-
     let mut pipeline_facts = pipeline::measure(
         &boot.kernel,
         &symbols,
@@ -1503,37 +1568,7 @@ fn run_pass(
      * KDP image (docs/analysis/kdp-delivery-oracle-plan.md §5.4). `umh_facts`
      * is derived exactly for those images above; a hollow block is not. */
     pipeline_facts.kdp_stage = umh_facts.is_some();
-    let mut pipeline_verdicts = pipeline::verdicts_with_primitive(
-        &pipeline_facts,
-        &route_verdicts,
-        primitive_refusal.as_deref(),
-    );
-    /* A cut primitive leaves the timer as the only engine, and the facts-only
-     * document states it. Listing it here keeps `pipelines[]` and
-     * `pipeline_order` self-consistent (they would otherwise name only
-     * infeasible chains). */
-    if facts_only {
-        if let Some(reason) = timer_evidence
-            .as_ref()
-            .and_then(|evidence| evidence.get("verdict_reason"))
-            .and_then(|value| value.as_str())
-        {
-            pipeline_verdicts.push(pipeline::PipelineOption {
-                pipeline: "timer".to_string(),
-                verdict: "feasible".to_string(),
-                reason: format!("CVE-2026-98260: {reason}"),
-            });
-        }
-    }
-    if cli.format == "conf" {
-        for verdict in &pipeline_verdicts {
-            eprintln!(
-                "info: pipeline {} {}: {}",
-                verdict.pipeline, verdict.verdict, verdict.reason
-            );
-        }
-    }
-
+    if !cli.analysis && !cli.anchor_scan {
     let missing: Vec<String> = symbol_offsets
         .iter()
         .filter(|(_, value)| value.is_none())
@@ -1612,6 +1647,7 @@ fn run_pass(
              measured kernel.heap.stride, not sizeof"
         );
     }
+    }
 
     let btf_size = btf_raw.as_ref().map(|b| b.len()).unwrap_or(0);
     if cli.explain && cli.format != "conf" {
@@ -1626,491 +1662,16 @@ fn run_pass(
     if cli.device.is_some() && cli.format != "conf" {
         eprintln!("warning: --device is only meaningful with --format conf; ignoring");
     }
-    let output = if cli.format == "conf" {
-        let release_text = release
+    let layouts = if cli.format == "conf" {
+        release
             .as_deref()
-            .ok_or_else(|| ExtractError::new("--format conf requires a kernel release string"))?;
-        let major = release_text
-            .split('.')
-            .next()
-            .and_then(|part| part.parse::<u32>().ok());
-        if major != Some(5) && major != Some(6) {
-            return Err(ExtractError::new(format!(
-                "--format conf needs a 5.x/6.x release, got {release_text}"
-            )));
-        }
-        // Candidate output: emit everything the image actually yielded and
-        // leave the rest out. Whether the result is complete enough to run is
-        // decided by the app's pre-execution validation, not here.
-        if cli.no_disasm && cli.route.is_none() {
-            return Err(ExtractError::new(
-                "--no-disasm with --format conf requires --route",
-            ));
-        }
-        /* With `--options-out` an ambiguous pass still has to reach the common
-         * facts so the superset can carry a cuttable profile; it exits 7 after
-         * writing the document instead of returning here. */
-        let mut ambiguous = false;
-        /* True when the conf superset pass leaves the route choice deferred to
-         * the app: the route-less render already carries every feasible route
-         * and the anchor, so the no-route warnings below would be false. */
-        let mut route_deferred = false;
-        let route = if let Some(forced) = cli.route.as_deref() {
-            match route_verdicts
-                .iter()
-                .find(|verdict| verdict.route == forced)
-            {
-                Some(verdict) if verdict.verdict == analysis::Feasibility::Infeasible => {
-                    eprintln!(
-                        "error: forced route {forced} is infeasible on this kernel: {}",
-                        verdict.reason
-                    );
-                    return Ok(PassOutcome::Exit(3));
-                }
-                Some(verdict) => {
-                    if verdict.verdict == analysis::Feasibility::Unknown {
-                        eprintln!(
-                            "warning: forced route {forced} is unverified (unknown): {}",
-                            verdict.reason
-                        );
-                    }
-                    Some(forced.to_string())
-                }
-                None => {
-                    eprintln!("error: unknown route {forced}");
-                    return Ok(PassOutcome::Exit(3));
-                }
-            }
-        } else {
-            /* The zero-feasible fallback: the image's own do_futex frame rule
-             * first, then the path probes. Neither reads a version family. */
-            let fallback = {
-                let hint = if !cli.no_disasm {
-                    family::route_hint(&boot.kernel, &rel_symbols, &sorted_offsets)
-                } else {
-                    None
-                };
-                hint.or_else(|| {
-                    let paths = analysis::probe_paths(
-                        &symbols,
-                        &boot.kernel,
-                        &rel_symbols,
-                        &sorted_offsets,
-                    );
-                    let (suggested, _, reasons) = analysis::suggest_route(&paths);
-                    suggested.map(|route| (route, reasons.first().cloned().unwrap_or_default()))
-                })
-            };
-            match analysis::select_route(&route_verdicts, fallback) {
-                analysis::RouteSelection::Chosen {
-                    route,
-                    basis,
-                    reason,
-                } => {
-                    eprintln!("info: route {route} selected ({basis:?}): {reason}");
-                    Some(route.to_string())
-                }
-                analysis::RouteSelection::Ambiguous { routes } => {
-                    if let Some(path) = &cli.feasible_out {
-                        write_feasible_out(path, release_text, &route_verdicts, None)?;
-                    }
-                    if cli.format == "conf" {
-                        /* The storage/export form is the superset: every
-                         * feasible route is written and the app's route picker
-                         * resolves the choice at run time. */
-                        eprintln!(
-                            "info: more than one feasible route ({}); writing the superset",
-                            routes.join(", ")
-                        );
-                        route_deferred = true;
-                        None
-                    } else {
-                        eprintln!(
-                            "error: more than one feasible route ({}); pass --route",
-                            routes.join(", ")
-                        );
-                        return Ok(PassOutcome::Exit(7));
-                    }
-                }
-                analysis::RouteSelection::None { reason } => {
-                    eprintln!("warning: {reason}");
-                    None
-                }
-            }
-        };
-        let pipeline_order: Vec<String> = if let Some(order) = cli.pipeline_order.as_deref() {
-            if cli.pipeline.is_some() {
-                eprintln!("error: pass --pipeline or --pipeline-order, not both");
-                return Ok(PassOutcome::Exit(3));
-            }
-            if order.is_empty() {
-                eprintln!("error: --pipeline-order is empty");
-                return Ok(PassOutcome::Exit(3));
-            }
-            for name in order {
-                match pipeline_verdicts
-                    .iter()
-                    .find(|entry| entry.pipeline == *name)
-                {
-                    Some(entry) if entry.verdict == "infeasible" => {
-                        eprintln!(
-                            "error: pipeline-order entry {name} is infeasible on this \
-                             kernel: {}",
-                            entry.reason
-                        );
-                        return Ok(PassOutcome::Exit(3));
-                    }
-                    Some(entry) if entry.verdict == "unknown" => {
-                        eprintln!(
-                            "warning: pipeline-order entry {name} is unverified (unknown): {}",
-                            entry.reason
-                        );
-                    }
-                    Some(_) => {}
-                    None => {
-                        eprintln!("error: unknown pipeline {name}");
-                        return Ok(PassOutcome::Exit(3));
-                    }
-                }
-            }
-            order.to_vec()
-        } else if let Some(forced) = cli.pipeline.as_deref() {
-            match pipeline_verdicts
-                .iter()
-                .find(|entry| entry.pipeline == forced)
-            {
-                Some(entry) if entry.verdict == "infeasible" => {
-                    eprintln!(
-                        "error: forced pipeline {forced} is infeasible on this kernel: {}",
-                        entry.reason
-                    );
-                    return Ok(PassOutcome::Exit(3));
-                }
-                Some(entry) if entry.verdict == "unknown" => {
-                    eprintln!(
-                        "warning: forced pipeline {forced} is unverified (unknown): {}",
-                        entry.reason
-                    );
-                    vec![forced.to_string()]
-                }
-                Some(_) => vec![forced.to_string()],
-                None => {
-                    eprintln!("error: unknown pipeline {forced}");
-                    return Ok(PassOutcome::Exit(3));
-                }
-            }
-        } else if cli.no_disasm {
-            /* The --no-disasm control is a diagnostic pass: the pipeline
-             * cannot be measured, and the route/anchor check must still run. */
-            eprintln!("warning: --no-disasm: pipeline not measured; the profile omits it");
-            Vec::new()
-        } else {
-            let order = pipeline::default_order(&pipeline_verdicts);
-            if order.is_empty()
-                && pipeline_verdicts
-                    .iter()
-                    .any(|entry| entry.pipeline == "timer" && entry.verdict == "feasible")
-            {
-                /* The native chains are cut and the timer is open: the
-                 * facts-only document selects it. */
-                vec!["timer".to_string()]
-            } else if order.is_empty() {
-                eprintln!(
-                    "error: no feasible pipeline on this kernel; the profile cannot \
-                     select one"
-                );
-                if cli.options_out.is_some() {
-                    ambiguous = true;
-                    Vec::new()
-                } else {
-                    return Ok(PassOutcome::Exit(7));
-                }
-            } else {
-                order
-            }
-        };
-        if let Some(path) = &cli.feasible_out {
-            write_feasible_out(path, release_text, &route_verdicts, route.as_deref())?;
-        }
-        // select_stack is the only route that needs the derived pselect layout;
-        // the 5.10 path already refused a forced Infeasible route, so this is
-        // the pre-5.10 (family) path.
-        if release_major != Some(5)
-            && route
-                .as_deref()
-                .is_some_and(analysis::route_depends_on_pselect_layout)
-        {
-            if let analysis::PselectOutcome::Infeasible { message, .. } = &pselect_outcome {
-                eprintln!("error: pselect route not feasible on this kernel: {message}");
-                return Ok(PassOutcome::Exit(3));
-            }
-        }
-        /* The compat select variant has no 64-bit `waiter_shift`; it is placed
-         * from the compat strip home. Keying the geometry on the verdict's own
-         * marker keeps the render and the superset consistent. */
-        let compat_geometry_for =
-            |verdict: &analysis::RouteVerdict| -> Option<Vec<(&'static str, i64)>> {
-                if !verdict.is_compat_carrier() {
-                    return None;
-                }
-                let home = *verdict.numbers.get("waiter_home")?;
-                let dst = *verdict.numbers.get("select_dst_depth")?;
-                let abi = *verdict.numbers.get("compat_futex_abi")?;
-                Some(report::conf_compat_route_geometry(home, dst, abi))
-            };
-        let chosen_compat = route
-            .as_deref()
-            .and_then(|name| route_verdicts.iter().find(|verdict| verdict.route == name))
-            .and_then(compat_geometry_for);
-        let compat_select = chosen_compat.is_some();
-        /* The compat multicast variant has no 64-bit `waiter_off`/`buffer_size`;
-         * it is placed from the compat copy's own offset and ABI. Keying on
-         * the verdict's marker keeps the render and the superset consistent. */
-        let chosen_compat_multicast = route
-            .as_deref()
-            .and_then(|name| route_verdicts.iter().find(|verdict| verdict.route == name))
-            .filter(|verdict| verdict.is_compat_multicast())
-            .map(|verdict| {
-                report::conf_compat_multicast_route_geometry(&verdict.numbers, &struct_offsets)
-            });
-        let route_shift = if compat_select {
-            None
-        } else if route.as_deref() == Some("select_stack") {
-            pselect_shift.or_else(|| {
-                if release_major == Some(5) {
-                    eprintln!(
-                        "warning: select_stack has no derived geometry; emitting the \
-                         family waiter_shift={} as a labelled heuristic",
-                        family::SELECT_WAITER_SHIFT
-                    );
-                    Some(family::SELECT_WAITER_SHIFT)
-                } else {
-                    None
-                }
-            })
-        } else {
-            pselect_shift
-        };
-        let sigreturn_offsets = route_verdicts
-            .iter()
-            .find(|verdict| {
-                verdict.route == "sigreturn" && verdict.verdict == analysis::Feasibility::Feasible
-            })
-            .and_then(|verdict| {
-                Some((
-                    *verdict.numbers.get("off_sve")?,
-                    *verdict.numbers.get("off_plain")?,
-                ))
-            });
-        if route.as_deref() == Some("sigreturn") && sigreturn_offsets.is_none() {
-            eprintln!(
-                "warning: sigreturn geometry has no image derivation; using the 5.10 \
-                 patch-range constants as a heuristic"
-            );
-        }
-        /* The multicast block has no release-keyed branch: it is built from the
-         * route verdict's own numbers (the setsockopt copy window and the strip
-         * home this image's code produced). A route without a feasible verdict
-         * has no image derivation -- its block is omitted and the built-in
-         * profile supplies it, never a family constant. */
-        let multicast_numbers = route
-            .as_deref()
-            .filter(|name| *name == "multicast_waiter")
-            .and_then(|name| {
-                route_verdicts.iter().find(|verdict| {
-                    verdict.route == name && verdict.verdict == analysis::Feasibility::Feasible
-                })
-            })
-            .map(|verdict| &verdict.numbers);
-        /* The waiter shape is a per-image fact; the render and the superset
-         * both take it from the same layout derivation. */
-        let layouts = layout::derive(btf.as_ref(), release_text);
-        let mut geometry = if let Some(compat) = chosen_compat.clone() {
-            compat
-        } else if let Some(compat) = chosen_compat_multicast.clone() {
-            compat
-        } else if let Some(numbers) = multicast_numbers {
-            report::conf_multicast_route_geometry(numbers, &struct_offsets)
-        } else if let Some(route) = route.as_deref() {
-            report::conf_route_geometry_with_sigreturn(
-                route,
-                release_text,
-                route_shift,
-                sigreturn_offsets,
-                layouts.waiter_compact.value,
-            )
-        } else {
-            Vec::new()
-        };
-        // On-device derivation: the fake rt_mutex lives in a zeroed .bss
-        // region; the anchor triple is per image (offset, safe length, slot
-        // pitch). The pitch is the family's sizeof(rt_mutex): the anchor scan
-        // does not derive it (docs/analysis/anchor-derivation-plan.md).
-        let mut policy_scratch: Option<anchor::W1Scratch> = None;
-        if cli.anchor {
-            match (cli.anchor_image, cli.anchor_bytes, cli.anchor_stride) {
-                (Some(image), Some(bytes), Some(stride)) => {
-                    if stride == 0 || bytes < stride {
-                        eprintln!(
-                            "warning: lock anchor +0x{image:x}: 0x{bytes:x} bytes cannot \
-                             hold one {stride}-byte slot; the triple is omitted"
-                        );
-                    } else {
-                        eprintln!(
-                            "warning: operator-supplied lock anchor +0x{image:x}, \
-                             0x{bytes:x} bytes, stride {stride} -- NOT derived; the \
-                             anchor gate for {release_text} stays closed until a device \
-                             gate records a pass"
-                        );
-                        geometry.push(("lock_anchor_image", image as i64));
-                        geometry.push(("lock_anchor_bytes", bytes as i64));
-                        geometry.push(("lock_anchor_stride", stride as i64));
-                    }
-                }
-                (None, None, None) => {
-                    match route.as_deref() {
-                        Some(route)
-                            if route == "select_stack"
-                                || route == "sigreturn"
-                                || route == "multicast_waiter" =>
-                        {
-                            /* The policy chain (options::auto_plan): the
-                             * first unconditioned region with a slot, then an
-                             * unconditioned second region. The superset and
-                             * the CLI must not disagree. */
-                            let initialized =
-                                selinux_layout(btf.as_ref(), release_text, kernel_config.as_ref())
-                                    .map(|(_, initialized, _)| initialized);
-                            let candidates = options::scan_candidates(&options::CandidateInput {
-                                kernel: &boot.kernel,
-                                rel_symbols: &rel_symbols,
-                                phys_load: kernel_phys_load,
-                                phys_offset: kernel_phys_offset,
-                                initialized,
-                            });
-                            let plan = options::select_plan(
-                                &options::plans_for(route, &candidates),
-                                accepted.as_ref(),
-                            )
-                            .clone();
-                            match plan.anchor {
-                                Some(anchor) => {
-                                    let name = candidates
-                                        .iter()
-                                        .find(|candidate| {
-                                            candidate.anchor.as_ref().map(|a| a.image)
-                                                == Some(anchor.image)
-                                        })
-                                        .map(|candidate| {
-                                            /* The log states the scan result in
-                                             * plain words; the raw verdict token
-                                             * (`needs-review`) stays in the
-                                             * options superset only. */
-                                            let verdict = match candidate.verdict.as_str() {
-                                                "needs-review" => "live-read region, accepted",
-                                                other => other,
-                                            };
-                                            format!(
-                                                "{} ({}{})",
-                                                candidate.name,
-                                                verdict,
-                                                if candidate.conditioned {
-                                                    ", conditioned"
-                                                } else {
-                                                    ""
-                                                }
-                                            )
-                                        })
-                                        .unwrap_or_else(|| "region".to_string());
-                                    eprintln!(
-                                        "info: auto plan anchor {name} +0x{:x}, 0x{:x} bytes, \
-                                         stride {}, page_free={} ({})",
-                                        anchor.image,
-                                        anchor.bytes,
-                                        anchor.stride,
-                                        plan.page_free,
-                                        plan.reason
-                                    );
-                                    geometry.push(("lock_anchor_image", anchor.image as i64));
-                                    geometry.push(("lock_anchor_bytes", anchor.bytes as i64));
-                                    geometry.push(("lock_anchor_stride", anchor.stride as i64));
-                                    policy_scratch =
-                                        plan.scratch.as_ref().map(|placement| anchor::W1Scratch {
-                                            image: placement.image,
-                                            window: placement.window,
-                                            reserved_first: placement.reserved_first.unwrap_or(0),
-                                            reserved_last: placement.reserved_last.unwrap_or(0),
-                                            inside_anchor: placement.reserved_first.is_some(),
-                                            source: anchor::ScratchSource::Policy,
-                                        });
-                                    if let Some(scratch) = policy_scratch {
-                                        eprintln!(
-                                            "info: auto plan scratch +0x{:x} ({}; {})",
-                                            scratch.image,
-                                            if scratch.inside_anchor {
-                                                "in-anchor"
-                                            } else {
-                                                "second region"
-                                            },
-                                            if scratch.inside_anchor {
-                                                format!(
-                                                    "reserves anchor slots {}..{}",
-                                                    scratch.reserved_first, scratch.reserved_last
-                                                )
-                                            } else {
-                                                "no slot reservation".to_string()
-                                            }
-                                        );
-                                    }
-                                }
-                                None => eprintln!(
-                                    "warning: --anchor found no unconditional anchor region; \
-                                     the profile falls back to the reclaimed page -- pass \
-                                     --anchor-image/--anchor-bytes/--anchor-stride for a known \
-                                     region"
-                                ),
-                            }
-                        }
-                        Some(route) => eprintln!(
-                            "info: route {route} uses no lock anchor; no anchor emitted"
-                        ),
-                        None if route_deferred => {}
-                        None => {
-                            eprintln!("warning: --anchor: no route selected; nothing emitted")
-                        }
-                    }
-                }
-                _ => eprintln!(
-                    "warning: --anchor-image/--anchor-bytes/--anchor-stride must be given \
-                     together; the anchor triple is omitted"
-                ),
-            }
-        }
-        match route.as_deref() {
-            Some(route) if geometry.is_empty() => eprintln!(
-                "warning: no image-derived geometry for route {route}; writing an unverified \
-                 candidate route branch"
-            ),
-            Some(_) => {}
-            None if route_deferred => {}
-            None => eprintln!(
-                "warning: no route could be inferred; writing release/common fields only \
-                 (pass --route to select one)"
-            ),
-        }
-        if route.as_deref() == Some("multicast_waiter")
-            && !geometry.iter().any(|(key, _)| *key == "task_offset")
-        {
-            eprintln!(
-                "warning: rt_mutex_waiter task/lock offsets are missing from BTF; the multicast \
-                 geometry is partial"
-            );
-        }
-        eprintln!(
-            "info: {release_text} profile is an unverified candidate; the app validates fields \
-             before any execution"
-        );
-        let cred: Vec<(String, String)> = if major == Some(5) {
+            .map(|release_text| layout::derive(btf.as_ref(), release_text))
+    } else {
+        None
+    };
+    let cred: Vec<(String, String)> = if cli.format == "conf" {
+        let major = release_major;
+        let cred = if major == Some(5) {
             /* Image first: `sizeof(cred)` from `cred_init` bounds the
              * `init_cred` scan, so the derivation no longer depends on the
              * measured-series fingerprint (which only gates the template). */
@@ -2234,256 +1795,205 @@ fn run_pass(
                 eprintln!("info: field_source {name}={source}");
             }
         }
-        let extra_offsets = report::ConfExtraOffsets {
-            empty_zero_page: kallsyms::unique(&symbols, "empty_zero_page")
-                .and_then(|value| value.checked_sub(base)),
+        cred
+    } else {
+        Vec::new()
+    };
+    let extra_offsets = report::ConfExtraOffsets {
+        empty_zero_page: kallsyms::unique(&symbols, "empty_zero_page")
+            .and_then(|value| value.checked_sub(base)),
+    };    let selinux_fields = if cli.format == "conf" {
+        release.as_deref().and_then(|release_text| {
+            selinux_layout(btf.as_ref(), release_text, kernel_config.as_ref())
+        })
+    } else {
+        None
+    };
+    let effective_family = effective_soc_family(
+        cli,
+        &boot,
+        phys_source,
+        sources.xbl_config.is_some(),
+        sources.uefi.is_some(),
+    );
+    let kdp_enabled = kdp_source.is_some();
+    Ok(KernelFacts {
+        boot,
+        symbols,
+        btf,
+        btf_size,
+        release,
+        release_major,
+        base,
+        rel_symbols,
+        sorted_offsets,
+        symbol_offsets,
+        struct_offsets,
+        field_sources,
+        pselect_outcome,
+        pselect_shift,
+        kernel_phys_load,
+        kernel_phys_offset,
+        phys_source,
+        primitive_ok,
+        primitive_refusal,
+        primitive_error,
+        cve_fixed,
+        umh_facts,
+        kdp_enabled,
+        pipeline_facts,
+        timer_analysis,
+        timer_fragment,
+        timer_evidence,
+        proxy_guard,
+        task_size_guard,
+        pending_cmdline_sidecar,
+        effective_family,
+        layouts,
+        cred,
+        extra_offsets,
+        selinux_fields,
+    })
+}
+
+fn run_pass(
+    cli: &Cli,
+    sources: &PreparedInputs,
+    interactive_session: Option<&mut interactive::Interactive>,
+) -> Result<PassOutcome> {
+    let accepted = match cli.accept_conditioned.as_deref() {
+        Some(text) => Some(options::Acceptance::parse(text).map_err(ExtractError::new)?),
+        None => None,
+    };
+    if accepted.is_some() && cli.options_out.is_none() && !cli.anchor {
+        return Err(ExtractError::new(
+            "--accept-conditioned affects the superset document or the conf cut; pass --options-out or --anchor",
+        ));
+    }
+    if cli.stride.is_some() && cli.format != "conf" {
+        eprintln!("warning: --stride only affects --format conf; ignoring");
+    }
+    if cli.format == "conf" {
+        if let Some(value) = cli.stride {
+            validate_stride(value, "--stride")?;
+        }
+    }
+    let facts = collect_kernel_facts(cli, sources, interactive_session.is_some())?;
+
+    if cli.analysis {
+        let primitive = match facts.primitive_ok {
+            Some(offset) => Ok(offset),
+            None => Err(ExtractError::new(
+                facts.primitive_error.clone().unwrap_or_default(),
+            )),
         };
-        /* Page-free Stage 1: the selinux field offsets and, when the route's
-         * anchor triple was derived, the W1 scratch slot inside that region.
-         * The scratch arithmetic needs the physical pair the native will use
-         * (the profile's values, else the compiled defaults) and a 64 KiB
-         * delta, so an unknown load or a misaligned delta fails closed. */
-        let selinux_fields =
-            selinux_layout(btf.as_ref(), release_text, kernel_config.as_ref());
-        let w1_scratch = (|| {
-            if !cli.anchor {
-                if cli.w1_scratch_image.is_some() || cli.w1_scratch_symbol.is_some() {
-                    eprintln!(
-                        "warning: --w1-scratch-image/--w1-scratch-symbol require \
-                         --anchor (the effective page-free flag needs the route's \
-                         anchor); the W1 scratch block is omitted"
-                    );
-                }
-                return None;
-            }
-            let field = |name: &str| {
-                geometry
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| *value as u64)
-            };
-            let anchor_image = field("lock_anchor_image")?;
-            let anchor_bytes = field("lock_anchor_bytes")?;
-            let stride = field("lock_anchor_stride")?;
-            let initialized = selinux_fields.as_ref()?.1;
-            let load = kernel_phys_load?;
-            let offset = kernel_phys_offset.unwrap_or(0x8000_0000);
-            let delta = load.checked_sub(offset)?;
-            if delta & 0xffff != 0 {
-                eprintln!(
-                    "warning: physical delta 0x{delta:x} is not 64 KiB-aligned; the \
-                     W1 scratch block is omitted"
-                );
-                return None;
-            }
-            match (cli.w1_scratch_image, cli.w1_scratch_symbol.as_deref()) {
-                (Some(_), Some(_)) => {
-                    eprintln!(
-                        "warning: --w1-scratch-image and --w1-scratch-symbol are \
-                         mutually exclusive; the W1 scratch block is omitted"
-                    );
-                    None
-                }
-                (Some(image), None) => anchor::pick_w1_scratch_at(
-                    image,
-                    anchor_image,
-                    anchor_bytes,
-                    stride,
-                    delta,
-                    initialized,
-                ),
-                (None, Some(symbol)) => {
-                    let Some(offset) = rel_symbols
-                        .get(symbol)
-                        .and_then(|offsets| offsets.iter().next().copied())
-                    else {
-                        eprintln!(
-                            "warning: --w1-scratch-symbol {symbol}: not in kallsyms; \
-                             the W1 scratch block is omitted"
-                        );
-                        return None;
-                    };
-                    let Some(next) = sorted_offsets.iter().copied().find(|off| *off > offset)
-                    else {
-                        eprintln!(
-                            "warning: --w1-scratch-symbol {symbol}: no following symbol \
-                             bounds the region; the W1 scratch block is omitted"
-                        );
-                        return None;
-                    };
-                    let scratch = anchor::pick_w1_scratch_in_symbol(
-                        offset,
-                        next - offset,
-                        &boot.kernel,
-                        delta,
-                        initialized,
-                    );
-                    if scratch.is_none() {
-                        eprintln!(
-                            "warning: --w1-scratch-symbol {symbol}: no admissible window \
-                             in 0x{:x} bytes; the W1 scratch block is omitted",
-                            next - offset
-                        );
-                    }
-                    scratch
-                }
-                (None, None) => policy_scratch.or_else(|| {
-                    anchor::pick_w1_scratch(anchor_image, anchor_bytes, stride, delta, initialized)
-                }),
-            }
-        })();
-        let stage1 = selinux_fields
-            .as_ref()
-            .map(|(enforcing, initialized, source)| report::Stage1Conf {
-                selinux_enforcing: *enforcing,
-                selinux_initialized: *initialized,
-                selinux_source: source.clone(),
-                w1_scratch,
-            });
-        let inputs = report::ConfInputs {
-            release: release_text,
-            phys: kernel_phys_load,
-            /* DRAM base: from the vendor_boot/dtbo DTB /memory node, or left
-             * null so the native's compiled default applies. */
-            phys_offset: kernel_phys_offset,
-            phys_source,
-            image_base: Some(base),
-            symbols: &symbol_offsets,
-            structs: &struct_offsets,
-            pipeline_order: &pipeline_order,
-            kdp: pipeline_facts.kdp,
-            route: route.as_deref(),
-            route_geometry: &geometry,
-            cred: &cred,
-            extra_offsets: &extra_offsets,
-            layouts: Some(&layouts),
-            stage1: stage1.clone(),
-            umh: umh_facts.as_ref(),
-        };
-        /* Fail closed on non-Qualcomm platforms: a GhostLock document must
-         * carry both physical fields there (only Qualcomm has compiled
-         * defaults). A derived timer block becomes the loadable timer-only
-         * document; without one no profile is written. */
-        let effective_family = effective_soc_family(
-            cli,
-            &boot,
-            phys_source,
-            sources.xbl_config.is_some(),
-            sources.uefi.is_some(),
+        let analysis_report = analysis::build(analysis::Input {
+            release: facts.release.as_deref(),
+            kernel: &facts.boot.kernel,
+            symbols: &facts.symbols,
+            rel_symbols: &facts.rel_symbols,
+            sorted_offsets: &facts.sorted_offsets,
+            btf: facts.btf.as_ref(),
+            phys: facts.kernel_phys_load,
+            phys_source: facts.phys_source,
+            primitive,
+            allow_disasm: !cli.no_disasm,
+        });
+        let text = analysis::render(&analysis_report);
+        if let Some(path) = &cli.feasible_out {
+            write_feasible_out(
+                path,
+                facts.release.as_deref().unwrap_or(""),
+                &analysis_report.verdicts,
+                analysis_report.suggestion,
+            )?;
+        }
+        if let Some(out) = &cli.out {
+            std::fs::write(out, text).map_err(|err| ExtractError::new(format!("{err}")))?;
+        } else {
+            print!("{text}");
+        }
+        return Ok(PassOutcome::Exit(0));
+    }
+
+    if cli.anchor_scan {
+        let text = anchor_scan(
+            &facts.rel_symbols,
+            &facts.boot.kernel,
+            cli.anchor_min_extent,
+            cli.anchor_symbol.as_deref(),
         );
-        let soc_family: &'static str = match interactive_session.as_deref_mut() {
-            Some(session) => {
-                if let Some(answered) = session.soc_family.as_deref() {
-                    soc_family_static(answered)?
-                } else if effective_family == "unknown"
-                    && cli.soc_family.is_none()
-                    && !session.soc_family_skipped
-                {
-                    let question = interactive::Question::SocFamily {
-                        options: vec!["qcom", "mtk", "google", "xring", "unknown"],
-                    };
-                    match session.ask(&question)? {
-                        interactive::Answer::Skip => {
-                            session.soc_family_skipped = true;
-                            eprintln!(
-                                "info: interactive: soc_family=unknown (fail-closed; the \
-                                 physical pair is required)"
-                            );
-                            "unknown"
-                        }
-                        interactive::Answer::Pick(choice) => {
-                            let family = soc_family_static(&choice)?;
-                            session.soc_family = Some(family.to_string());
-                            eprintln!("info: interactive: soc_family={family}");
-                            family
-                        }
-                        other => {
-                            return Err(ExtractError::new(format!(
-                                "unexpected SoC family answer: {other:?}"
-                            )));
-                        }
-                    }
-                } else {
-                    effective_family
-                }
-            }
-            None => effective_family,
-        };
-        let needs_phys = !facts_only
-            && pipeline_order
+        if let Some(out) = &cli.out {
+            std::fs::write(out, text).map_err(|err| ExtractError::new(format!("{err}")))?;
+        } else {
+            print!("{text}");
+        }
+        return Ok(PassOutcome::Exit(0));
+    }
+
+    if cli.format == "conf" {
+        return build_conf_profile(cli, &facts, &accepted, interactive_session);
+    }
+
+    let report_value = report::build_report(
+        facts.release.as_deref(),
+        facts.base,
+        facts.kernel_phys_load,
+        &facts.symbol_offsets,
+        &facts.struct_offsets,
+        facts.btf_size,
+        facts.pselect_shift,
+    );
+    let output = serde_json::to_string_pretty(&report_value).unwrap() + "\n";
+    emit_output(cli, &output)?;
+    let remaining: Vec<String> = facts
+        .symbol_offsets
+        .iter()
+        .map(|(key, value)| (key.clone(), value.map(|v| v as u64)))
+        .chain(
+            facts
+                .struct_offsets
                 .iter()
-                .any(|pipeline| pipeline == "ghostlock" || pipeline == "dirtyfrag");
-        let pair_complete = kernel_phys_load.is_some() && kernel_phys_offset.is_some();
-        let phys_blocked = needs_phys && soc_family != "qcom" && !pair_complete;
-        let phys_timer_only = phys_blocked && timer_fragment.is_some();
-        if phys_blocked {
-            eprintln!("info: phys_required=1");
-            eprintln!(
-                "warning: physical layout incomplete on {soc_family}: \
-                 kernel_phys_load and kernel_phys_offset are both required \
-                 (no compiled default on this platform)"
-            );
-            if soc_family == "mtk" {
-                eprintln!("info: sidecar_required=vendor_boot,dtbo");
-            }
-            if let Some(session) = interactive_session.as_deref_mut() {
-                if !ambiguous {
-                    let mut required_tokens: Vec<&'static str> = Vec::new();
-                    if let Some(tokens) = pending_cmdline_sidecar.as_deref() {
-                        for token in tokens {
-                            if (*token == "vendor_boot" || *token == "dtbo")
-                                && !required_tokens.contains(token)
-                            {
-                                required_tokens.push(*token);
-                            }
-                        }
-                    }
-                    if phys_blocked && soc_family == "mtk" {
-                        for token in ["vendor_boot", "dtbo"] {
-                            if !required_tokens.contains(&token) {
-                                required_tokens.push(token);
-                            }
-                        }
-                    }
-                    while let Some(slot) =
-                        interactive::next_required_image(&required_tokens, &session.offered)
+                .map(|(key, value)| (key.clone(), value.map(|v| v as u64))),
+        )
+        .filter(|(_, value)| value.is_none())
+        .map(|(key, _)| key.clone())
+        .collect();
+    if !remaining.is_empty() {
+        eprintln!("missing: {}", remaining.join(", "));
+    }
+    Ok(PassOutcome::Exit(0))
+}
+
+/// Timer-only profile: a GhostLock-refused image with a derivable 98260 timer
+/// block. No native route is selected, analysed, or discussed.
+fn build_timer_only_profile(
+    cli: &Cli,
+    facts: &KernelFacts,
+    release_text: &str,
+    major: Option<u32>,
+    mut interactive_session: Option<&mut interactive::Interactive>,
+) -> Result<PassOutcome> {
+    let pending_cmdline_sidecar = &facts.pending_cmdline_sidecar;
+    if facts.timer_fragment.is_none() {
+        if let Some(session) = interactive_session.as_deref_mut() {
+            if let Some(tokens) = pending_cmdline_sidecar.as_deref() {
+                /* A raw image without a boot header cannot be fixed by a
+                 * sidecar; the app reports that failure instead of asking. */
+                if !tokens.contains(&"boot") {
+                    if let Some(slot) = interactive::next_required_image(tokens, &session.offered)
                     {
                         session.mark_offered(slot);
-                        let timer_open = timer_fragment.is_some();
-                        let (reason, skip_outcome, skip_message): (
-                            &'static str,
-                            &'static str,
-                            &'static str,
-                        ) = if phys_blocked {
-                            (
-                                "phys_pair",
-                                if timer_open { "timer_only" } else { "no_profile" },
-                                if timer_open {
-                                    "the physical layout is incomplete, so only the 98260 \
-                                     timer route can be generated"
-                                } else {
-                                    "the physical layout is incomplete, so no profile can be \
-                                     generated"
-                                },
-                            )
-                        } else {
-                            (
-                                "cmdline",
-                                "timer_omitted",
-                                "the boot command line is unknown, so the 98260 timer layout \
-                                 cannot be derived",
-                            )
-                        };
                         let question = interactive::Question::Sidecar {
                             image: slot.id(),
                             role: "required",
-                            reason,
-                            skip_outcome,
+                            reason: "cmdline",
+                            skip_outcome: "no_profile",
                         };
                         match session.ask(&question)? {
                             interactive::Answer::Skip => {
                                 eprintln!(
-                                    "warning: skipped required {}; {skip_message}",
+                                    "warning: skipped required {}; no profile can be generated",
                                     slot.file_name()
                                 );
                             }
@@ -2500,163 +2010,843 @@ fn run_pass(
                     }
                 }
             }
-            if timer_fragment.is_none() {
-                eprintln!(
-                    "error: refusing to write a GhostLock profile without the \
-                     physical pair; attach the missing sidecar image(s)"
-                );
-                return Ok(PassOutcome::Exit(8));
-            }
+        }
+        if facts.kdp_enabled {
             eprintln!(
-                "info: physical pair incomplete; emitting the 98260 timer-only document"
+                "error: no engine can run: the native route is patched and the \
+                 timer route cannot bypass KDP"
+            );
+        } else if let Some(reason) = &facts.proxy_guard {
+            eprintln!(
+                "error: no engine can run: the native route is patched and the \
+                 timer route is blocked by the proxy-execution guard: {reason}"
+            );
+        } else if let Some(reason) = &facts.task_size_guard {
+            eprintln!(
+                "error: no engine can run: the native route is patched and the \
+                 timer route is blocked by the dynamic task_struct size guard: {reason}"
+            );
+        } else {
+            eprintln!(
+                "error: no engine can run: the native route is patched and the timer \
+                 block is not derivable"
             );
         }
-        /* The option superset, built once the common profile facts exist: it
-         * feeds the conf superset (the app's route picker) and, with
-         * --options-out, the store document. A route ambiguity no longer stops
-         * the pass; a pipeline-empty pass still exits 7 below. */
-        let option_superset = {
-            let mut all_geometry: BTreeMap<(String, String), BTreeMap<String, i64>> =
-                BTreeMap::new();
-            let build_geometry = |route: &str,
-                                  numbers: &BTreeMap<String, i64>,
-                                  compat: bool|
-             -> BTreeMap<String, i64> {
-                let shift = if route == "select_stack" && !compat {
-                    pselect_shift.or_else(|| {
-                        // The family shift belongs to the 64-bit branch only.
-                        (release_major == Some(5)).then_some(family::SELECT_WAITER_SHIFT)
-                    })
-                } else {
-                    pselect_shift
-                };
-                if route == "multicast_waiter" && compat {
-                    report::conf_compat_multicast_route_geometry(numbers, &struct_offsets)
-                } else if route == "multicast_waiter" {
-                    report::conf_multicast_route_geometry(numbers, &struct_offsets)
-                } else if route == "select_stack" && compat {
-                    let home = *numbers.get("waiter_home").unwrap_or(&0);
-                    let dst = *numbers.get("select_dst_depth").unwrap_or(&0);
-                    let abi = *numbers.get("compat_futex_abi").unwrap_or(&0);
-                    report::conf_compat_route_geometry(home, dst, abi)
-                } else {
-                    report::conf_route_geometry_with_sigreturn(
-                        route,
-                        release_text,
-                        shift,
-                        sigreturn_offsets,
-                        layouts.waiter_compact.value,
-                    )
-                }
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value))
-                .collect()
-            };
-            for verdict in &route_verdicts {
-                if verdict.verdict == analysis::Feasibility::Feasible {
-                    let compat = verdict.is_compat_carrier() || verdict.is_compat_multicast();
-                    let carrier = if compat { "compat" } else { "native" };
-                    all_geometry.insert(
-                        (verdict.route.to_string(), carrier.to_string()),
-                        build_geometry(verdict.route, &verdict.numbers, compat),
-                    );
-                }
-                for alt in &verdict.alternatives {
-                    if alt.verdict != analysis::Feasibility::Feasible {
-                        continue;
-                    }
-                    all_geometry.insert(
-                        (verdict.route.to_string(), alt.carrier.label().to_string()),
-                        build_geometry(
-                            verdict.route,
-                            &alt.numbers,
-                            alt.carrier == analysis::Carrier::Compat,
-                        ),
-                    );
-                }
-            }
-            let initialized = selinux_fields.as_ref().map(|(_, initialized, _)| *initialized);
-            let input = options::Input {
-                release: release_text,
-                kernel_major: major,
-                phys_load: kernel_phys_load,
-                phys_offset: kernel_phys_offset,
-                phys_source,
-                image_base: Some(base),
-                device: cli.device.as_deref(),
-                verdicts: &route_verdicts,
-                pipeline_facts: &pipeline_facts,
-                pipelines: &pipeline_verdicts,
-                pipeline_order: &pipeline_order,
-                geometry: &all_geometry,
-                initialized,
-                accepted: accepted.as_ref(),
-                kernel: &boot.kernel,
-                rel_symbols: &rel_symbols,
-                facts: &inputs,
-            };
-            let mut superset = options::build(&input).map_err(ExtractError::new)?;
-            if let Some(fragment) = timer_fragment.as_ref() {
-                document::merge(&mut superset.document, fragment);
-            }
-            if facts_only || phys_timer_only {
-                /* No native route exists on this image (or its physical pair
-                 * cannot be resolved): a route superset would advertise
-                 * routes the kernel cannot run. State the loadable
-                 * facts/timer-only document instead. */
-                superset.document = report::conf_document(
-                    &inputs,
-                    cli.device.as_deref(),
-                    true,
-                    timer_fragment.as_ref(),
-                );
-                superset.routes.clear();
-                superset.device_analysis.clear();
-            }
-            superset.timer_analysis = timer_evidence.clone();
-            if let Some(path) = &cli.options_out {
-                let text = serde_json::to_string_pretty(&superset).map_err(|err| {
-                    ExtractError::new(format!("cannot serialize options: {err}"))
-                })?;
-                std::fs::write(path, text + "\n")
-                    .map_err(|err| ExtractError::new(format!("{err}")))?;
-                eprintln!("info: options superset written to {}", path.display());
-            }
-            if let Some(path) = &cli.document_out {
-                let text = serde_json::to_string_pretty(&superset.document).map_err(|err| {
-                    ExtractError::new(format!("cannot serialize profile document: {err}"))
-                })?;
-                std::fs::write(path, text + "\n")
-                    .map_err(|err| ExtractError::new(format!("{err}")))?;
-                eprintln!("info: profile document written to {}", path.display());
-            }
-            superset
-        };
-        if ambiguous && !facts_only && !phys_timer_only {
-            return Ok(PassOutcome::Exit(7));
+        return Ok(PassOutcome::Exit(6));
+    }
+    eprintln!(
+        "info: the native route is patched; emitting ghostlock = null \
+         (devices = null; not runnable natively)"
+    );
+
+    let mut pipeline_verdicts = pipeline::verdicts_with_primitive(
+        &facts.pipeline_facts,
+        &[],
+        facts.primitive_refusal.as_deref(),
+    );
+    if let Some(reason) = facts
+        .timer_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.get("verdict_reason"))
+        .and_then(|value| value.as_str())
+    {
+        pipeline_verdicts.push(pipeline::PipelineOption {
+            pipeline: "timer".to_string(),
+            verdict: "feasible".to_string(),
+            reason: format!("CVE-2026-98260: {reason}"),
+        });
+    }
+    for verdict in &pipeline_verdicts {
+        eprintln!(
+            "info: pipeline {} {}: {}",
+            verdict.pipeline, verdict.verdict, verdict.reason
+        );
+    }
+    let pipeline_order = match select_pipeline_order(cli, &pipeline_verdicts)? {
+        PipelineOrderChoice::Order(order) => order,
+        PipelineOrderChoice::Exit(code) => return Ok(PassOutcome::Exit(code)),
+        PipelineOrderChoice::EmptyAmbiguous => Vec::new(),
+    };
+    if let Some(path) = &cli.feasible_out {
+        write_feasible_out(path, release_text, &[], None)?;
+    }
+
+    let layouts = facts
+        .layouts
+        .as_ref()
+        .ok_or_else(|| ExtractError::new("--format conf requires a kernel release string"))?;
+    let stage1 = facts
+        .selinux_fields
+        .as_ref()
+        .map(|(enforcing, initialized, source)| report::Stage1Conf {
+            selinux_enforcing: *enforcing,
+            selinux_initialized: *initialized,
+            selinux_source: source.clone(),
+            w1_scratch: None,
+        });
+    let inputs = report::ConfInputs {
+        release: release_text,
+        phys: facts.kernel_phys_load,
+        phys_offset: facts.kernel_phys_offset,
+        phys_source: facts.phys_source,
+        image_base: Some(facts.base),
+        symbols: &facts.symbol_offsets,
+        structs: &facts.struct_offsets,
+        pipeline_order: &pipeline_order,
+        kdp: facts.pipeline_facts.kdp,
+        route: None,
+        route_geometry: &[],
+        cred: &facts.cred,
+        extra_offsets: &facts.extra_offsets,
+        layouts: Some(layouts),
+        stage1: stage1.clone(),
+        umh: facts.umh_facts.as_ref(),
+    };
+    let document = report::conf_document(
+        &inputs,
+        cli.device.as_deref(),
+        true,
+        facts.timer_fragment.as_ref(),
+    );
+    let superset = options::Superset {
+        schema_version: options::SCHEMA_VERSION,
+        release: release_text.to_string(),
+        kernel_major: major,
+        image_base: Some(facts.base),
+        routes: Vec::new(),
+        pipeline_facts: facts.pipeline_facts.clone(),
+        pipelines: pipeline_verdicts,
+        pipeline_order: pipeline_order.clone(),
+        document,
+        device_analysis: Vec::new(),
+        timer_analysis: facts.timer_evidence.clone(),
+    };
+    if let Some(path) = &cli.options_out {
+        let text = serde_json::to_string_pretty(&superset)
+            .map_err(|err| ExtractError::new(format!("cannot serialize options: {err}")))?;
+        std::fs::write(path, text + "\n")
+            .map_err(|err| ExtractError::new(format!("{err}")))?;
+        eprintln!("info: options superset written to {}", path.display());
+    }
+    if let Some(path) = &cli.document_out {
+        let text = serde_json::to_string_pretty(&superset.document)
+            .map_err(|err| ExtractError::new(format!("cannot serialize profile document: {err}")))?;
+        std::fs::write(path, text + "\n")
+            .map_err(|err| ExtractError::new(format!("{err}")))?;
+        eprintln!("info: profile document written to {}", path.display());
+    }
+    if interactive_session.is_some() {
+        let soc_family = resolve_soc_family(
+            cli,
+            facts.effective_family,
+            interactive_session.as_deref_mut(),
+        )?;
+        let mut node = report::conf_document(
+            &inputs,
+            cli.device.as_deref(),
+            true,
+            facts.timer_fragment.as_ref(),
+        );
+        if let Some(value) = cli.stride {
+            document::set_stride(&mut node, value);
         }
-        let feasible_routes = option_superset
-            .routes
+        let errors = validate::validate_document(&node, true, soc_family, cli.device.as_deref());
+        if !errors.is_empty() {
+            return Err(ExtractError::new(format!(
+                "generated profile failed validation:\n{}",
+                errors
+                    .iter()
+                    .map(|error| format!("  {error}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )));
+        }
+    }
+    emit_explain(cli, facts, &inputs);
+    let output = report::render_conf_facts_only_with_timer_edit(
+        &inputs,
+        cli.device.as_deref(),
+        facts.timer_fragment.as_ref(),
+        |node| {
+            if let Some(value) = cli.stride {
+                document::set_stride(node, value);
+            }
+        },
+    );
+    emit_output(cli, &output)?;
+    Ok(PassOutcome::Exit(0))
+}
+
+/// Stage 2: choose the profile engine and build its document. A GhostLock-
+/// capable image goes through the native route/anchor/stride engine; a cut
+/// primitive goes straight to the timer-only document.
+fn build_conf_profile(
+    cli: &Cli,
+    facts: &KernelFacts,
+    accepted: &Option<options::Acceptance>,
+    mut interactive_session: Option<&mut interactive::Interactive>,
+) -> Result<PassOutcome> {
+    let release = &facts.release;
+    let base = facts.base;
+    let release_major = facts.release_major;
+    let pending_cmdline_sidecar = &facts.pending_cmdline_sidecar;
+    let release_text = release
+        .as_deref()
+        .ok_or_else(|| ExtractError::new("--format conf requires a kernel release string"))?;
+    let major = release_text
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok());
+    if major != Some(5) && major != Some(6) {
+        return Err(ExtractError::new(format!(
+            "--format conf needs a 5.x/6.x release, got {release_text}"
+        )));
+    }
+    // Candidate output: emit everything the image actually yielded and
+    // leave the rest out. Whether the result is complete enough to run is
+    // decided by the app's pre-execution validation, not here.
+    if cli.no_disasm && cli.route.is_none() {
+        return Err(ExtractError::new(
+            "--no-disasm with --format conf requires --route",
+        ));
+    }
+    /* With `--options-out` an ambiguous pass still has to reach the common
+     * facts so the superset can carry a cuttable profile; it exits 7 after
+     * writing the document instead of returning here. */
+    if facts.cve_fixed {
+        return build_timer_only_profile(
+            cli,
+            facts,
+            release_text,
+            major,
+            interactive_session.as_deref_mut(),
+        );
+    }
+    let boot = &facts.boot;
+    let symbols = &facts.symbols;
+    let btf = &facts.btf;
+    let rel_symbols = &facts.rel_symbols;
+    let sorted_offsets = &facts.sorted_offsets;
+    let symbol_offsets = &facts.symbol_offsets;
+    let struct_offsets = &facts.struct_offsets;
+    let pselect_outcome = &facts.pselect_outcome;
+    let pselect_shift = facts.pselect_shift;
+    let kernel_phys_load = facts.kernel_phys_load;
+    let kernel_phys_offset = facts.kernel_phys_offset;
+    let phys_source = facts.phys_source;
+    let primitive_refusal = &facts.primitive_refusal;
+    let umh_facts = &facts.umh_facts;
+    let pipeline_facts = &facts.pipeline_facts;
+    let timer_fragment = &facts.timer_fragment;
+    let timer_evidence = &facts.timer_evidence;
+    let effective_family = facts.effective_family;
+    let cred = facts.cred.as_slice();
+    let extra_offsets = &facts.extra_offsets;
+    let selinux_fields = &facts.selinux_fields;
+    let layouts = facts
+        .layouts
+        .as_ref()
+        .ok_or_else(|| ExtractError::new("--format conf requires a kernel release string"))?;
+
+    let route_verdicts = analysis::route_verdicts(
+        &boot.kernel,
+        rel_symbols,
+        sorted_offsets,
+        btf.as_ref(),
+        pselect_outcome,
+        !cli.no_disasm,
+        release.as_deref(),
+    );
+    for verdict in &route_verdicts {
+        eprintln!(
+            "info: route {} {}: {}",
+            verdict.route,
+            verdict.verdict.label(),
+            verdict.reason
+        );
+    }
+    let pipeline_verdicts = pipeline::verdicts_with_primitive(
+        pipeline_facts,
+        &route_verdicts,
+        primitive_refusal.as_deref(),
+    );
+    for verdict in &pipeline_verdicts {
+        eprintln!(
+            "info: pipeline {} {}: {}",
+            verdict.pipeline, verdict.verdict, verdict.reason
+        );
+    }
+    let mut ambiguous = false;
+    /* True when the conf superset pass leaves the route choice deferred to
+     * the app: the route-less render already carries every feasible route
+     * and the anchor, so the no-route warnings below would be false. */
+    let mut route_deferred = false;
+    let route = if let Some(forced) = cli.route.as_deref() {
+        match route_verdicts
             .iter()
-            .filter(|route| route.verdict == "feasible")
-            .count();
-        if soc_family == "qcom" && !facts_only && !phys_timer_only {
-            if let Some(session) = interactive_session.as_deref_mut() {
+            .find(|verdict| verdict.route == forced)
+        {
+            Some(verdict) if verdict.verdict == analysis::Feasibility::Infeasible => {
+                eprintln!(
+                    "error: forced route {forced} is infeasible on this kernel: {}",
+                    verdict.reason
+                );
+                return Ok(PassOutcome::Exit(3));
+            }
+            Some(verdict) => {
+                if verdict.verdict == analysis::Feasibility::Unknown {
+                    eprintln!(
+                        "warning: forced route {forced} is unverified (unknown): {}",
+                        verdict.reason
+                    );
+                }
+                Some(forced.to_string())
+            }
+            None => {
+                eprintln!("error: unknown route {forced}");
+                return Ok(PassOutcome::Exit(3));
+            }
+        }
+    } else {
+        /* The zero-feasible fallback: the image's own do_futex frame rule
+         * first, then the path probes. Neither reads a version family. */
+        let fallback = {
+            let hint = if !cli.no_disasm {
+                family::route_hint(&boot.kernel, &rel_symbols, &sorted_offsets)
+            } else {
+                None
+            };
+            hint.or_else(|| {
+                let paths = analysis::probe_paths(
+                    &symbols,
+                    &boot.kernel,
+                    &rel_symbols,
+                    &sorted_offsets,
+                );
+                let (suggested, _, reasons) = analysis::suggest_route(&paths);
+                suggested.map(|route| (route, reasons.first().cloned().unwrap_or_default()))
+            })
+        };
+        match analysis::select_route(&route_verdicts, fallback) {
+            analysis::RouteSelection::Chosen {
+                route,
+                basis,
+                reason,
+            } => {
+                eprintln!("info: route {route} selected ({basis:?}): {reason}");
+                Some(route.to_string())
+            }
+            analysis::RouteSelection::Ambiguous { routes } => {
+                if let Some(path) = &cli.feasible_out {
+                    write_feasible_out(path, release_text, &route_verdicts, None)?;
+                }
+                if cli.format == "conf" {
+                    /* The storage/export form is the superset: every
+                     * feasible route is written and the app's route picker
+                     * resolves the choice at run time. */
+                    eprintln!(
+                        "info: more than one feasible route ({}); writing the superset",
+                        routes.join(", ")
+                    );
+                    route_deferred = true;
+                    None
+                } else {
+                    eprintln!(
+                        "error: more than one feasible route ({}); pass --route",
+                        routes.join(", ")
+                    );
+                    return Ok(PassOutcome::Exit(7));
+                }
+            }
+            analysis::RouteSelection::None { reason } => {
+                eprintln!("warning: {reason}");
+                None
+            }
+        }
+    };
+    let pipeline_order = match select_pipeline_order(cli, &pipeline_verdicts)? {
+        PipelineOrderChoice::Order(order) => order,
+        PipelineOrderChoice::Exit(code) => return Ok(PassOutcome::Exit(code)),
+        PipelineOrderChoice::EmptyAmbiguous => {
+            ambiguous = true;
+            Vec::new()
+        }
+    };
+    if let Some(path) = &cli.feasible_out {
+        write_feasible_out(path, release_text, &route_verdicts, route.as_deref())?;
+    }
+    // select_stack is the only route that needs the derived pselect layout;
+    // the 5.10 path already refused a forced Infeasible route, so this is
+    // the pre-5.10 (family) path.
+    if release_major != Some(5)
+        && route
+            .as_deref()
+            .is_some_and(analysis::route_depends_on_pselect_layout)
+    {
+        if let analysis::PselectOutcome::Infeasible { message, .. } = &pselect_outcome {
+            eprintln!("error: pselect route not feasible on this kernel: {message}");
+            return Ok(PassOutcome::Exit(3));
+        }
+    }
+    /* The compat select variant has no 64-bit `waiter_shift`; it is placed
+     * from the compat strip home. Keying the geometry on the verdict's own
+     * marker keeps the render and the superset consistent. */
+    let compat_geometry_for =
+        |verdict: &analysis::RouteVerdict| -> Option<Vec<(&'static str, i64)>> {
+            if !verdict.is_compat_carrier() {
+                return None;
+            }
+            let home = *verdict.numbers.get("waiter_home")?;
+            let dst = *verdict.numbers.get("select_dst_depth")?;
+            let abi = *verdict.numbers.get("compat_futex_abi")?;
+            Some(report::conf_compat_route_geometry(home, dst, abi))
+        };
+    let chosen_compat = route
+        .as_deref()
+        .and_then(|name| route_verdicts.iter().find(|verdict| verdict.route == name))
+        .and_then(compat_geometry_for);
+    let compat_select = chosen_compat.is_some();
+    /* The compat multicast variant has no 64-bit `waiter_off`/`buffer_size`;
+     * it is placed from the compat copy's own offset and ABI. Keying on
+     * the verdict's marker keeps the render and the superset consistent. */
+    let chosen_compat_multicast = route
+        .as_deref()
+        .and_then(|name| route_verdicts.iter().find(|verdict| verdict.route == name))
+        .filter(|verdict| verdict.is_compat_multicast())
+        .map(|verdict| {
+            report::conf_compat_multicast_route_geometry(&verdict.numbers, &struct_offsets)
+        });
+    let route_shift = if compat_select {
+        None
+    } else if route.as_deref() == Some("select_stack") {
+        pselect_shift.or_else(|| {
+            if release_major == Some(5) {
+                eprintln!(
+                    "warning: select_stack has no derived geometry; emitting the \
+                     family waiter_shift={} as a labelled heuristic",
+                    family::SELECT_WAITER_SHIFT
+                );
+                Some(family::SELECT_WAITER_SHIFT)
+            } else {
+                None
+            }
+        })
+    } else {
+        pselect_shift
+    };
+    let sigreturn_offsets = route_verdicts
+        .iter()
+        .find(|verdict| {
+            verdict.route == "sigreturn" && verdict.verdict == analysis::Feasibility::Feasible
+        })
+        .and_then(|verdict| {
+            Some((
+                *verdict.numbers.get("off_sve")?,
+                *verdict.numbers.get("off_plain")?,
+            ))
+        });
+    if route.as_deref() == Some("sigreturn") && sigreturn_offsets.is_none() {
+        eprintln!(
+            "warning: sigreturn geometry has no image derivation; using the 5.10 \
+             patch-range constants as a heuristic"
+        );
+    }
+    /* The multicast block has no release-keyed branch: it is built from the
+     * route verdict's own numbers (the setsockopt copy window and the strip
+     * home this image's code produced). A route without a feasible verdict
+     * has no image derivation -- its block is omitted and the built-in
+     * profile supplies it, never a family constant. */
+    let multicast_numbers = route
+        .as_deref()
+        .filter(|name| *name == "multicast_waiter")
+        .and_then(|name| {
+            route_verdicts.iter().find(|verdict| {
+                verdict.route == name && verdict.verdict == analysis::Feasibility::Feasible
+            })
+        })
+        .map(|verdict| &verdict.numbers);
+    /* The waiter shape is a per-image fact; the render and the superset
+     * both take it from the same layout derivation. */
+    let mut geometry = if let Some(compat) = chosen_compat.clone() {
+        compat
+    } else if let Some(compat) = chosen_compat_multicast.clone() {
+        compat
+    } else if let Some(numbers) = multicast_numbers {
+        report::conf_multicast_route_geometry(numbers, &struct_offsets)
+    } else if let Some(route) = route.as_deref() {
+        report::conf_route_geometry_with_sigreturn(
+            route,
+            release_text,
+            route_shift,
+            sigreturn_offsets,
+            layouts.waiter_compact.value,
+        )
+    } else {
+        Vec::new()
+    };
+    // On-device derivation: the fake rt_mutex lives in a zeroed .bss
+    // region; the anchor triple is per image (offset, safe length, slot
+    // pitch). The pitch is the family's sizeof(rt_mutex): the anchor scan
+    // does not derive it (docs/analysis/anchor-derivation-plan.md).
+    let mut policy_scratch: Option<anchor::W1Scratch> = None;
+    if cli.anchor {
+        match (cli.anchor_image, cli.anchor_bytes, cli.anchor_stride) {
+            (Some(image), Some(bytes), Some(stride)) => {
+                if stride == 0 || bytes < stride {
+                    eprintln!(
+                        "warning: lock anchor +0x{image:x}: 0x{bytes:x} bytes cannot \
+                         hold one {stride}-byte slot; the triple is omitted"
+                    );
+                } else {
+                    eprintln!(
+                        "warning: operator-supplied lock anchor +0x{image:x}, \
+                         0x{bytes:x} bytes, stride {stride} -- NOT derived; the \
+                         anchor gate for {release_text} stays closed until a device \
+                         gate records a pass"
+                    );
+                    geometry.push(("lock_anchor_image", image as i64));
+                    geometry.push(("lock_anchor_bytes", bytes as i64));
+                    geometry.push(("lock_anchor_stride", stride as i64));
+                }
+            }
+            (None, None, None) => {
+                match route.as_deref() {
+                    Some(route)
+                        if route == "select_stack"
+                            || route == "sigreturn"
+                            || route == "multicast_waiter" =>
+                    {
+                        /* The policy chain (options::auto_plan): the
+                         * first unconditioned region with a slot, then an
+                         * unconditioned second region. The superset and
+                         * the CLI must not disagree. */
+                        let initialized = selinux_fields
+                            .as_ref()
+                            .map(|(_, initialized, _)| *initialized);
+                        let candidates = options::scan_candidates(&options::CandidateInput {
+                            kernel: &boot.kernel,
+                            rel_symbols: &rel_symbols,
+                            phys_load: kernel_phys_load,
+                            phys_offset: kernel_phys_offset,
+                            initialized,
+                        });
+                        let plan = options::select_plan(
+                            &options::plans_for(route, &candidates),
+                            accepted.as_ref(),
+                        )
+                        .clone();
+                        match plan.anchor {
+                            Some(anchor) => {
+                                let name = candidates
+                                    .iter()
+                                    .find(|candidate| {
+                                        candidate.anchor.as_ref().map(|a| a.image)
+                                            == Some(anchor.image)
+                                    })
+                                    .map(|candidate| {
+                                        /* The log states the scan result in
+                                         * plain words; the raw verdict token
+                                         * (`needs-review`) stays in the
+                                         * options superset only. */
+                                        let verdict = match candidate.verdict.as_str() {
+                                            "needs-review" => "live-read region, accepted",
+                                            other => other,
+                                        };
+                                        format!(
+                                            "{} ({}{})",
+                                            candidate.name,
+                                            verdict,
+                                            if candidate.conditioned {
+                                                ", conditioned"
+                                            } else {
+                                                ""
+                                            }
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "region".to_string());
+                                eprintln!(
+                                    "info: auto plan anchor {name} +0x{:x}, 0x{:x} bytes, \
+                                     stride {}, page_free={} ({})",
+                                    anchor.image,
+                                    anchor.bytes,
+                                    anchor.stride,
+                                    plan.page_free,
+                                    plan.reason
+                                );
+                                geometry.push(("lock_anchor_image", anchor.image as i64));
+                                geometry.push(("lock_anchor_bytes", anchor.bytes as i64));
+                                geometry.push(("lock_anchor_stride", anchor.stride as i64));
+                                policy_scratch =
+                                    plan.scratch.as_ref().map(|placement| anchor::W1Scratch {
+                                        image: placement.image,
+                                        window: placement.window,
+                                        reserved_first: placement.reserved_first.unwrap_or(0),
+                                        reserved_last: placement.reserved_last.unwrap_or(0),
+                                        inside_anchor: placement.reserved_first.is_some(),
+                                        source: anchor::ScratchSource::Policy,
+                                    });
+                                if let Some(scratch) = policy_scratch {
+                                    eprintln!(
+                                        "info: auto plan scratch +0x{:x} ({}; {})",
+                                        scratch.image,
+                                        if scratch.inside_anchor {
+                                            "in-anchor"
+                                        } else {
+                                            "second region"
+                                        },
+                                        if scratch.inside_anchor {
+                                            format!(
+                                                "reserves anchor slots {}..{}",
+                                                scratch.reserved_first, scratch.reserved_last
+                                            )
+                                        } else {
+                                            "no slot reservation".to_string()
+                                        }
+                                    );
+                                }
+                            }
+                            None => eprintln!(
+                                "warning: --anchor found no unconditional anchor region; \
+                                 the profile falls back to the reclaimed page -- pass \
+                                 --anchor-image/--anchor-bytes/--anchor-stride for a known \
+                                 region"
+                            ),
+                        }
+                    }
+                    Some(route) => eprintln!(
+                        "info: route {route} uses no lock anchor; no anchor emitted"
+                    ),
+                    None if route_deferred => {}
+                    None => {
+                        eprintln!("warning: --anchor: no route selected; nothing emitted")
+                    }
+                }
+            }
+            _ => eprintln!(
+                "warning: --anchor-image/--anchor-bytes/--anchor-stride must be given \
+                 together; the anchor triple is omitted"
+            ),
+        }
+    }
+    match route.as_deref() {
+        Some(route) if geometry.is_empty() => eprintln!(
+            "warning: no image-derived geometry for route {route}; writing an unverified \
+             candidate route branch"
+        ),
+        Some(_) => {}
+        None if route_deferred => {}
+        None => eprintln!(
+            "warning: no route could be inferred; writing release/common fields only \
+             (pass --route to select one)"
+        ),
+    }
+    if route.as_deref() == Some("multicast_waiter")
+        && !geometry.iter().any(|(key, _)| *key == "task_offset")
+    {
+        eprintln!(
+            "warning: rt_mutex_waiter task/lock offsets are missing from BTF; the multicast \
+             geometry is partial"
+        );
+    }
+    eprintln!(
+        "info: {release_text} profile is an unverified candidate; the app validates fields \
+         before any execution"
+    );
+    let w1_scratch = (|| {
+        if !cli.anchor {
+            if cli.w1_scratch_image.is_some() || cli.w1_scratch_symbol.is_some() {
+                eprintln!(
+                    "warning: --w1-scratch-image/--w1-scratch-symbol require \
+                     --anchor (the effective page-free flag needs the route's \
+                     anchor); the W1 scratch block is omitted"
+                );
+            }
+            return None;
+        }
+        let field = |name: &str| {
+            geometry
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value as u64)
+        };
+        let anchor_image = field("lock_anchor_image")?;
+        let anchor_bytes = field("lock_anchor_bytes")?;
+        let stride = field("lock_anchor_stride")?;
+        let initialized = selinux_fields.as_ref()?.1;
+        let load = kernel_phys_load?;
+        let offset = kernel_phys_offset.unwrap_or(0x8000_0000);
+        let delta = load.checked_sub(offset)?;
+        if delta & 0xffff != 0 {
+            eprintln!(
+                "warning: physical delta 0x{delta:x} is not 64 KiB-aligned; the \
+                 W1 scratch block is omitted"
+            );
+            return None;
+        }
+        match (cli.w1_scratch_image, cli.w1_scratch_symbol.as_deref()) {
+            (Some(_), Some(_)) => {
+                eprintln!(
+                    "warning: --w1-scratch-image and --w1-scratch-symbol are \
+                     mutually exclusive; the W1 scratch block is omitted"
+                );
+                None
+            }
+            (Some(image), None) => anchor::pick_w1_scratch_at(
+                image,
+                anchor_image,
+                anchor_bytes,
+                stride,
+                delta,
+                initialized,
+            ),
+            (None, Some(symbol)) => {
+                let Some(offset) = rel_symbols
+                    .get(symbol)
+                    .and_then(|offsets| offsets.iter().next().copied())
+                else {
+                    eprintln!(
+                        "warning: --w1-scratch-symbol {symbol}: not in kallsyms; \
+                         the W1 scratch block is omitted"
+                    );
+                    return None;
+                };
+                let Some(next) = sorted_offsets.iter().copied().find(|off| *off > offset)
+                else {
+                    eprintln!(
+                        "warning: --w1-scratch-symbol {symbol}: no following symbol \
+                         bounds the region; the W1 scratch block is omitted"
+                    );
+                    return None;
+                };
+                let scratch = anchor::pick_w1_scratch_in_symbol(
+                    offset,
+                    next - offset,
+                    &boot.kernel,
+                    delta,
+                    initialized,
+                );
+                if scratch.is_none() {
+                    eprintln!(
+                        "warning: --w1-scratch-symbol {symbol}: no admissible window \
+                         in 0x{:x} bytes; the W1 scratch block is omitted",
+                        next - offset
+                    );
+                }
+                scratch
+            }
+            (None, None) => policy_scratch.or_else(|| {
+                anchor::pick_w1_scratch(anchor_image, anchor_bytes, stride, delta, initialized)
+            }),
+        }
+    })();
+    let stage1 = selinux_fields
+        .as_ref()
+        .map(|(enforcing, initialized, source)| report::Stage1Conf {
+            selinux_enforcing: *enforcing,
+            selinux_initialized: *initialized,
+            selinux_source: source.clone(),
+            w1_scratch,
+        });
+    let inputs = report::ConfInputs {
+        release: release_text,
+        phys: kernel_phys_load,
+        /* DRAM base: from the vendor_boot/dtbo DTB /memory node, or left
+         * null so the native's compiled default applies. */
+        phys_offset: kernel_phys_offset,
+        phys_source,
+        image_base: Some(base),
+        symbols: symbol_offsets,
+        structs: struct_offsets,
+        pipeline_order: &pipeline_order,
+        kdp: pipeline_facts.kdp,
+        route: route.as_deref(),
+        route_geometry: &geometry,
+        cred,
+        extra_offsets,
+        layouts: Some(layouts),
+        stage1: stage1.clone(),
+        umh: umh_facts.as_ref(),
+    };
+    /* Fail closed on non-Qualcomm platforms: a GhostLock document must
+     * carry both physical fields there (only Qualcomm has compiled
+     * defaults). A derived timer block becomes the loadable timer-only
+     * document; without one no profile is written. */
+    let soc_family: &'static str =
+        resolve_soc_family(cli, effective_family, interactive_session.as_deref_mut())?;
+    let needs_phys = pipeline_order
+            .iter()
+            .any(|pipeline| pipeline == "ghostlock" || pipeline == "dirtyfrag");
+    let pair_complete = kernel_phys_load.is_some() && kernel_phys_offset.is_some();
+    let phys_blocked = needs_phys && soc_family != "qcom" && !pair_complete;
+    let phys_timer_only = phys_blocked && timer_fragment.is_some();
+    if phys_blocked {
+        eprintln!("info: phys_required=1");
+        eprintln!(
+            "warning: physical layout incomplete on {soc_family}: \
+             kernel_phys_load and kernel_phys_offset are both required \
+             (no compiled default on this platform)"
+        );
+        if soc_family == "mtk" {
+            eprintln!("info: sidecar_required=vendor_boot,dtbo");
+        }
+        if let Some(session) = interactive_session.as_deref_mut() {
+            if !ambiguous {
+                let mut required_tokens: Vec<&'static str> = Vec::new();
+                if let Some(tokens) = pending_cmdline_sidecar.as_deref() {
+                    for token in tokens {
+                        if (*token == "vendor_boot" || *token == "dtbo")
+                            && !required_tokens.contains(token)
+                        {
+                            required_tokens.push(*token);
+                        }
+                    }
+                }
+                if phys_blocked && soc_family == "mtk" {
+                    for token in ["vendor_boot", "dtbo"] {
+                        if !required_tokens.contains(&token) {
+                            required_tokens.push(token);
+                        }
+                    }
+                }
                 while let Some(slot) =
-                    interactive::next_qualcomm_calibration(phys_source, &session.offered)
+                    interactive::next_required_image(&required_tokens, &session.offered)
                 {
                     session.mark_offered(slot);
+                    let timer_open = timer_fragment.is_some();
+                    let (reason, skip_outcome, skip_message): (
+                        &'static str,
+                        &'static str,
+                        &'static str,
+                    ) = if phys_blocked {
+                        (
+                            "phys_pair",
+                            if timer_open { "timer_only" } else { "no_profile" },
+                            if timer_open {
+                                "the physical layout is incomplete, so only the 98260 \
+                                 timer route can be generated"
+                            } else {
+                                "the physical layout is incomplete, so no profile can be \
+                                 generated"
+                            },
+                        )
+                    } else {
+                        (
+                            "cmdline",
+                            "timer_omitted",
+                            "the boot command line is unknown, so the 98260 timer layout \
+                             cannot be derived",
+                        )
+                    };
                     let question = interactive::Question::Sidecar {
                         image: slot.id(),
-                        role: "recommended",
-                        reason: "calibration",
-                        skip_outcome: "default_phys",
+                        role: "required",
+                        reason,
+                        skip_outcome,
                     };
                     match session.ask(&question)? {
                         interactive::Answer::Skip => {
                             eprintln!(
-                                "warning: skipped {}; the compiled default physical addresses \
-                                 remain in use",
+                                "warning: skipped required {}; {skip_message}",
                                 slot.file_name()
                             );
                         }
@@ -2673,286 +2863,409 @@ fn run_pass(
                 }
             }
         }
-        let mut anchor_edit = interactive::AnchorEdit::Keep;
-        let mut stride_value: Option<u64> = cli.stride;
-        if !facts_only && !phys_timer_only {
-            if let Some(session) = interactive_session.as_deref_mut() {
-                let anchor_plans = option_superset
-                    .routes
-                    .iter()
-                    .find(|route| route.verdict == "feasible" && route.anchor_capable)
-                    .and_then(|route| {
-                        option_superset.device_analysis.first().and_then(|derivation| {
-                            derivation
-                                .plans
-                                .iter()
-                                .find(|plans| plans.route == route.route)
-                        })
-                    });
-                if let Some(plans) = anchor_plans {
-                    match interactive::plan_decision(plans, &session.manufacturer) {
-                        interactive::PlanDecision::Auto { option } => {
-                            eprintln!("info: option: {} (auto)", option.label);
-                        }
-                        interactive::PlanDecision::Offer {
-                            options: choices,
+        if timer_fragment.is_none() {
+            eprintln!(
+                "error: refusing to write a GhostLock profile without the \
+                 physical pair; attach the missing sidecar image(s)"
+            );
+            return Ok(PassOutcome::Exit(8));
+        }
+        eprintln!(
+            "info: physical pair incomplete; emitting the 98260 timer-only document"
+        );
+    }
+    /* The option superset, built once the common profile facts exist: it
+     * feeds the conf superset (the app's route picker) and, with
+     * --options-out, the store document. A route ambiguity no longer stops
+     * the pass; a pipeline-empty pass still exits 7 below. */
+    let option_superset = {
+        let mut all_geometry: BTreeMap<(String, String), BTreeMap<String, i64>> =
+            BTreeMap::new();
+        let build_geometry = |route: &str,
+                              numbers: &BTreeMap<String, i64>,
+                              compat: bool|
+         -> BTreeMap<String, i64> {
+            let shift = if route == "select_stack" && !compat {
+                pselect_shift.or_else(|| {
+                    // The family shift belongs to the 64-bit branch only.
+                    (release_major == Some(5)).then_some(family::SELECT_WAITER_SHIFT)
+                })
+            } else {
+                pselect_shift
+            };
+            if route == "multicast_waiter" && compat {
+                report::conf_compat_multicast_route_geometry(numbers, &struct_offsets)
+            } else if route == "multicast_waiter" {
+                report::conf_multicast_route_geometry(numbers, &struct_offsets)
+            } else if route == "select_stack" && compat {
+                let home = *numbers.get("waiter_home").unwrap_or(&0);
+                let dst = *numbers.get("select_dst_depth").unwrap_or(&0);
+                let abi = *numbers.get("compat_futex_abi").unwrap_or(&0);
+                report::conf_compat_route_geometry(home, dst, abi)
+            } else {
+                report::conf_route_geometry_with_sigreturn(
+                    route,
+                    release_text,
+                    shift,
+                    sigreturn_offsets,
+                    layouts.waiter_compact.value,
+                )
+            }
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect()
+        };
+        for verdict in &route_verdicts {
+            if verdict.verdict == analysis::Feasibility::Feasible {
+                let compat = verdict.is_compat_carrier() || verdict.is_compat_multicast();
+                let carrier = if compat { "compat" } else { "native" };
+                all_geometry.insert(
+                    (verdict.route.to_string(), carrier.to_string()),
+                    build_geometry(verdict.route, &verdict.numbers, compat),
+                );
+            }
+            for alt in &verdict.alternatives {
+                if alt.verdict != analysis::Feasibility::Feasible {
+                    continue;
+                }
+                all_geometry.insert(
+                    (verdict.route.to_string(), alt.carrier.label().to_string()),
+                    build_geometry(
+                        verdict.route,
+                        &alt.numbers,
+                        alt.carrier == analysis::Carrier::Compat,
+                    ),
+                );
+            }
+        }
+        let initialized = selinux_fields.as_ref().map(|(_, initialized, _)| *initialized);
+        let input = options::Input {
+            release: release_text,
+            kernel_major: major,
+            phys_load: kernel_phys_load,
+            phys_offset: kernel_phys_offset,
+            phys_source,
+            image_base: Some(base),
+            device: cli.device.as_deref(),
+            verdicts: &route_verdicts,
+            pipeline_facts,
+            pipelines: &pipeline_verdicts,
+            pipeline_order: &pipeline_order,
+            geometry: &all_geometry,
+            initialized,
+            accepted: accepted.as_ref(),
+            kernel: &boot.kernel,
+            rel_symbols: &rel_symbols,
+            facts: &inputs,
+        };
+        let mut superset = options::build(&input).map_err(ExtractError::new)?;
+        if let Some(fragment) = timer_fragment.as_ref() {
+            document::merge(&mut superset.document, fragment);
+        }
+        if phys_timer_only {
+            /* No native route exists on this image (or its physical pair
+             * cannot be resolved): a route superset would advertise
+             * routes the kernel cannot run. State the loadable
+             * facts/timer-only document instead. */
+            superset.document = report::conf_document(
+                &inputs,
+                cli.device.as_deref(),
+                true,
+                timer_fragment.as_ref(),
+            );
+            superset.routes.clear();
+            superset.device_analysis.clear();
+        }
+        superset.timer_analysis = (*timer_evidence).clone();
+        if let Some(path) = &cli.options_out {
+            let text = serde_json::to_string_pretty(&superset).map_err(|err| {
+                ExtractError::new(format!("cannot serialize options: {err}"))
+            })?;
+            std::fs::write(path, text + "\n")
+                .map_err(|err| ExtractError::new(format!("{err}")))?;
+            eprintln!("info: options superset written to {}", path.display());
+        }
+        if let Some(path) = &cli.document_out {
+            let text = serde_json::to_string_pretty(&superset.document).map_err(|err| {
+                ExtractError::new(format!("cannot serialize profile document: {err}"))
+            })?;
+            std::fs::write(path, text + "\n")
+                .map_err(|err| ExtractError::new(format!("{err}")))?;
+            eprintln!("info: profile document written to {}", path.display());
+        }
+        superset
+    };
+    if ambiguous && !phys_timer_only {
+        return Ok(PassOutcome::Exit(7));
+    }
+    let feasible_routes = option_superset
+        .routes
+        .iter()
+        .filter(|route| route.verdict == "feasible")
+        .count();
+    if soc_family == "qcom" && !phys_timer_only {
+        if let Some(session) = interactive_session.as_deref_mut() {
+            while let Some(slot) =
+                interactive::next_qualcomm_calibration(phys_source, &session.offered)
+            {
+                session.mark_offered(slot);
+                let question = interactive::Question::Sidecar {
+                    image: slot.id(),
+                    role: "recommended",
+                    reason: "calibration",
+                    skip_outcome: "default_phys",
+                };
+                match session.ask(&question)? {
+                    interactive::Answer::Skip => {
+                        eprintln!(
+                            "warning: skipped {}; the compiled default physical addresses \
+                             remain in use",
+                            slot.file_name()
+                        );
+                    }
+                    interactive::Answer::Attach(path) => {
+                        return Ok(PassOutcome::Restart { slot, path });
+                    }
+                    other => {
+                        return Err(ExtractError::new(format!(
+                            "unexpected answer for {}: {other:?}",
+                            slot.file_name()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let mut anchor_edit = interactive::AnchorEdit::Keep;
+    let mut stride_value: Option<u64> = cli.stride;
+    if !phys_timer_only {
+        if let Some(session) = interactive_session.as_deref_mut() {
+            let anchor_plans = option_superset
+                .routes
+                .iter()
+                .find(|route| route.verdict == "feasible" && route.anchor_capable)
+                .and_then(|route| {
+                    option_superset.device_analysis.first().and_then(|derivation| {
+                        derivation
+                            .plans
+                            .iter()
+                            .find(|plans| plans.route == route.route)
+                    })
+                });
+            if let Some(plans) = anchor_plans {
+                match interactive::plan_decision(plans, &session.manufacturer) {
+                    interactive::PlanDecision::Auto { option } => {
+                        eprintln!("info: option: {} (auto)", option.label);
+                    }
+                    interactive::PlanDecision::Offer {
+                        options: choices,
+                        page_offered,
+                    } => {
+                        let question = interactive::Question::LockPlan {
                             page_offered,
-                        } => {
-                            let question = interactive::Question::LockPlan {
-                                page_offered,
-                                options: choices.clone(),
-                            };
-                            match session.ask(&question)? {
-                                interactive::Answer::Pick(choice) if choice == "page" => {
-                                    let has_anchor =
-                                        document::anchor_image(&option_superset.document).is_some();
-                                    if has_anchor && plans.anchor_only.is_some() {
-                                        let question = lock_source_question(plans, &session.manufacturer);
-                                        match session.ask(&question)? {
-                                            interactive::Answer::Pick(choice)
-                                                if choice == "anchor" =>
-                                            {
-                                                eprintln!("info: lock source: anchor");
-                                            }
-                                            interactive::Answer::Pick(choice)
-                                                if choice == "page" =>
-                                            {
-                                                eprintln!(
-                                                    "info: lock source: page (lock anchor removed)"
-                                                );
-                                                anchor_edit = interactive::AnchorEdit::Strip;
-                                            }
-                                            other => {
-                                                return Err(ExtractError::new(format!(
-                                                    "unexpected lock source answer: {other:?}"
-                                                )));
-                                            }
+                            options: choices.clone(),
+                        };
+                        match session.ask(&question)? {
+                            interactive::Answer::Pick(choice) if choice == "page" => {
+                                let has_anchor =
+                                    document::anchor_image(&option_superset.document).is_some();
+                                if has_anchor && plans.anchor_only.is_some() {
+                                    let question = lock_source_question(plans, &session.manufacturer);
+                                    match session.ask(&question)? {
+                                        interactive::Answer::Pick(choice)
+                                            if choice == "anchor" =>
+                                        {
+                                            eprintln!("info: lock source: anchor");
                                         }
-                                    } else {
-                                        eprintln!("info: option: page (no page-free)");
+                                        interactive::Answer::Pick(choice)
+                                            if choice == "page" =>
+                                        {
+                                            eprintln!(
+                                                "info: lock source: page (lock anchor removed)"
+                                            );
+                                            anchor_edit = interactive::AnchorEdit::Strip;
+                                        }
+                                        other => {
+                                            return Err(ExtractError::new(format!(
+                                                "unexpected lock source answer: {other:?}"
+                                            )));
+                                        }
                                     }
+                                } else {
+                                    eprintln!("info: option: page (no page-free)");
                                 }
-                                interactive::Answer::Pick(choice) => {
-                                    let Some(option) = choices.iter().find(|item| item.id == choice)
-                                    else {
-                                        return Err(ExtractError::new(format!(
-                                            "unknown lock plan choice: {choice}"
-                                        )));
-                                    };
-                                    let Some(anchor) = option.anchor.as_ref() else {
-                                        return Err(ExtractError::new(
-                                            "chosen lock plan has no anchor",
-                                        ));
-                                    };
+                            }
+                            interactive::Answer::Pick(choice) => {
+                                let Some(option) = choices.iter().find(|item| item.id == choice)
+                                else {
+                                    return Err(ExtractError::new(format!(
+                                        "unknown lock plan choice: {choice}"
+                                    )));
+                                };
+                                let Some(anchor) = option.anchor.as_ref() else {
+                                    return Err(ExtractError::new(
+                                        "chosen lock plan has no anchor",
+                                    ));
+                                };
+                                eprintln!(
+                                    "info: option: {}{}",
+                                    option.label,
+                                    if option.conditioned { " (needs review)" } else { "" }
+                                );
+                                anchor_edit = interactive::AnchorEdit::Set {
+                                    image: anchor.image,
+                                    bytes: anchor.bytes,
+                                    stride: anchor.stride,
+                                    scratch: option.scratch,
+                                };
+                            }
+                            other => {
+                                return Err(ExtractError::new(format!(
+                                    "unexpected lock plan answer: {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                    interactive::PlanDecision::NoPageFree => {
+                        let has_anchor =
+                            document::anchor_image(&option_superset.document).is_some();
+                        if has_anchor {
+                            let question = lock_source_question(plans, &session.manufacturer);
+                            match session.ask(&question)? {
+                                interactive::Answer::Pick(choice) if choice == "anchor" => {
+                                    eprintln!("info: lock source: anchor");
+                                }
+                                interactive::Answer::Pick(choice) if choice == "page" => {
                                     eprintln!(
-                                        "info: option: {}{}",
-                                        option.label,
-                                        if option.conditioned { " (needs review)" } else { "" }
+                                        "info: lock source: page (lock anchor removed)"
                                     );
-                                    anchor_edit = interactive::AnchorEdit::Set {
-                                        image: anchor.image,
-                                        bytes: anchor.bytes,
-                                        stride: anchor.stride,
-                                        scratch: option.scratch,
-                                    };
+                                    anchor_edit = interactive::AnchorEdit::Strip;
                                 }
                                 other => {
                                     return Err(ExtractError::new(format!(
-                                        "unexpected lock plan answer: {other:?}"
+                                        "unexpected lock source answer: {other:?}"
                                     )));
                                 }
                             }
                         }
-                        interactive::PlanDecision::NoPageFree => {
-                            let has_anchor =
-                                document::anchor_image(&option_superset.document).is_some();
-                            if has_anchor {
-                                let question = lock_source_question(plans, &session.manufacturer);
-                                match session.ask(&question)? {
-                                    interactive::Answer::Pick(choice) if choice == "anchor" => {
-                                        eprintln!("info: lock source: anchor");
-                                    }
-                                    interactive::Answer::Pick(choice) if choice == "page" => {
-                                        eprintln!(
-                                            "info: lock source: page (lock anchor removed)"
-                                        );
-                                        anchor_edit = interactive::AnchorEdit::Strip;
-                                    }
-                                    other => {
-                                        return Err(ExtractError::new(format!(
-                                            "unexpected lock source answer: {other:?}"
-                                        )));
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
-                if stride_value.is_none() && !session.stride_decided {
-                    let pre_stride_node = generated_document_node(
-                        &option_superset,
-                        &inputs,
-                        cli,
-                        facts_only,
-                        phys_timer_only,
-                        timer_fragment.as_ref(),
-                        &anchor_edit,
-                        feasible_routes,
+            }
+            if stride_value.is_none() && !session.stride_decided {
+                let pre_stride_node = generated_document_node(
+                    &option_superset,
+                    &inputs,
+                    cli,
+                    phys_timer_only,
+                    timer_fragment.as_ref(),
+                    &anchor_edit,
+                    feasible_routes,
+                );
+                /* Only the running kernel's slabinfo describes this image:
+                 * a host's /proc/slabinfo is never a source for another
+                 * kernel's probe. */
+                let same_kernel =
+                    running_kernel_release().as_deref() == Some(release_text);
+                let root_measured = if same_kernel && !cli.no_root_probe {
+                    probe::read_root_measured_stride()
+                } else {
+                    None
+                };
+                if let Some(value) = root_measured {
+                    eprintln!(
+                        "info: stride: root-measured mm_struct stride = {value} bytes \
+                         (/proc/slabinfo)"
                     );
-                    /* Only the running kernel's slabinfo describes this image:
-                     * a host's /proc/slabinfo is never a source for another
-                     * kernel's probe. */
-                    let same_kernel =
-                        running_kernel_release().as_deref() == Some(release_text);
-                    let root_measured = if same_kernel && !cli.no_root_probe {
-                        probe::read_root_measured_stride()
-                    } else {
-                        None
-                    };
-                    if let Some(value) = root_measured {
+                }
+                let probe_info = pre_stride_node
+                    .as_ref()
+                    .and_then(|node| try_stride_probe(cli, node, release_text, root_measured));
+                let pre_stride_document = render_generated_document(
+                    &option_superset,
+                    &inputs,
+                    cli,
+                    release_text,
+                    phys_timer_only,
+                    timer_fragment.as_ref(),
+                    &anchor_edit,
+                    None,
+                    feasible_routes,
+                );
+                let question = interactive::Question::Stride {
+                    release: release_text.to_string(),
+                    min: interactive::STRIDE_MIN,
+                    max: interactive::STRIDE_MAX,
+                    document: pre_stride_document,
+                    root_measured,
+                    probe: probe_info,
+                };
+                match session.ask(&question)? {
+                    interactive::Answer::Skip => {
+                        session.stride_decided = true;
                         eprintln!(
-                            "info: stride: root-measured mm_struct stride = {value} bytes \
-                             (/proc/slabinfo)"
+                            "warning: skipped slab stride; kernel.heap.stride stays \
+                             null, so the W1 profile will fail validation and no \
+                             profile will be written"
                         );
                     }
-                    let probe_info = pre_stride_node
-                        .as_ref()
-                        .and_then(|node| try_stride_probe(cli, node, release_text, root_measured));
-                    let pre_stride_document = render_generated_document(
-                        &option_superset,
-                        &inputs,
-                        cli,
-                        release_text,
-                        facts_only,
-                        phys_timer_only,
-                        timer_fragment.as_ref(),
-                        &anchor_edit,
-                        None,
-                        feasible_routes,
-                    );
-                    let question = interactive::Question::Stride {
-                        release: release_text.to_string(),
-                        min: interactive::STRIDE_MIN,
-                        max: interactive::STRIDE_MAX,
-                        document: pre_stride_document,
-                        root_measured,
-                        probe: probe_info,
-                    };
-                    match session.ask(&question)? {
-                        interactive::Answer::Skip => {
-                            session.stride_decided = true;
-                            eprintln!(
-                                "warning: skipped slab stride; kernel.heap.stride stays \
-                                 null, so the W1 profile will fail validation and no \
-                                 profile will be written"
-                            );
-                        }
-                        interactive::Answer::Value(value) => {
-                            session.stride_decided = true;
-                            session.stride = Some(value);
-                            stride_value = Some(value);
-                            eprintln!("info: stride: {value} written into kernel.heap.stride");
-                        }
-                        other => {
-                            return Err(ExtractError::new(format!(
-                                "unexpected stride answer: {other:?}"
-                            )));
-                        }
+                    interactive::Answer::Value(value) => {
+                        session.stride_decided = true;
+                        session.stride = Some(value);
+                        stride_value = Some(value);
+                        eprintln!("info: stride: {value} written into kernel.heap.stride");
                     }
-                } else if stride_value.is_none() {
-                    stride_value = session.stride;
+                    other => {
+                        return Err(ExtractError::new(format!(
+                            "unexpected stride answer: {other:?}"
+                        )));
+                    }
                 }
+            } else if stride_value.is_none() {
+                stride_value = session.stride;
             }
         }
-        if interactive_session.is_some() {
-            let final_node = final_document_node(
-                &option_superset,
-                &inputs,
-                cli,
-                facts_only,
-                phys_timer_only,
-                timer_fragment.as_ref(),
-                &anchor_edit,
-                stride_value,
-                feasible_routes,
-            );
-            let errors = validate::validate_document(
-                &final_node,
-                true,
-                soc_family,
-                cli.device.as_deref(),
-            );
-            if !errors.is_empty() {
-                return Err(ExtractError::new(format!(
-                    "generated profile failed validation:\n{}",
-                    errors
-                        .iter()
-                        .map(|error| format!("  {error}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )));
-            }
-        }
-        if cli.explain {
-            let provenance = fact::Provenance {
-                btf_present: btf.is_some(),
-                phys_source,
-                route_forced: cli.route.is_some(),
-                field_sources: &field_sources,
-                release: release_text,
-                layouts: &layouts,
-            };
-            let mut table = fact::explain_conf(&inputs, &provenance, cli.device.as_deref());
-            if let Some(analysis) = &timer_analysis {
-                timer::report::push_fact_rows(&mut table, analysis);
-            }
-            eprint!("{}", table.render());
-        }
-        render_generated_document(
+    }
+    if interactive_session.is_some() {
+        let final_node = final_document_node(
             &option_superset,
             &inputs,
             cli,
-            release_text,
-            facts_only,
             phys_timer_only,
             timer_fragment.as_ref(),
             &anchor_edit,
             stride_value,
             feasible_routes,
-        )
-    } else {
-        let report_value = report::build_report(
-            release.as_deref(),
-            base,
-            kernel_phys_load,
-            &symbol_offsets,
-            &struct_offsets,
-            btf_size,
-            pselect_shift,
         );
-        serde_json::to_string_pretty(&report_value).unwrap() + "\n"
-    };
-    if let Some(out) = &cli.out {
-        std::fs::write(out, output).map_err(|err| ExtractError::new(format!("{err}")))?;
-    } else {
-        print!("{output}");
+        let errors = validate::validate_document(
+            &final_node,
+            true,
+            soc_family,
+            cli.device.as_deref(),
+        );
+        if !errors.is_empty() {
+            return Err(ExtractError::new(format!(
+                "generated profile failed validation:\n{}",
+                errors
+                    .iter()
+                    .map(|error| format!("  {error}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )));
+        }
     }
-    let remaining: Vec<String> = symbol_offsets
-        .iter()
-        .map(|(key, value)| (key.clone(), value.map(|v| v as u64)))
-        .chain(
-            struct_offsets
-                .iter()
-                .map(|(key, value)| (key.clone(), value.map(|v| v as u64))),
-        )
-        .filter(|(_, value)| value.is_none())
-        .map(|(key, _)| key.clone())
-        .collect();
-    /* The conf document is the profile contract; its missing fields are the
-     * app's validation input, not a raw key dump for the user's log. */
-    if cli.format != "conf" && !remaining.is_empty() {
-        eprintln!("missing: {}", remaining.join(", "));
-    }
+    emit_explain(cli, facts, &inputs);
+    let output = render_generated_document(
+        &option_superset,
+        &inputs,
+        cli,
+        release_text,
+        phys_timer_only,
+        timer_fragment.as_ref(),
+        &anchor_edit,
+        stride_value,
+        feasible_routes,
+    );
+    emit_output(cli, &output)?;
     Ok(PassOutcome::Exit(0))
 }
 
@@ -3332,13 +3645,12 @@ fn generated_document_node(
     option_superset: &options::Superset,
     inputs: &report::ConfInputs<'_>,
     cli: &Cli,
-    facts_only: bool,
-    phys_timer_only: bool,
+    timer_only: bool,
     timer_fragment: Option<&document::Node>,
     anchor_edit: &interactive::AnchorEdit,
     feasible_routes: usize,
 ) -> Option<document::Node> {
-    if facts_only || phys_timer_only {
+    if timer_only {
         return None;
     }
     let set_plan = matches!(anchor_edit, interactive::AnchorEdit::Set { .. });
@@ -3373,22 +3685,20 @@ fn final_document_node(
     option_superset: &options::Superset,
     inputs: &report::ConfInputs<'_>,
     cli: &Cli,
-    facts_only: bool,
-    phys_timer_only: bool,
+    timer_only: bool,
     timer_fragment: Option<&document::Node>,
     anchor_edit: &interactive::AnchorEdit,
     stride: Option<u64>,
     feasible_routes: usize,
 ) -> document::Node {
-    let mut node = if facts_only || phys_timer_only {
+    let mut node = if timer_only {
         report::conf_document(inputs, cli.device.as_deref(), true, timer_fragment)
     } else {
         generated_document_node(
             option_superset,
             inputs,
             cli,
-            facts_only,
-            phys_timer_only,
+            timer_only,
             timer_fragment,
             anchor_edit,
             feasible_routes,
@@ -3561,14 +3871,13 @@ fn render_generated_document(
     inputs: &report::ConfInputs<'_>,
     cli: &Cli,
     release_text: &str,
-    facts_only: bool,
-    phys_timer_only: bool,
+    timer_only: bool,
     timer_fragment: Option<&document::Node>,
     anchor_edit: &interactive::AnchorEdit,
     stride: Option<u64>,
     feasible_routes: usize,
 ) -> String {
-    if facts_only || phys_timer_only {
+    if timer_only {
         return report::render_conf_facts_only_with_timer_edit(
             inputs,
             cli.device.as_deref(),
