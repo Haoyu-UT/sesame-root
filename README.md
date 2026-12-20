@@ -143,6 +143,105 @@ vivo/iQOO's `vr.ko` support is still experimental; feedback is welcome.
 
    <img src="docs/images/profile-generation/en/05-route.png" width="420" alt="The route sheet on the home screen">
 
+## Running through ADB
+
+> [!WARNING]
+> Keep the phone awake and unlocked during both steps (for example enable
+> “Stay awake while charging”, or run `adb shell svc power stayon usb`), then
+> restore the setting afterwards.
+
+The APK also ships a command-line front end for profile generation and direct
+GhostLock execution. It does not need the app UI: use the arm64 APK and unzip
+it on an executable filesystem such as `/data/local/tmp`, not `/sdcard`.
+Replace `Sesame-arm64-v8a.apk` below with the downloaded APK filename, keeping
+the quotes if it contains parentheses (for example
+`Sesame-v1.2(1163)-arm64-v8a-debug.apk`).
+
+### 1. Prepare the unzipped APK
+
+1. Enable USB debugging and check the connection:
+
+   ```sh
+   adb devices
+   ```
+
+2. Push the APK and unzip it on the phone:
+
+   ```sh
+   adb push "Sesame-arm64-v8a.apk" /data/local/tmp/sesame.apk
+   adb shell 'rm -rf /data/local/tmp/sesame && mkdir -p /data/local/tmp/sesame && cd /data/local/tmp/sesame && unzip -q /data/local/tmp/sesame.apk'
+   ```
+
+   Keep `lib/arm64-v8a/` and `assets/cli/` together. `assets/cli/_common.sh`
+   locates the native binaries next to the scripts and marks them executable.
+
+3. The two scripts are `assets/cli/generate_profile.sh` and
+   `assets/cli/execute.sh`; both accept `--help`.
+
+### 2. Generate a profile
+
+1. Push the kernel images from the exact running build to the phone:
+
+   ```sh
+   adb push boot.img xbl_config.img uefi.img /sdcard/Download/
+   ```
+
+   On MediaTek devices, push `vendor_boot.img` and `dtbo.img` instead of
+   `xbl_config.img` and `uefi.img`. Package extraction may name the sidecars
+   `xbl_config.elf` / `uefi.elf`; rename them or enter their actual paths at
+   the prompt.
+
+2. Open an interactive shell and run the generator:
+
+   ```sh
+   adb shell
+   cd /data/local/tmp/sesame
+   sh assets/cli/generate_profile.sh /sdcard/Download/boot.img \
+     --out /data/local/tmp/sesame/profile.conf --lang en
+   ```
+
+   `--out` skips the output-path prompt; omit it to be asked. `--lang` selects
+   the prompt language (`en` or `zh-CN`; default `auto`). The input may be
+   `boot.img`, `payload.bin`, `ota.zip` or an OTA URL.
+
+3. On success the exit code is 0 and the profile is at the `--out` path (or
+   the path entered at the prompt). If you want a copy on the host:
+
+   ```sh
+   adb pull /data/local/tmp/sesame/profile.conf .
+   ```
+
+   The profile is measured for the running kernel; do not use it on another
+   kernel or build (the extractor warns when the image release differs from
+   the running kernel).
+
+### 3. Run GhostLock with the generated profile
+
+`execute.sh` runs the direct GhostLock chain (a profile with a `ghostlock`
+block; timer-only profiles are driven through the app/Shizuku).
+
+1. If the profile was generated on another machine, push it to the phone
+   (when generated on this device it is already at this path):
+
+   ```sh
+   adb push profile.conf /data/local/tmp/sesame/profile.conf
+   ```
+
+2. Open an interactive shell and run it:
+
+   ```sh
+   adb shell
+   cd /data/local/tmp/sesame
+   sh assets/cli/execute.sh /data/local/tmp/sesame/profile.conf
+   ```
+
+3. On success the script prints `handoff: ok` and `GhostLock exited code=0`;
+   `su` works until the next reboot. Logs are written to
+   `/data/local/tmp/sesame/work/execute.log` and kernel debug output under
+   `/data/local/tmp/sesame/work/debug/`.
+
+Delete `/data/local/tmp/sesame` when you no longer need the CLI bundle.
+
 ## If a run fails
 
 - **Reboot and retry.** A fresh boot is the strongest single lever; one attempt per boot.

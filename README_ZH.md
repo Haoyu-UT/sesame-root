@@ -116,6 +116,99 @@ vivo/iQOO 的 `vr.ko` 支持仍属实验性，欢迎反馈。
 
    <img src="docs/images/profile-generation/05-route.png" width="420" alt="首页的路线选择">
 
+## 通过 ADB 运行
+
+> [!WARNING]
+> 生成和执行期间请保持手机唤醒并解锁（例如开启“充电时保持唤醒”，或运行
+> `adb shell svc power stayon usb`），完成后恢复设置。
+
+APK 内也附带命令行前端，无需打开 App 界面即可生成配置并直接执行 GhostLock。
+请使用 arm64 APK，并解压到可执行文件系统（如 `/data/local/tmp`），不要解压到 `/sdcard`。
+下文的 `Sesame-arm64-v8a.apk` 请替换为实际下载的 APK 文件名；含括号时请保留引号
+（例如 `Sesame-v1.2(1163)-arm64-v8a-debug.apk`）。
+
+### 1. 准备解压后的 APK
+
+1. 开启 USB 调试并确认设备连接：
+
+   ```sh
+   adb devices
+   ```
+
+2. 推送 APK 并在手机上解压：
+
+   ```sh
+   adb push "Sesame-arm64-v8a.apk" /data/local/tmp/sesame.apk
+   adb shell 'rm -rf /data/local/tmp/sesame && mkdir -p /data/local/tmp/sesame && cd /data/local/tmp/sesame && unzip -q /data/local/tmp/sesame.apk'
+   ```
+
+   保持 `lib/arm64-v8a/` 与 `assets/cli/` 的相对位置不变。
+   `assets/cli/_common.sh` 会自动定位脚本旁的 native 二进制并设置可执行权限。
+
+3. 两个脚本分别是 `assets/cli/generate_profile.sh` 和
+   `assets/cli/execute.sh`，均支持 `--help`。
+
+### 2. 生成配置
+
+1. 将当前运行版本对应的内核镜像推送到手机：
+
+   ```sh
+   adb push boot.img xbl_config.img uefi.img /sdcard/Download/
+   ```
+
+   联发科机型改为推送 `vendor_boot.img` 和 `dtbo.img`，而不是
+   `xbl_config.img` 和 `uefi.img`。从安装包提取的文件可能名为
+   `xbl_config.elf` / `uefi.elf`；请改名或直接输入实际路径。
+
+2. 进入交互式 shell 并运行生成脚本：
+
+   ```sh
+   adb shell
+   cd /data/local/tmp/sesame
+   sh assets/cli/generate_profile.sh /sdcard/Download/boot.img \
+     --out /data/local/tmp/sesame/profile.conf --lang zh-CN
+   ```
+
+   指定 `--out` 会跳过输出路径提示；不指定则按提示输入。`--lang` 用于选择
+   提示语言（`en` 或 `zh-CN`，默认 `auto`）。输入格式支持 `boot.img`、
+   `payload.bin`、`ota.zip` 或 OTA 链接。
+
+3. 成功后退出码为 0，配置保存在 `--out` 指定的路径（或提示时输入的路径）。
+   如需在电脑上保留副本：
+
+   ```sh
+   adb pull /data/local/tmp/sesame/profile.conf .
+   ```
+
+   配置针对当前运行的内核测量，请勿用于其他内核或系统版本
+   （镜像 release 与本机内核不一致时提取器会给出警告）。
+
+### 3. 使用生成的配置运行 GhostLock
+
+`execute.sh` 用于直接运行 GhostLock 链路（需要包含 `ghostlock` 块的配置；
+仅定时器配置仍通过 App/Shizuku 运行）。
+
+1. 如配置是在另一台电脑上生成的，请推送到手机（在本机生成时已在此路径）：
+
+   ```sh
+   adb push profile.conf /data/local/tmp/sesame/profile.conf
+   ```
+
+2. 进入交互式 shell 并运行：
+
+   ```sh
+   adb shell
+   cd /data/local/tmp/sesame
+   sh assets/cli/execute.sh /data/local/tmp/sesame/profile.conf
+   ```
+
+3. 成功后脚本会输出 `handoff: ok` 和 `GhostLock exited code=0`；
+   `su` 在下次重启前可用。日志位于
+   `/data/local/tmp/sesame/work/execute.log`，内核调试输出位于
+   `/data/local/tmp/sesame/work/debug/`。
+
+不再需要 CLI 包时，删除 `/data/local/tmp/sesame` 即可。
+
 ## 如果运行失败
 
 - **重启后重试。** 全新启动是最有效的手段；每次重启仅尝试一次。
