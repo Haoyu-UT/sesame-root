@@ -5,6 +5,8 @@ on:
     # Daily 03:00 UTC
     - cron: "0 3 * * *"
   workflow_dispatch:
+  issues:
+    types: [closed]
 
 permissions:
   issues: write
@@ -16,6 +18,7 @@ concurrency:
 jobs:
   stale:
     name: Close unanswered awaiting-response issues
+    if: github.event_name != 'issues'
     runs-on: ubuntu-latest
     steps:
       - name: Mark and close stale issues
@@ -41,3 +44,54 @@ jobs:
             Closing for no response. If the problem still reproduces, comment or open a new issue with a fresh exported report.
 
             因长时间未回复，自动关闭。若问题仍然存在，请评论或携带新的导出报告重新提交 issue。
+
+      # Closes made by actions/stale use GITHUB_TOKEN, so they do not trigger the
+      # issues:closed workflow run below; sweep them here in the same run.
+      - name: Remove awaiting-response from closed issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const label = 'awaiting-response';
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'closed',
+              labels: label,
+              per_page: 100,
+            });
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  name: label,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+  clear-on-close:
+    name: Remove awaiting-response label when closed
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove awaiting-response from the closed issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const label = 'awaiting-response';
+            const labels = context.payload.issue.labels.map((l) => l.name);
+            if (!labels.includes(label)) return;
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.issue.number,
+                name: label,
+              });
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }
