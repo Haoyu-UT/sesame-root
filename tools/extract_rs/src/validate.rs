@@ -647,6 +647,7 @@ fn validate_module(module: &Node, release: Option<&str>, errors: &mut Vec<Valida
             let valid = trimmed.starts_with("modules/")
                 && trimmed.ends_with(".ko")
                 && !trimmed.contains('\\')
+                && !trimmed.contains('\0')
                 && trimmed.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
             if !valid {
                 errors.push(ValidationError::new(
@@ -687,20 +688,76 @@ fn validate_module(module: &Node, release: Option<&str>, errors: &mut Vec<Valida
                     && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
                 if !valid_name {
                     errors.push(ValidationError::new(
-                        format!("ghostlock.module.crcs.{name}"),
+                        "ghostlock.module.crcs",
                         format!("{name} is not a symbol name"),
                     ));
-                }
-                match number(Some(value)) {
-                    Some(crc) if (0..=0xFFFF_FFFF).contains(&crc) => {}
-                    _ => errors.push(ValidationError::new(
-                        format!("ghostlock.module.crcs.{name}"),
-                        "not a 32-bit CRC",
-                    )),
+                } else {
+                    match number(Some(value)) {
+                        Some(crc) if crc == 0 => errors.push(ValidationError::new(
+                            "ghostlock.module.crcs",
+                            format!("{name} must be non-zero"),
+                        )),
+                        Some(crc) if (0..=0xFFFF_FFFF).contains(&crc) => {}
+                        _ => errors.push(ValidationError::new(
+                            "ghostlock.module.crcs",
+                            format!("{name} does not fit in 32 bits or is not a number"),
+                        )),
+                    }
                 }
             }
         }
         Some(_) => errors.push(ValidationError::new("ghostlock.module.crcs", "not an object")),
+    }
+    if let Some(vendor_files) = member(module, "vendor_files") {
+        if !matches!(vendor_files, Node::Null) {
+            match vendor_files {
+                Node::Array(items) => {
+                    if items.is_empty() {
+                        errors.push(ValidationError::new(
+                            "ghostlock.module.vendor_files",
+                            "empty (omit the key to use the built-in list)",
+                        ));
+                    }
+                    let mut seen: Vec<String> = Vec::new();
+                    for item in items {
+                        let text = match item {
+                            Node::Str(text) => text.trim(),
+                            _ => {
+                                errors.push(ValidationError::new(
+                                    "ghostlock.module.vendor_files",
+                                    "entry is not a string",
+                                ));
+                                continue;
+                            }
+                        };
+                        let valid = text.starts_with("/vendor/")
+                            && !text.ends_with('/')
+                            && text.chars().all(|ch| (' '..='~').contains(&ch))
+                            && !text.split('/').any(|part| part == "." || part == "..")
+                            && text.len() < 64;
+                        if !valid {
+                            errors.push(ValidationError::new(
+                                "ghostlock.module.vendor_files",
+                                format!("{text} is not a /vendor/ path shorter than 64 bytes"),
+                            ));
+                            continue;
+                        }
+                        if seen.iter().any(|entry| entry == text) {
+                            errors.push(ValidationError::new(
+                                "ghostlock.module.vendor_files",
+                                format!("{text} is listed twice"),
+                            ));
+                            continue;
+                        }
+                        seen.push(text.to_string());
+                    }
+                }
+                _ => errors.push(ValidationError::new(
+                    "ghostlock.module.vendor_files",
+                    "not a list",
+                )),
+            }
+        }
     }
     if let Some(asset) = asset {
         if let (Some(asset_line), Some(release_line)) = (asset_line(&asset), release_line(release)) {
@@ -1224,26 +1281,173 @@ fn validate_timer_block(timer: Option<&Node>, errors: &mut Vec<ValidationError>)
     }
 }
 
+fn object_member<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+    member(node, key).filter(|value| matches!(value, Node::Obj(_)))
+}
+
+/// Mirror ProfileResolver.pipelineOrder: the fixed ladder derived from the
+/// document, highest precedence first (module, then the KDP or native ladder).
+pub fn pipeline_order(document: &Node) -> Vec<String> {
+    let ghostlock = object_member(document, "ghostlock");
+    let kernel = object_member(document, "kernel");
+    let kdp = kernel
+        .and_then(|kernel| member(kernel, "kdp"))
+        == Some(&Node::Bool(true));
+    let timer = if kdp { None } else { object_member(document, "timer") };
+    let Some(ghostlock) = ghostlock else {
+        return if timer.is_some() {
+            vec!["timer".to_string()]
+        } else {
+            Vec::new()
+        };
+    };
+    if object_member(ghostlock, "module").is_some() {
+        return vec!["module".to_string()];
+    }
+    let dirty = kernel
+        .and_then(|kernel| member(kernel, "dirtyfrag"))
+        .is_some_and(|verdict| matches!(verdict, Node::Str(text) if text == "feasible"));
+    if kdp {
+        let mut order = Vec::new();
+        if dirty {
+            order.push("dirtyfrag".to_string());
+        }
+        if umh_stage_complete(document) {
+            order.push("ghostlock".to_string());
+        }
+        return order;
+    }
+    if dirty {
+        vec!["dirtyfrag".to_string(), "ghostlock".to_string()]
+    } else {
+        vec!["ghostlock".to_string()]
+    }
+}
+
 /// Mirrors `ProfileResolver.requiresW1(pipelineOrder(document))` for the
 /// generated shape: module-only and timer-only documents never spray.
 pub fn requires_w1(document: &Node) -> bool {
-    let ghostlock = member(document, "ghostlock");
-    let Some(ghostlock) = ghostlock.filter(|node| matches!(node, Node::Obj(_))) else {
+    pipeline_order(document)
+        .iter()
+        .any(|name| name == "ghostlock" || name == "dirtyfrag")
+}
+
+/// Mirror the app's `Timer98260.fakeSupported`: the KDP-safe timer fake group
+/// needs the shared kernel facts, the credential overlay and the timer block.
+pub fn timer_fake_supported(document: &Node) -> bool {
+    let Some(kernel) = object_member(document, "kernel") else {
         return false;
     };
-    if member(ghostlock, "module").is_some_and(|module| matches!(module, Node::Obj(_))) {
+    if member(kernel, "kdp") == Some(&Node::Bool(true)) {
         return false;
     }
-    let kdp = member(document, "kernel")
-        .and_then(|kernel| member(kernel, "kdp"))
-        == Some(&Node::Bool(true));
-    if kdp {
-        let dirty = member(document, "kernel")
-            .and_then(|kernel| member(kernel, "dirtyfrag"))
-            == Some(&Node::Str("feasible".to_string()));
-        return dirty || umh_stage_complete(document);
+    if unsigned(member(kernel, "image_base")).is_none() {
+        return false;
     }
-    true
+    let Some(symbols) = object_member(kernel, "symbols") else {
+        return false;
+    };
+    for key in ["selinux_state", "panic_on_warn", "root_user", "init_user_ns", "init_groups"] {
+        if unsigned(member(symbols, key)).is_none() {
+            return false;
+        }
+    }
+    let Some(structure) = object_member(kernel, "struct") else {
+        return false;
+    };
+    let Some(cred) = object_member(structure, "cred") else {
+        return false;
+    };
+    if number(member(cred, "security_sid")).is_none()
+        || number(member(cred, "security")).is_none()
+    {
+        return false;
+    }
+    let Some(usage) = object_member(cred, "usage") else {
+        return false;
+    };
+    if number(member(usage, "size")).is_none() {
+        return false;
+    }
+    let Some(caps) = object_member(cred, "caps") else {
+        return false;
+    };
+    if number(member(caps, "offset")).is_none() || number(member(caps, "count")).is_none() {
+        return false;
+    }
+    let Some(refs) = object_member(cred, "refs") else {
+        return false;
+    };
+    for name in ["user", "user_ns", "group_info"] {
+        let Some(reference) = object_member(refs, name) else {
+            return false;
+        };
+        if number(member(reference, "offset")).is_none() {
+            return false;
+        }
+    }
+    if let Some(ucounts) = object_member(refs, "ucounts") {
+        if number(member(ucounts, "offset")).is_some()
+            && unsigned(member(symbols, "init_ucounts")).is_none()
+        {
+            return false;
+        }
+    }
+    let Some(timer) = object_member(document, "timer") else {
+        return false;
+    };
+    let Some(sites) = object_member(timer, "sites") else {
+        return false;
+    };
+    let Some(timer_site) = object_member(sites, "timer") else {
+        return false;
+    };
+    let Some(task_site) = object_member(sites, "task_alloc") else {
+        return false;
+    };
+    if unsigned(member(timer_site, "offset")).is_none()
+        || unsigned(member(task_site, "low_bits")).is_none()
+    {
+        return false;
+    }
+    for key in ["object_size", "task_alloc_size"] {
+        if number(member(timer, key)).is_none() {
+            return false;
+        }
+    }
+    let Some(timer_cred) = object_member(timer, "cred") else {
+        return false;
+    };
+    if number(member(timer_cred, "request_size")).is_none()
+        || number(member(timer_cred, "alloc_size")).is_none()
+    {
+        return false;
+    }
+    let Some(trace) = object_member(timer, "trace") else {
+        return false;
+    };
+    let Some(gfp) = object_member(trace, "gfp") else {
+        return false;
+    };
+    number(member(gfp, "offset")).is_some() && number(member(gfp, "size")).is_some()
+}
+
+fn push_platform_pair(entry: Option<&Node>, errors: &mut Vec<ValidationError>) {
+    let phys = entry.and_then(|entry| member(entry, "phys"));
+    let load = phys.and_then(|phys| member(phys, "load"));
+    let offset = phys.and_then(|phys| member(phys, "offset"));
+    if unsigned(load).is_none() {
+        errors.push(ValidationError::new(
+            "devices.<id>.phys.load",
+            "missing: no compiled default on this platform",
+        ));
+    }
+    if unsigned(offset).is_none() {
+        errors.push(ValidationError::new(
+            "devices.<id>.phys.offset",
+            "missing: no compiled default on this platform",
+        ));
+    }
 }
 
 fn validate_platform_pair(
@@ -1267,30 +1471,106 @@ fn validate_platform_pair(
                 .find(|(key, _)| key.eq_ignore_ascii_case(device))
                 .map(|(_, entry)| entry)
         });
-    let phys = pair.and_then(|entry| member(entry, "phys"));
-    let load = phys.and_then(|phys| member(phys, "load"));
-    let offset = phys.and_then(|phys| member(phys, "offset"));
-    if unsigned(load).is_none() {
-        errors.push(ValidationError::new(
-            "devices.<id>.phys.load",
-            "missing: no compiled default on this platform",
-        ));
+    push_platform_pair(pair, errors);
+}
+
+fn validate_platform_pair_devices(
+    document: &Node,
+    devices: &[String],
+    soc_family: &str,
+    errors: &mut Vec<ValidationError>,
+) {
+    if soc_family == "qcom" || !requires_w1(document) {
+        return;
     }
-    if unsigned(offset).is_none() {
-        errors.push(ValidationError::new(
-            "devices.<id>.phys.offset",
-            "missing: no compiled default on this platform",
-        ));
+    let entries = match member(document, "devices") {
+        Some(Node::Obj(entries)) => entries,
+        _ => {
+            push_platform_pair(None, errors);
+            return;
+        }
+    };
+    let mut matched: Option<&Node> = None;
+    for device in devices {
+        let device = device.trim();
+        if device.is_empty() {
+            continue;
+        }
+        if let Some((_, entry)) = entries.iter().find(|(key, _)| key.eq_ignore_ascii_case(device)) {
+            matched = Some(entry);
+            break;
+        }
+    }
+    if matched.is_none() {
+        matched = entries.first().map(|(_, entry)| entry);
+    }
+    push_platform_pair(matched, errors);
+}
+
+fn validate_device_selection(
+    document: &Node,
+    devices: &[String],
+    errors: &mut Vec<ValidationError>,
+) {
+    let entries = match member(document, "devices") {
+        Some(Node::Obj(entries)) if !entries.is_empty() => entries,
+        _ => return,
+    };
+    let candidates: Vec<&str> = devices
+        .iter()
+        .map(|device| device.trim())
+        .filter(|device| !device.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    if candidates.iter().any(|candidate| {
+        entries
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case(candidate))
+    }) {
+        return;
+    }
+    errors.push(ValidationError::new(
+        "devices",
+        format!("the profile's devices map does not name {}", candidates.join("/")),
+    ));
+}
+
+pub struct VerifyReport {
+    pub errors: Vec<ValidationError>,
+    pub pipeline_order: Vec<String>,
+    pub requires_w1: bool,
+    pub timer_supported: bool,
+}
+
+/// The unified verification entry point (the `--verify-profile` command and
+/// the app/ship callers): schema/core validation, the optional platform pair
+/// rule and device-map selection, plus the derived pipeline facts.
+pub fn verify_document(
+    document: &Node,
+    require_stride: bool,
+    soc_family: Option<&str>,
+    devices: &[String],
+) -> VerifyReport {
+    let mut errors = validate_core(document, require_stride);
+    validate_device_selection(document, devices, &mut errors);
+    if let Some(family) = soc_family {
+        validate_platform_pair_devices(document, devices, family, &mut errors);
+    }
+    let order = pipeline_order(document);
+    let requires_w1 = order
+        .iter()
+        .any(|name| name == "ghostlock" || name == "dirtyfrag");
+    VerifyReport {
+        errors,
+        pipeline_order: order,
+        requires_w1,
+        timer_supported: timer_fake_supported(document),
     }
 }
 
-/// The complete v4 validation gate for a generated profile document.
-pub fn validate_document(
-    document: &Node,
-    require_stride: bool,
-    soc_family: &str,
-    device: Option<&str>,
-) -> Vec<ValidationError> {
+fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     validate_top(document, &mut errors);
     if !errors.is_empty() {
@@ -1349,6 +1629,17 @@ pub fn validate_document(
             }
         }
     }
+    errors
+}
+
+/// The complete v4 validation gate for a generated profile document.
+pub fn validate_document(
+    document: &Node,
+    require_stride: bool,
+    soc_family: &str,
+    device: Option<&str>,
+) -> Vec<ValidationError> {
+    let mut errors = validate_core(document, require_stride);
     validate_platform_pair(document, device, soc_family, &mut errors);
     errors
 }
@@ -1430,5 +1721,174 @@ mod tests {
         crate::document::set_stride(&mut mtk, 1024);
         let errors = validate_document(&mtk, true, "mtk", Some("aristotle"));
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn pipeline_order_matches_the_app_rules() {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        let module = Node::Obj(vec![(
+            "module".to_string(),
+            Node::Obj(vec![
+                ("asset".to_string(), Node::Str("modules/5.10-line.ko".into())),
+                ("sha256".to_string(), Node::Str("a".repeat(64))),
+                (
+                    "crcs".to_string(),
+                    Node::Obj(vec![("module_layout".to_string(), Node::Int(0x4e974a74))]),
+                ),
+                ("vendor_files".to_string(), Node::Null),
+            ]),
+        )]);
+        if let Node::Obj(entries) = &mut document {
+            let ghostlock = entries
+                .iter_mut()
+                .find(|(key, _)| key == "ghostlock")
+                .map(|(_, value)| value)
+                .unwrap();
+            *ghostlock = module;
+        }
+        assert_eq!(pipeline_order(&document), vec!["module".to_string()]);
+        assert!(!requires_w1(&document));
+
+        let timer_only = Node::Obj(vec![
+            ("schema_version".to_string(), Node::Int(4)),
+            ("release".to_string(), Node::Str("5.10.1".into())),
+            ("devices".to_string(), Node::Null),
+            (
+                "kernel".to_string(),
+                Node::Obj(vec![("kdp".to_string(), Node::Bool(false))]),
+            ),
+            ("ghostlock".to_string(), Node::Null),
+            ("timer".to_string(), Node::Obj(vec![])),
+        ]);
+        assert_eq!(pipeline_order(&timer_only), vec!["timer".to_string()]);
+        assert!(!requires_w1(&timer_only));
+    }
+
+    #[test]
+    fn module_vendor_files_are_validated() {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        let module = Node::Obj(vec![(
+            "module".to_string(),
+            Node::Obj(vec![
+                ("asset".to_string(), Node::Str("modules/5.10-line.ko".into())),
+                ("sha256".to_string(), Node::Str("a".repeat(64))),
+                (
+                    "crcs".to_string(),
+                    Node::Obj(vec![("module_layout".to_string(), Node::Int(0x4e974a74))]),
+                ),
+                (
+                    "vendor_files".to_string(),
+                    Node::Array(vec![
+                        Node::Str("/vendor/lib64/x.so".into()),
+                        Node::Str("/vendor/lib64/x.so".into()),
+                        Node::Str("relative.so".into()),
+                    ]),
+                ),
+            ]),
+        )]);
+        if let Node::Obj(entries) = &mut document {
+            let ghostlock = entries
+                .iter_mut()
+                .find(|(key, _)| key == "ghostlock")
+                .map(|(_, value)| value)
+                .unwrap();
+            *ghostlock = module;
+        }
+        let errors = validate_document(&document, true, "qcom", Some("diting"));
+        let vendor: Vec<_> = errors
+            .iter()
+            .filter(|error| error.path == "ghostlock.module.vendor_files")
+            .collect();
+        assert_eq!(vendor.len(), 2, "{errors:?}");
+        assert!(vendor.iter().any(|error| error.message.contains("listed twice")));
+        assert!(vendor.iter().any(|error| error.message.contains("/vendor/")));
+    }
+
+    #[test]
+    fn verify_report_platform_rule_and_device_selection() {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        crate::document::set_stride(&mut document, 960);
+        let devices = vec!["diting".to_string()];
+        let report = verify_document(&document, true, None, &devices);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.requires_w1);
+        assert!(!report.pipeline_order.is_empty());
+        let report = verify_document(&document, true, Some("mtk"), &devices);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.path == "devices.<id>.phys.load"),
+            "{:?}",
+            report.errors
+        );
+        let report = verify_document(&document, true, Some("qcom"), &["other".to_string()]);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.path == "devices"),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn timer_fake_support_matches_the_app_facts() {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        crate::document::set_stride(&mut document, 960);
+        if let Node::Obj(entries) = &mut document {
+            if let Some((_, timer)) = entries.iter_mut().find(|(key, _)| key == "timer") {
+                *timer = Node::Null;
+            }
+        }
+        // No timer block: the fake group is unavailable.
+        assert!(!timer_fake_supported(&document));
+        if let Node::Obj(entries) = &mut document {
+            let timer = entries
+                .iter_mut()
+                .find(|(key, _)| key == "timer")
+                .map(|(_, value)| value)
+                .unwrap();
+            *timer = Node::Obj(vec![
+                ("trigger".to_string(), Node::Str("killable".into())),
+                ("match_bits".to_string(), Node::Int(21)),
+                (
+                    "sites".to_string(),
+                    Node::Obj(vec![
+                        (
+                            "timer".to_string(),
+                            Node::Obj(vec![("offset".to_string(), Node::Str("0x191af8".into()))]),
+                        ),
+                        (
+                            "task_alloc".to_string(),
+                            Node::Obj(vec![("low_bits".to_string(), Node::Str("0xab680".into()))]),
+                        ),
+                    ]),
+                ),
+                ("object_size".to_string(), Node::Int(264)),
+                ("task_alloc_size".to_string(), Node::Int(4800)),
+                ("node_offset".to_string(), Node::Int(120)),
+                (
+                    "cred".to_string(),
+                    Node::Obj(vec![
+                        ("request_size".to_string(), Node::Int(176)),
+                        ("alloc_size".to_string(), Node::Int(192)),
+                    ]),
+                ),
+                (
+                    "trace".to_string(),
+                    Node::Obj(vec![(
+                        "gfp".to_string(),
+                        Node::Obj(vec![
+                            ("offset".to_string(), Node::Int(24)),
+                            ("size".to_string(), Node::Int(8)),
+                        ]),
+                    )]),
+                ),
+            ]);
+        }
+        // The fixture's kernel facts are complete enough for the fake group.
+        assert!(timer_fake_supported(&document));
     }
 }

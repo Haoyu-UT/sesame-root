@@ -22,6 +22,7 @@ use ghostlock_extract::error::{ExtractError, Result};
 use ghostlock_extract::fact;
 use ghostlock_extract::family;
 use ghostlock_extract::fdt::{recover_kernel_phys_load, recover_kernel_phys_load_from_uefi};
+use ghostlock_extract::hocon;
 use ghostlock_extract::ikconfig;
 use ghostlock_extract::interactive;
 use ghostlock_extract::kallsyms;
@@ -251,6 +252,21 @@ struct Cli {
     /// write the canonical JSON to --out (or stdout)
     #[arg(long, value_name = "PROFILE")]
     resolve_profile: Option<PathBuf>,
+    /// verify a v4 profile document (HOCON or JSON; '-' reads stdin) with the
+    /// app's run-time rules; exit 0 when valid, 1 when it has errors. --format
+    /// json prints the report as JSON (`errors`, `pipeline_order`,
+    /// `requires_w1`, `timer_supported`); --soc-family enables the platform
+    /// physical-pair rule (omitted = schema/core rules only)
+    #[arg(long, value_name = "PATH")]
+    verify_profile: Option<PathBuf>,
+    /// additional device identity accepted by the profile's devices map
+    /// (repeatable; used with --verify-profile)
+    #[arg(long = "device-alias", value_name = "DEVICE")]
+    device_aliases: Vec<String>,
+    /// with --verify-profile, accept a W1 document with a null heap stride
+    /// (the generation flow's probe frame)
+    #[arg(long)]
+    allow_null_stride: bool,
     /// directory searched for `include` targets of --resolve-profile
     /// (default: the profile's own directory)
     #[arg(long, value_name = "DIR")]
@@ -4245,6 +4261,77 @@ fn run_resolve_profile(cli: &Cli) -> Result<i32> {
     Ok(0)
 }
 
+fn parse_verify_document(text: &str, base: Option<&Path>) -> Result<document::Node> {
+    if text.trim_start().starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+            return Ok(document::Node::from_json(&value));
+        }
+    }
+    hocon::parse_profile_text(text, base, None)
+}
+
+fn run_verify_profile(cli: &Cli, path: &Path) -> Result<i32> {
+    if cli.format == "conf" {
+        return Err(ExtractError::new(
+            "--verify-profile supports --format text or --format json",
+        ));
+    }
+    let (text, base) = if path == Path::new("-") {
+        use std::io::Read;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|err| ExtractError::new(format!("stdin: {err}")))?;
+        (text, None)
+    } else {
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?;
+        (text, path.parent())
+    };
+    let document = parse_verify_document(&text, base)?;
+    let devices: Vec<String> = cli
+        .device
+        .iter()
+        .cloned()
+        .chain(cli.device_aliases.iter().cloned())
+        .collect();
+    let report = validate::verify_document(
+        &document,
+        !cli.allow_null_stride,
+        cli.soc_family.as_deref(),
+        &devices,
+    );
+    let output = if cli.format == "json" {
+        let errors: Vec<serde_json::Value> = report
+            .errors
+            .iter()
+            .map(|error| {
+                serde_json::json!({"path": error.path, "message": error.message})
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "valid": report.errors.is_empty(),
+            "errors": errors,
+            "pipeline_order": report.pipeline_order,
+            "requires_w1": report.requires_w1,
+            "timer_supported": report.timer_supported,
+        });
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| ExtractError::new(format!("verify report: {err}")))?
+        )
+    } else {
+        report
+            .errors
+            .iter()
+            .map(|error| format!("{error}\n"))
+            .collect::<String>()
+    };
+    emit_output(cli, &output)?;
+    Ok(if report.errors.is_empty() { 0 } else { 1 })
+}
+
 fn main() {
     let mut cli = Cli::parse();
     if cli.interactive && cli.format != "conf" {
@@ -4255,7 +4342,17 @@ fn main() {
         eprintln!("error: --resolve-profile cannot be combined with --interactive");
         std::process::exit(2);
     }
-    let outcome = if cli.resolve_profile.is_some() {
+    if cli.verify_profile.is_some()
+        && (cli.interactive || cli.resolve_profile.is_some() || cli.image.is_some())
+    {
+        eprintln!(
+            "error: --verify-profile cannot be combined with an image, --interactive or --resolve-profile"
+        );
+        std::process::exit(2);
+    }
+    let outcome = if let Some(path) = cli.verify_profile.as_deref() {
+        run_verify_profile(&cli, path)
+    } else if cli.resolve_profile.is_some() {
         run_resolve_profile(&cli)
     } else if cli.interactive {
         run_interactive(&mut cli)
