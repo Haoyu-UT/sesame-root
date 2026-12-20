@@ -227,7 +227,22 @@ block; timer-only profiles are driven through the app/Shizuku).
    adb push profile.conf /data/local/tmp/sesame/profile.conf
    ```
 
-2. Open an interactive shell and run it:
+2. If no KernelSU-family manager app is installed, push a late-load-capable
+   `ksud` to `/data/local/tmp/ksud` (the script checks
+   `/data/local/tmp/sesame/work/ksud` first):
+
+   ```sh
+   unzip -p <manager.apk> lib/arm64-v8a/libksud.so > ksud
+   adb push ksud /data/local/tmp/ksud
+   adb shell chmod 755 /data/local/tmp/ksud
+   ```
+
+   The manager APK does not need to be installed; its `libksud.so` must support
+   `late-load --kmi ... --allow-shell` and carry the `_kernelsu.ko` for the
+   device's KMI. When `execute.sh` prompts for the KernelSU ksud path, press
+   Enter to accept `/data/local/tmp/ksud` (or enter another executable path).
+
+3. Open an interactive shell and run it:
 
    ```sh
    adb shell
@@ -235,7 +250,7 @@ block; timer-only profiles are driven through the app/Shizuku).
    sh assets/cli/execute.sh /data/local/tmp/sesame/profile.conf
    ```
 
-3. On success the script prints `handoff: ok` and `GhostLock exited code=0`;
+4. On success the script prints `handoff: ok` and `GhostLock exited code=0`;
    `su` works until the next reboot. Logs are written to
    `/data/local/tmp/sesame/work/execute.log` and kernel debug output under
    `/data/local/tmp/sesame/work/debug/`.

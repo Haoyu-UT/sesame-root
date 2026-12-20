@@ -194,7 +194,22 @@ APK 内也附带命令行前端，无需打开 App 界面即可生成配置并�
    adb push profile.conf /data/local/tmp/sesame/profile.conf
    ```
 
-2. 进入交互式 shell 并运行：
+2. 若手机上未安装 KernelSU 系列管理器 App，请把支持 late-load 的 `ksud`
+   推送到 `/data/local/tmp/ksud`（脚本会先检查
+   `/data/local/tmp/sesame/work/ksud`）：
+
+   ```sh
+   unzip -p <manager.apk> lib/arm64-v8a/libksud.so > ksud
+   adb push ksud /data/local/tmp/ksud
+   adb shell chmod 755 /data/local/tmp/ksud
+   ```
+
+   无需安装该管理器 APK；其 `libksud.so` 必须支持
+   `late-load --kmi ... --allow-shell`，并内嵌当前内核 KMI 对应的
+   `_kernelsu.ko`。`execute.sh` 提示输入 KernelSU ksud 路径时，直接回车使用
+   `/data/local/tmp/ksud`（或输入其他可执行路径）。
+
+3. 进入交互式 shell 并运行：
 
    ```sh
    adb shell
@@ -202,7 +217,7 @@ APK 内也附带命令行前端，无需打开 App 界面即可生成配置并�
    sh assets/cli/execute.sh /data/local/tmp/sesame/profile.conf
    ```
 
-3. 成功后脚本会输出 `handoff: ok` 和 `GhostLock exited code=0`；
+4. 成功后脚本会输出 `handoff: ok` 和 `GhostLock exited code=0`；
    `su` 在下次重启前可用。日志位于
    `/data/local/tmp/sesame/work/execute.log`，内核调试输出位于
    `/data/local/tmp/sesame/work/debug/`。
