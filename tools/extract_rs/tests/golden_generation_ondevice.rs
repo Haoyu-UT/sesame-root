@@ -88,6 +88,11 @@ fn golden_entries(root: &Path) -> Vec<common::Meta> {
 /// - a timer-only golden may carry the extractor's "kernel already fixed the
 ///   vulnerability" warning (the real warning class for a kernel whose native
 ///   chain is cut);
+/// - a timer-only golden whose kernel belongs to a family with no verified
+///   native layout (6.18: `kernel_layout_verified` is false) may carry the
+///   "is unverified; no family-derived geometry will be emitted" warning: the
+///   timer-only document carries no native route geometry, so the warning is
+///   accurate and harmless (the 6.18.21 CPH2695 golden, issue #21);
 /// - a golden whose store entry records the measured mm_struct stride (meta
 ///   `stride`, or a QEMU `SLAB mm_struct` runtime line — the store overlay
 ///   `ship_golden_profiles.py` applies) may carry the non-interactive
@@ -128,6 +133,13 @@ fn store_supplies_stride(meta: &common::Meta) -> bool {
 
 fn allowed_warning(meta: &common::Meta, line: &str) -> bool {
     if is_timer_only(meta) && line.starts_with("warning: kernel already fixed the vulnerability") {
+        return true;
+    }
+    if is_timer_only(meta)
+        && line.starts_with("warning: ")
+        && line.contains(" is unverified")
+        && line.contains("no family-derived geometry will be emitted")
+    {
         return true;
     }
     if store_supplies_stride(meta) {

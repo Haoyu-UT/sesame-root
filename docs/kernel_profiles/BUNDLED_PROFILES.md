@@ -2,12 +2,12 @@
 
 > 中文版本：[BUNDLED_PROFILES_ZH.md](BUNDLED_PROFILES_ZH.md)
 
-The APK ships **78 kernel profiles** plus four family templates. A profile is matched by the exact
+The APK ships **83 kernel profiles** plus four family templates. A profile is matched by the exact
 `uname -r` and nothing else; a kernel that is not on this list can still generate its own profile
 (see the README's *Generating a profile*). The authoritative list is
 `app/src/main/assets/kernel_profiles/index.conf`; this page is its readable form.
 
-Of the 78, 71 run a native route (63 page-free, 1 half-page, 7 page-based); 5 are timer-only
+Of the 83, 74 run a native route (66 page-free, 1 half-page, 7 page-based); 7 are timer-only
 (CVE-2026-98260) and 2 are module-only (DirtyFrag). The native table is below; the timer-only and
 module-only profiles follow in their own section.
 
@@ -38,6 +38,7 @@ module-only profiles follow in their own section.
 | `5.10.226-android12-9-00047-g4968e29b7f92-ab12786767` | select_stack | page-free | QEMU | Redmi Note 11T Pro / POCO X4 GT — HyperOS `OS2.0.7.0` / `OS2.0.12.0`; Redmi Note 14 4G — HyperOS `OS2.0.202.0`–`OS2.0.209.0` |
 | `5.10.236-android12-9-00020-gf997514b333d-ab13743839` | select_stack | page-free | QEMU | Redmi Note 14 4G — HyperOS `OS2.0.207.0`–`OS2.0.214.0` |
 | `5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284` | select_stack | page-free | device + QEMU control | Redmi K50 Ultra — Global `OS2.0.206.0`–`OS3.0.6.0` |
+| `5.15.178-android13-8-00006-g0c6055fd2d8b-ab13363910` | multicast_waiter | page-free | device | Motorola Moto G04 (`lion`) — GitHub issue #50 |
 | `5.15.194-android13-8-00019-gf4321180a397-ab15212794` | multicast_waiter | page-free | QEMU | Xiaomi 13 |
 | `6.1.25-android14-11-g8744d1c0cf31-ab10888519` | select_stack | page-free | QEMU | Xiaomi 14 |
 | `6.1.25-android14-11-g9f6af9a6c2cc-ab11205628` | select_stack | page-free | QEMU | Xiaomi 14 |
@@ -48,7 +49,8 @@ module-only profiles follow in their own section.
 | `6.1.115-android14-11-gfaa9b1b32a11-ab13269000` | select_stack | page-free | QEMU | Redmi Note 14 Pro 5G / POCO X7 |
 | `6.1.118-android14-11-ga3b9c44908dd-ab13320413` | select_stack | page-free | QEMU | Redmi Note 15 Pro+ |
 | `6.1.118-android14-11-gca0ef6d17716-ab13624819` | select_stack | page-free | QEMU | Xiaomi 14 |
-| `6.1.134-android14-11-o-gd252f36df142` | multicast_waiter (compat) | page-free | reporter's device (route gate pending) | Realme Neo7 |
+| `6.1.128-android14-11-o-g9f6b860b6402` | multicast_waiter (compat) | page-free | device (sigreturn, timer; default compat route untested) | Realme Narzo 70 Turbo 5G — GitHub issue #8 |
+| `6.1.134-android14-11-o-gd252f36df142` | multicast_waiter (compat) | page-free | device (sigreturn; default compat route untested) | Realme Neo7 |
 | `6.1.138-android14-11-g0c3d559bcd85-ab14529422` | select_stack | page-free | QEMU | Xiaomi 14 |
 | `6.1.138-android14-11-g151cf2b6bfbe-ab13719792` | tcp_zerocopy | page | unverified | Lenovo Xiaoxin Pad Pro 12.7 (TB375FC) |
 | `6.1.138-android14-11-g2ecae636cf9b-ab14676408` | tcp_zerocopy | page | unverified | Lenovo Yoga Tab Plus (TB520FU) |
@@ -90,6 +92,7 @@ module-only profiles follow in their own section.
 | `6.12.23-android16-5-g75e9b1c7ae7c-abogki463945075-4k` | select_stack | page-free | QEMU | Xiaomi 17 / 17 Pro / 17 Pro Max / 17 Ultra |
 | `6.12.23-android16-5-gf1bdb13583da-ab13761046-4k` | select_stack | page-free | QEMU | Red Magic 11 Pro, Tablet 5 Pro |
 | `6.12.30-android16-5-g6e872b4863d6-ab13847919-4k` | select_stack | page-free | QEMU (9/10) | REDMI Note 15 4G, POCO M6 Pro 4G, Redmi Note 14 4G — HyperOS 3 |
+| `6.12.38-android16-5-abA165MUBSBDZH6-4k` | select_stack; pipeline DirtyFrag | page-free | QEMU (9/10) | Samsung Galaxy A16 4G (SM-A165M) |
 | `6.12.38-android16-5-g3c4da6410bcb-ab13872285-4k` | select_stack | page-free | QEMU (9/10) | Xiaomi 13T |
 
 ## Timer-only and module-only profiles
@@ -99,7 +102,9 @@ These carry no native GhostLock route; the app runs their engine instead.
 | Kernel (`uname -r`) | Engine | Verified | Devices |
 |---|---|---|---|
 | `5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348` | timer (CVE-2026-98260) | device (timer gate) | Redmi K50 Ultra — Global `OS3.0.7.0` |
-| `5.15.194-android13-8-00038-g853eb7b6b965-ab15936612` | timer (CVE-2026-98260) | QEMU | Honor 400 (DNY-NX9) |
+| `5.15.194-android13-8-00038-g853eb7b6b965-ab15936612` | timer (CVE-2026-98260) | device | Honor 400 (DNY-NX9) — GitHub issue #39 |
+| `6.6.118-android15-8-g0908354dac1b-ab16143355-4k` | timer (CVE-2026-98260) | device | Xiaomi 15T Pro (`klimt`) — GitHub issue #11 |
+| `6.18.21-android17-5-o-g4db87b1471c8-4k` | timer (CVE-2026-98260) | device | OPPO A5 Pro 5G (CPH2695) — GitHub issue #21 |
 | `6.6.127-android15-8-g3b723d0e8507-abogki558077879-4k` | timer (CVE-2026-98260) | QEMU | iQOO Z10 Turbo+ (PD2507) |
 | `6.1.145-android14-11-maybe-dirty` | timer (CVE-2026-98260) | QEMU | vivo iQOO 12 (V2307A) — GitHub issue #13 |
 | `6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k` | timer (CVE-2026-98260) | QEMU | REDMI K90 Pro Max / POCO F8 Ultra — OS4 `OS4.0.4`–`OS4.0.6` |

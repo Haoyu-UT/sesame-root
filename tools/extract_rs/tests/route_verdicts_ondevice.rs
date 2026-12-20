@@ -122,10 +122,12 @@ fn tcp_verdicts_match_the_family_expectations() {
                 "{release}: 5.10 must be infeasible: {line}"
             );
         } else if release.starts_with("6.1.") {
-            if release.starts_with("6.1.134-") {
-                /* tcp_zerocopy_receive is inlined on this build; the derived
+            if release.starts_with("6.1.134-") || release.starts_with("6.1.128-") {
+                /* tcp_zerocopy_receive is inlined on these builds; the derived
                  * relation (and the wrapper's inlined __sys_getsockopt chain)
-                 * makes the route Infeasible. */
+                 * makes the route Infeasible. 6.1.128 (Realme Narzo 70 Turbo,
+                 * issue #8): zc local is -368 bytes off the waiter relation
+                 * (cap 0x40), measured on the exact Image. */
                 assert!(
                     line.contains(" infeasible "),
                     "{release}: the inlined tcp_zerocopy_receive image must be \

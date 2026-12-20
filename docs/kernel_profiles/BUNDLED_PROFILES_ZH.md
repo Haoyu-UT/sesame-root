@@ -2,11 +2,11 @@
 
 > 英文版：[BUNDLED_PROFILES.md](BUNDLED_PROFILES.md)
 
-APK 内置 **78 份内核配置**，另有四份内核族模板。内置配置只按 `uname -r` 的完整字符串精确匹配，
+APK 内置 **83 份内核配置**，另有四份内核族模板。内置配置只按 `uname -r` 的完整字符串精确匹配，
 不做模糊匹配；列表之外的内核，可以用本机镜像自行生成配置（见 README 的「自行生成配置」）。权威
 列表是 `app/src/main/assets/kernel_profiles/index.conf`，本页只是它的可读版本。
 
-78 份里，71 份跑原生路线（63 份完全免页面、1 份半页面、7 份基于页面）；5 份只跑定时器
+83 份里，74 份跑原生路线（66 份完全免页面、1 份半页面、7 份基于页面）；7 份只跑定时器
 （CVE-2026-98260），2 份只跑模块链（DirtyFrag）。原生路线见下表，定时器与模块链配置另列一节。
 
 - **路线**：这份配置实际跑的路线。标「兼容」的 `select_stack` / `multicast_waiter`，指的是
@@ -36,6 +36,7 @@ APK 内置 **78 份内核配置**，另有四份内核族模板。内置配置�
 | `5.10.226-android12-9-00047-g4968e29b7f92-ab12786767` | select_stack | 完全免页面 | QEMU | Redmi Note 11T Pro / POCO X4 GT，HyperOS `OS2.0.7.0` / `OS2.0.12.0`；Redmi Note 14 4G，HyperOS `OS2.0.202.0`–`OS2.0.209.0` |
 | `5.10.236-android12-9-00020-gf997514b333d-ab13743839` | select_stack | 完全免页面 | QEMU | Redmi Note 14 4G，HyperOS `OS2.0.207.0`–`OS2.0.214.0` |
 | `5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284` | select_stack | 完全免页面 | 设备 + QEMU 对照 | Redmi K50 Ultra，Global `OS2.0.206.0`–`OS3.0.6.0` |
+| `5.15.178-android13-8-00006-g0c6055fd2d8b-ab13363910` | multicast_waiter | 完全免页面 | 设备 | Motorola Moto G04（`lion`），GitHub issue #50 |
 | `5.15.194-android13-8-00019-gf4321180a397-ab15212794` | multicast_waiter | 完全免页面 | QEMU | Xiaomi 13 |
 | `6.1.25-android14-11-g8744d1c0cf31-ab10888519` | select_stack | 完全免页面 | QEMU | Xiaomi 14 |
 | `6.1.25-android14-11-g9f6af9a6c2cc-ab11205628` | select_stack | 完全免页面 | QEMU | Xiaomi 14 |
@@ -46,7 +47,8 @@ APK 内置 **78 份内核配置**，另有四份内核族模板。内置配置�
 | `6.1.115-android14-11-gfaa9b1b32a11-ab13269000` | select_stack | 完全免页面 | QEMU | Redmi Note 14 Pro 5G / POCO X7 |
 | `6.1.118-android14-11-ga3b9c44908dd-ab13320413` | select_stack | 完全免页面 | QEMU | Redmi Note 15 Pro+ |
 | `6.1.118-android14-11-gca0ef6d17716-ab13624819` | select_stack | 完全免页面 | QEMU | Xiaomi 14 |
-| `6.1.134-android14-11-o-gd252f36df142` | multicast_waiter（兼容） | 完全免页面 | 报告者设备（路线单元门待跑） | Realme Neo7 |
+| `6.1.128-android14-11-o-g9f6b860b6402` | multicast_waiter（兼容） | 完全免页面 | 设备（sigreturn、timer；默认兼容路线未验证） | Realme Narzo 70 Turbo 5G，GitHub issue #8 |
+| `6.1.134-android14-11-o-gd252f36df142` | multicast_waiter（兼容） | 完全免页面 | 设备（sigreturn；默认兼容路线未验证） | Realme Neo7 |
 | `6.1.138-android14-11-g0c3d559bcd85-ab14529422` | select_stack | 完全免页面 | QEMU | Xiaomi 14 |
 | `6.1.138-android14-11-g151cf2b6bfbe-ab13719792` | tcp_zerocopy | 完全页面 | 未验证 | Lenovo Xiaoxin Pad Pro 12.7 (TB375FC) |
 | `6.1.138-android14-11-g2ecae636cf9b-ab14676408` | tcp_zerocopy | 完全页面 | 未验证 | Lenovo Yoga Tab Plus (TB520FU) |
@@ -88,6 +90,7 @@ APK 内置 **78 份内核配置**，另有四份内核族模板。内置配置�
 | `6.12.23-android16-5-g75e9b1c7ae7c-abogki463945075-4k` | select_stack | 完全免页面 | QEMU | Xiaomi 17 / 17 Pro / 17 Pro Max / 17 Ultra |
 | `6.12.23-android16-5-gf1bdb13583da-ab13761046-4k` | select_stack | 完全免页面 | QEMU | Red Magic 11 Pro、Tablet 5 Pro |
 | `6.12.30-android16-5-g6e872b4863d6-ab13847919-4k` | select_stack | 完全免页面 | QEMU（9/10） | REDMI Note 15 4G、POCO M6 Pro 4G、Redmi Note 14 4G，HyperOS 3 |
+| `6.12.38-android16-5-abA165MUBSBDZH6-4k` | select_stack；DirtyFrag 管线 | 完全免页面 | QEMU（9/10） | Samsung Galaxy A16 4G（SM-A165M） |
 | `6.12.38-android16-5-g3c4da6410bcb-ab13872285-4k` | select_stack | 完全免页面 | QEMU（9/10） | Xiaomi 13T |
 
 ## 定时器与模块链配置
@@ -97,7 +100,9 @@ APK 内置 **78 份内核配置**，另有四份内核族模板。内置配置�
 | 内核（`uname -r`） | 引擎 | 验证程度 | 机型 |
 |---|---|---|---|
 | `5.10.246-android12-9-00021-gc9ff65e4f0d7-ab15866348` | 定时器（CVE-2026-98260） | 设备（定时器门禁） | Redmi K50 Ultra，Global `OS3.0.7.0` |
-| `5.15.194-android13-8-00038-g853eb7b6b965-ab15936612` | 定时器（CVE-2026-98260） | QEMU | Honor 400（DNY-NX9） |
+| `5.15.194-android13-8-00038-g853eb7b6b965-ab15936612` | 定时器（CVE-2026-98260） | 设备 | Honor 400（DNY-NX9），GitHub issue #39 |
+| `6.6.118-android15-8-g0908354dac1b-ab16143355-4k` | 定时器（CVE-2026-98260） | 设备 | Xiaomi 15T Pro（`klimt`），GitHub issue #11 |
+| `6.18.21-android17-5-o-g4db87b1471c8-4k` | 定时器（CVE-2026-98260） | 设备 | OPPO A5 Pro 5G（CPH2695），GitHub issue #21 |
 | `6.6.127-android15-8-g3b723d0e8507-abogki558077879-4k` | 定时器（CVE-2026-98260） | QEMU | iQOO Z10 Turbo+（PD2507） |
 | `6.1.145-android14-11-maybe-dirty` | 定时器（CVE-2026-98260） | QEMU | vivo iQOO 12（V2307A）— GitHub issue #13 |
 | `6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k` | 定时器（CVE-2026-98260） | QEMU | REDMI K90 Pro Max / POCO F8 Ultra，OS4 `OS4.0.4`–`OS4.0.6` |
