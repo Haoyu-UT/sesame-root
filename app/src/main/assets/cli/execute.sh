@@ -115,13 +115,22 @@ fi
 
 LOG="$WORK/execute.log"
 RC_FILE="$WORK/.execute_rc"
-rm -f "$RC_FILE"
+rm -f "$RC_FILE" "$LOG"
+: > "$LOG"
 printf 'Running GhostLock with mode=ghostlock (log: %s)\n' "$LOG"
 set +e
-{
-    "$GHOSTLOCK" --load-prebuilt-profile "$TRANSPORT" --dump-kernel-log "$WORK/debug" 2>&1
-    printf '%s\n' "$?" > "$RC_FILE"
-} | tee "$LOG"
+# Follow the log file instead of piping the native's stdout: the parked root
+# worker inherits stdout, so a pipe to tee would never see EOF.
+tail -n +1 -f "$LOG" &
+TAIL_PID=$!
+"$GHOSTLOCK" --load-prebuilt-profile "$TRANSPORT" --dump-kernel-log "$WORK/debug" >> "$LOG" 2>&1 &
+GHOST_PID=$!
+wait "$GHOST_PID"
+RC=$?
+printf '%s\n' "$RC" > "$RC_FILE"
+sleep 0.2
+kill "$TAIL_PID" 2>/dev/null
+wait "$TAIL_PID" 2>/dev/null
 set -e
 RC=$(cat "$RC_FILE" 2>/dev/null || true)
 [ -n "$RC" ] || RC=1
