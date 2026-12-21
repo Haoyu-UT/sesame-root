@@ -1,7 +1,9 @@
 # Timer route — the runtime slide's low 21 bits (physical-load misalignment) in the site scans (plan, 2026-12-21)
 
-**Status: draft for operator approval — no code yet.** Level: **L** (attack-critical path: the
-timer scanners select the victim pointer, the fake-mode task pointer and `g_slide`; `src/timer/
+**Status (2026-12-21): operator-approved and implemented; QEMU gate passes on 5.10.236, 5.10.246,
+6.1.138, 6.6.66, 6.12.69 and 6.18.21 (aligned control, `text_offset` misalignment sweep and
+random KASLR boots). Device gate (issue #61 Y03 build) open.** Level: **L** (attack-critical path:
+the timer scanners select the victim pointer, the fake-mode task pointer and `g_slide`; `src/timer/
 timer.c`). No profile, extractor or wire-format change.
 
 **Source:** GitHub issue [`Haoyu-UT/sesame-root#61`](https://github.com/Haoyu-UT/sesame-root/issues/61)
@@ -249,25 +251,62 @@ Gates per `AGENTS.md` (this is attack-critical native timer code):
    the baseline `build/native/ghostlock` shows the attack binary unchanged (only `timer.c` +
    test files change; record the binary md5).
 2. **Host unit tests**: the `timer_slide_pick()` table above.
-3. **QEMU aligned control**: unpatched 5.10.236 diting Image + bundled profile, `leak` and `fake`:
-   markers and results equal to the pre-change baseline (capture baseline before the edit).
+3. **QEMU aligned control**: unpatched 5.10.236 diting Image + bundled profile, `leak`: no
+   `[base] slide` line (strict path), markers and results equal to the pre-change baseline.
 4. **QEMU misaligned reproducer**: 5.10.236 Image with `text_offset = 0x80000`:
    - pre-fix (recorded 2026-12-21): `want_low21=0x7bd00`, sample `0xfbd00`, `base calibration
      failed`;
    - post-fix `leak` (`nokaslr`): `[base] slide ... low21=0x80000`, calibration succeeds, leak
-     succeeds (`[+] leak-only run complete`);
-   - post-fix `fake` (KASLR on): calibration succeeds, `[cred]` attempt finds `R` and `task`,
-     plant log `slide=0x…80000` (full KASLR + misalignment), run completes.
-5. **Other misalignment values**: `text_offset = 0x1000` and `0x180000` in `leak` → calibration
-   succeeds; `0x1ff000` tests low21 wrap/carry.
+     succeeds (`[+] leak-only run complete`), including `task_recs=1`;
+   - post-fix KASLR-on `leak` (same initramfs, `nokaslr` dropped from the append): two boots give
+     different full slides with the same low21 `0x80000`, each equal to the kernel's own
+     `SYM selinux_state − static` (`kernel-delta`). (`fake` mode is not used as the gate because
+     the aligned control panics at the `fake_uid` stage with the baseline binary too — see §5a.)
+5. **Other misalignment values**: `text_offset = 0x10000` and `0x180000` in `leak` → calibration
+   succeeds; `0x1ff000` tests low21 wrap/carry. (Offsets below ~0x8000 overlap the DTB QEMU places
+   at the RAM base — `0x1000`/`0x2000` produce no console — so `0x10000` is the smallest probe.)
 6. **Cross-family aligned and misaligned controls**: one entry per family from the store
-   (5.10.246-00021, 6.1.138, 6.6.66, 6.12.69, 6.18.21) in `fake` mode aligned → unchanged; 5.10.246
-   (and one 6.18 entry for the `__string` record layout) with `text_offset = 0x80000` → calibration
-   succeeds.
+   (5.10.246-00021, 6.1.138, 6.6.66, 6.12.69, 6.18.21) in `leak` mode aligned → unchanged;
+   5.10.246 and 6.18 (the `__string` record layout) with `text_offset = 0x80000` → calibration
+   succeeds and the leak (including `scan_task_allocs`) completes; each with two KASLR-on boots
+   whose slide matches the kernel's own `SYM selinux_state` minus the static profile value.
 7. **Device gate**: the vivo Y03 report (issue #61) on a build carrying the fix — base calibration
    succeeds (`[base] slide ... low21=0x80000`), or an MTK device with a misaligned load; the diting
    control device must still complete as before (`slide` low21 = 0). The diting is 2 MiB-aligned,
    so it is the aligned control, not the misaligned witness.
+
+## 5a. Results (2026-12-21)
+
+`sh scripts/qemu-timer-slide-gate.sh` (diting 5.10.236 Image + bundled golden profile, current
+`build/native/timer`):
+
+```text
+ok   offset 0 (aligned control): strict path, leak complete
+ok   offset 0x80000: [base] slide boot=0x80000 low21=0x80000 site=0xffffffc0082fbd00 count=512 second=0 candidates=512 made=512
+ok   offset 0x10000: [base] slide boot=0x10000 low21=0x10000 site=0xffffffc00828bd00 count=512 second=0 candidates=512 made=512
+ok   offset 0x180000: [base] slide boot=0x180000 low21=0x180000 site=0xffffffc0083fbd00 count=512 second=0 candidates=512 made=512
+ok   offset 0x1ff000: [base] slide boot=0x1ff000 low21=0x1ff000 site=0xffffffc00847ad00 count=512 second=0 candidates=512 made=512
+ok   kaslr 1 (offset 0x80000): boot=0x2ff7480000 low21=0x80000 kernel-delta=0x2ff7480000
+ok   kaslr 2 (offset 0x80000): boot=0x28da080000 low21=0x80000 kernel-delta=0x28da080000
+qemu-timer-slide-gate: ok
+```
+
+Cross-family (`--offsets "0 0x80000"`, each also two KASLR boots; 6.12/6.18 with
+`EXTRA=android_arch_task_struct_size=512`, 6.18 with `CPU=max`): 5.10.246-00021
+(`0x1e53880000` / `0x2fa8c80000`), 6.1.138 (`0x29b5e80000` / `0x14e6480000`), 6.6.66
+(`0x1127e80000` / `0x1104a80000`), 6.12.69 (`0x11e1e80000` / `0x2953e80000`), 6.18.21
+(`0x1b1e280000` / `0x12ec480000`) — all pass, all leak runs find `R` and `task_recs=1`, and every
+boot's slide equals `SYM selinux_state − static` with low21 `0x80000`.
+
+Build gates: `make -C src timer` (0 warnings), `make -C src native-host-tests` (all pass, including
+`timer_slide_test`), `make -C src lint-tidy` exit 0; `build/native/ghostlock` md5 unchanged
+(`5419c8c8b6288ad24e020cd2b6f13b12`) before/after.
+
+Note: QEMU `fake` mode on the aligned control panics at the `fake_uid` stage in
+`selinux_bprm_creds_for_exec`/`security_compute_sid` with the **baseline** `HEAD` timer binary
+too (verified 2026-12-21), so the gate uses `leak` mode and a KASLR-on `leak` boot (dropping
+`nokaslr` from the append) to check the random slide. Evidence:
+`external/port/issue61-slide-qemu-2026-12-21/`.
 
 ## 6. Compatibility and rollback
 
@@ -297,11 +336,11 @@ here).
 
 ## 8. Progress
 
-- [ ] Operator approval of this plan
-- [ ] `src/timer/slide_scan.h` + `timer_slide_test.cpp` + Makefile
-- [ ] `src/timer/timer.c` bootstrap and adjusted low21 comparisons
-- [ ] `scripts/qemu-timer-slide-gate.sh`
-- [ ] Build gates + host tests
-- [ ] QEMU aligned control, misaligned 0x80000/0x1000/0x180000/0x1ff000, cross-family controls
+- [x] Operator approval of this plan
+- [x] `src/timer/slide_scan.h` + `timer_slide_test.cpp` + Makefile
+- [x] `src/timer/timer.c` bootstrap and adjusted low21 comparisons
+- [x] `scripts/qemu-timer-slide-gate.sh`
+- [x] Build gates + host tests
+- [x] QEMU aligned control, misaligned 0x80000/0x10000/0x180000/0x1ff000, cross-family controls
 - [ ] Device gate (issue #61 Y03 build; diting aligned control)
-- [ ] Evidence record filed under `external/port/` and memo updated
+- [x] Evidence record filed under `external/port/issue61-slide-qemu-2026-12-21/`
