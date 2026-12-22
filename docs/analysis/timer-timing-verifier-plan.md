@@ -1,14 +1,38 @@
-# Timer route — timing verifier, adaptive exit lever, and app surfacing (plan, 2026-12-21)
+# Timer route — timing verifier, adaptive exit lever, `timer.exit_files` and app surfacing (plan, 2026-12-21; decisions folded 2026-12-23)
 
 **Status: draft for operator approval — no code yet.** Level: **L** (attack-critical path: the
-plant/store gate in `src/timer/timer.c`; cross Native↔Kotlin contract for a new terminal marker
-and the app's outcome/UI). This plan is the follow-up to the issue #60 diagnosis
+plant/store gate in `src/timer/timer.c`; cross Native↔Kotlin contract for a new terminal marker,
+the app's outcome/UI, and the optional profile field `timer.exit_files` with its one-field
+document editor). This plan is the follow-up to the issue #60 diagnosis
 (`external/github_error_reports/6.6.127-android15-8-g9219fdbf541a-ab16467006-4k/README.md`):
 on a vivo V80 6.6.127 every plant reaped and logged `write mode=…` but **no store landed**
 (`enforce=1` on 6/6 SELinux plants) because the killer's `SIGKILL` arrived after the gate's
 second hold had returned (`kill − h2e` = +3.5…+99.8 ms in 12/12 plants). The rendezvous miss is
 deterministic from stamps the tool already records; today `run_plant()` still sets
 `res->ok = 1` and `TIMER_PLANT_OK` on the reap.
+
+**Settled by the operator (2026-12-23, all "A"):**
+
+- `timer.exit_files` is the optional profile field (path `timer.exit_files`, decimal
+  `0..=13000`; absent/`null` = **auto**, integer = **manual**). **Manual = fixed**: the tool
+  uses exactly that value and never retunes; only auto retunes. The diagnostic env
+  `TIMER_EXIT_FILES` also means fixed and overrides the profile.
+- The only user control is a **one-field document editor**, never an override layer: editing
+  the personal (imported) copy writes directly into `filesDir/profiles/imported_profile.conf`;
+  editing a bundled or hand-picked builtin profile **copies it first** (creating the personal
+  copy) and then edits that copy. No editor for any other field.
+- Saving an edit **rewrites the document canonically** from the parsed tree (comments and
+  formatting of the original imported file are lost; the original SAF file is never touched).
+- Copy-on-edit is announced by an **inline hint** in the edit dialog plus a toast; no extra
+  confirmation dialog. "Clear external profile" reverts to the bundled/builtin document.
+- UI placement: **Advanced → Parameters**, one "Timer timing" card shown only when the
+  resolved document has a `timer` block; state shown as Auto (default) or Manual: N.
+- Placement of the tuner: the adaptive retune is **native, parent-side in the timer tool**
+  (`src/timer/arm_mode.h` pure policy + `timer.c` state); the UI only carries the profile field,
+  the log lines and the terminal timing outcome.
+
+Still open (see §7): retune constants (α, floor, cap), core-state retune gating, whether the app
+gets a distinct `TimingMiss` outcome code, and the early-rejection optimization.
 
 ## 1. Problem
 
@@ -47,16 +71,22 @@ deterministic from stamps the tool already records; today `run_plant()` still se
 5. Keep the critical-window rule: no new syscalls or logs in any actor (exec thread, killer,
    gate, locker, leader, observer); the verifier and the retune are parent-side, after the
    reap/zombie and outside the window.
+6. Give the user exactly one durable control — the optional profile field `timer.exit_files`
+   (auto or a fixed manual value) — editable through a one-field editor that writes the
+   document itself (the personal copy; a bundled/builtin source is copied first). No override
+   layer, no migration surface.
 
 **Non-goals**
 
-- No user-facing setting or UI control for `TIMER_EXIT_FILES`, `gate.vmas`, or any timing
-  knob. Defaults and the in-run retune are product behaviour; a diagnostic env may stay
-  lab-only, never app-set.
-- No profile/schema change (no per-kernel timing field in this slice; see §7).
+- No sparse override / persisted edit layer, and no profile editor beyond the one
+  `timer.exit_files` field (the old general editor stays deleted). No migration of old
+  override data — there is none.
+- No user-facing control for `gate.vmas`, the arm mode, the retune constants, or any other
+  timing knob. The diagnostic env knobs stay lab-only, never app-set.
 - No change to the hold mechanism, the killer's trigger, the arm semantics (`h1`/`d`), the
   spray, or CPU allocation.
-- No change to the native GhostLock/DirtyFrag route or to the profile extractor.
+- No change to the native GhostLock/DirtyFrag route or to the profile extractor (it never
+  emits `timer.exit_files`: it is not an image fact).
 
 ## 3. Verifier design (native)
 
@@ -157,11 +187,29 @@ acceptance, not just logging.
 
 ### 3.4 Adaptive exit lever (retune)
 
-State: parent-side globals, reset per run (the process is fresh per run), seeded by the current
-per-trigger defaults: `g_exit_files` (killable 13000, core_state 6000). The forked target child
-reads `g_exit_files` at its exit-lever prep each plant (it is forked in `run_plant` after the
-parent updates the value; verify in the implementation and rely on the existing `[stage] …
-files=` prep count as the per-plant proof). Never raised in this slice; `gate.vmas` untouched.
+State: parent-side globals, reset per run (the process is fresh per run). The starting value
+and whether the lever may move are decided at profile load (§4.3):
+
+- **auto** (`timer.exit_files` absent or `null`, and no `TIMER_EXIT_FILES` env): `g_exit_files`
+  starts at the compiled per-trigger default (killable 13000, core_state 6000), `g_exit_fixed
+  = 0`; the retune below may lower it in-run.
+- **manual** (`timer.exit_files = N`, a number, or the diagnostic env `TIMER_EXIT_FILES=N`): the
+  tool uses exactly N, `g_exit_fixed = 1`; the verifier still classifies a timing miss and fails
+  closed, but **never retunes** (manual = fixed, the settled decision). Env takes precedence
+  over the profile.
+- The tool logs which mode it runs in, e.g. `[+] exit lever: manual 4000 (fixed)` or
+  `[+] exit lever: auto seed=13000 (retunable)`, before the first plant.
+
+The forked target child reads `g_exit_files` at its exit-lever prep each plant (it is forked in
+`run_plant` after the parent updates the value; verify in the implementation and rely on the
+existing `[stage] … files=` prep count as the per-plant proof). Never raised in this slice;
+`gate.vmas` untouched.
+
+Retune applies only in **auto** (`!g_exit_fixed`). In manual/fixed mode a HOLD_SHORT plant is
+logged and retried with the same value while the stage budget lasts (the hold varies plant to
+plant, so a value on the edge can still land); if no plant lands, the terminal
+`[!] timing: %s, exit_files fixed at %d (hold_us=… lever_us=…)` line is emitted and the stage
+fails closed. No silent change of a manual value.
 
 On a verified `TIMER_TIMING_HOLD_SHORT` with `hold_ns = h2e − h1` and
 `lever_ns = kill − h1` (fallback `gone − h1` if `kill` is absent; both computed from the
@@ -185,7 +233,9 @@ new_files    = clamp(new_files, TIMER_EXIT_FILES_FLOOR, g_exit_files)
 - Log once per retune (parent-side, after reap):
   `[verify] retune exit_files %d->%d (hold_us=%llu lever_us=%llu margin_us=%lld)`.
 - Sticky for the rest of the run; the next plant uses the new value and its `[stage] … files=`
-  must show it. No cross-run/boot persistence in this slice (§7).
+  must show it. The retune is **not** written back to the profile or persisted across
+  runs/boots: the durable control is the profile field `timer.exit_files` (manual), set by the
+  user through the one-field editor or shipped in a measured golden (§4.3, §7 Q4).
 - Core state trigger: classification and the `[verify]` lines apply to it, but the automatic
   retune is **enabled for `killable` in this slice**; `core_state` stays log/verifier-only
   until its own device/QEMU gate (its crash-release ordering has its own invariants,
@@ -209,7 +259,8 @@ new_files    = clamp(new_files, TIMER_EXIT_FILES_FLOOR, g_exit_files)
 The app already tails the timer log (`GhostlockUserService.tailTimerLog`), displays every line
 on the log screen, and exports the log in the report. So the verifier lines (`[verify] …`,
 `[!] timing: …`) are visible and exportable with **no log-screen change**; the UI work is the
-terminal outcome and the user-facing failure text.
+terminal outcome, the user-facing failure text and the one-field `timer.exit_files` editor
+(§4.3).
 
 ### 4.1 Native↔Kotlin marker contract
 
@@ -231,37 +282,126 @@ terminal outcome and the user-facing failure text.
 | `app/src/main/res/values/strings.xml`, `values-zh/strings.xml` | `timer_timing_title`, `timer_timing_message`, `timer_notif_timing_text` (en + zh); message: the write missed its timing window and automatic tuning ran out; reboot before retrying, and export the report if it repeats |
 | `app/src/test/kotlin/com/sesame/app/shizuku/TimerVerdictTest.kt` | new cases: the `[!] timing:` line before the park line → 5; old-native log (no timing line) → 2; a timing line after the park line is not needed (first verdict wins); existing cases unchanged |
 | `app/src/main/kotlin/com/sesame/app/data/RunLogStore.kt` / `AndroidGhostlockRepository.kt` (optional, slice 2) | append `timer.timing=hold-short` (and the final `exit_files`) to the run `meta` when the terminal `[!] timing:` line is seen, so exports carry it without grepping the log |
+| `app/src/main/kotlin/com/sesame/app/data/AndroidProfileConfigController.kt`, `domain/repository/ProfileConfigController.kt`, `ExternalProfileStore.kt` | the one-field document editor (§4.3): `setTimerExitFiles(release, deviceRelease, value: Int?)` with the bundled/builtin copy-on-edit and transactional verify; reuse `ExternalProfileStore` atomic write and `ProfileDocumentParser`/`HoconSupport` |
+| `app/src/main/kotlin/com/sesame/app/ui/AdvancedUI.kt`, `ui/GhostlockViewModel.kt`, `ui/State/…`, `ui/FieldLabels.kt`, `res/values/strings.xml`, `res/values-zh/strings.xml` | the Parameters "Timer timing" card + Auto/Manual edit dialog (inline copy hint, toast), `field_timer_exit_files` label and en/zh strings (§4.3) |
+| `profile-core/src/main/kotlin/com/sesame/app/data/profile/Timer98260.kt` | `TimerBlock.exitFiles: Long?` (null = auto/absent) for typing/display |
+| `tools/extract_rs/src/validate.rs` | `OPTIONAL_TIMER_KEYS = ["exit_files"]` in the timer key sets: `null` or integer `0..=13000`; absent stays valid |
+| `app/src/test/kotlin/com/sesame/app/…` | editor tests (§5): in-place edit, bundled→copy, list-form/other-release preservation, rejection rollback, auto reset, single-field diff |
 
 **UI explicitly not changed / not added**
 
-- No setting, switch, or profile field for `TIMER_EXIT_FILES` / gate VMAs / timing mode. The
-  defaults plus the in-run retune are product behaviour; a debug-build-only env override (in
-  the `BuildConfig.DEBUG` block beside `TIMER_OBS_HIST`) is acceptable for lab series only and
-  never set in release.
+- No control for `gate.vmas`, the arm mode, the retune constants, or any timing value other
+  than `timer.exit_files`; no override layer; the old general profile editor stays deleted.
+  The diagnostic env overrides (`TIMER_EXIT_FILES`, `TIMER_VERIFY`, …) stay lab-only and are
+  never app-set.
 - No new screen; the log screen shows the `[verify]`/`[!] timing:` lines as plain log lines.
+  The only profile UI addition is the one card/dialog in Advanced → Parameters (§4.3).
 - The existing "reboot first / one attempt per boot" gate is unchanged — a timing-miss park
   still leaves the boot dirty (`ParkedFailure` semantics), and the timing dialog says so.
 - `rootedEvidence()` is unchanged; code 5 is a failure, never rooted.
+
+### 4.3 Profile field `timer.exit_files` and the one-field document editor
+
+**The field (settled 2026-12-23).**
+
+- Path: `timer.exit_files` — optional under the `timer` block (`timer { … exit_files = null }`,
+  JSON `"timer": { …, "exit_files": 4000 }`). Absent or `null` = **auto**; an integer =
+  **manual**. Range `0..=13000`, decimal. The extractor never emits it (not an image fact);
+  existing profiles and goldens are unchanged when the key is absent
+  (`ship_golden_profiles.py --check` unaffected; a measured golden may carry it later).
+- Semantics (provenance order: env `TIMER_EXIT_FILES` > profile number > compiled default):
+  - auto: compiled per-trigger default (13000 killable / 6000 core_state) seeds the lever and
+    the verifier may retune it down in-run (§3.4);
+  - manual (or env): the exact value, fixed — no retune; the verifier still classifies a miss
+    and fails closed (§3.4).
+- Plumbing: `tools/extract_rs/src/validate.rs` (`OPTIONAL_TIMER_KEYS`, `check_keys`, null or
+  0..=13000); `PROFILE_SCHEMA.md` (+`_ZH`) `timer` block; `src/timer/profile_fields.h/.c`
+  (`timer_keys` + `opt_u64` into `exit_files` + `has_exit_files`; `null`/absent clears it);
+  `src/timer/timer.c` (mode selection, `g_exit_fixed`, log line); `Timer98260.TimerBlock`
+  (`exitFiles: Long?`); `FieldLabels` (`timer.exit_files` → new string). The shared
+  `src/core/profile/json_profile.cpp` does not descend into `timer` and needs no change;
+  `ProfileTransport.render` passes the document field through untouched.
+
+**The editor — a document edit, never an override layer (settled).**
+
+There is no in-app profile editor today (deleted in `5530aae4`); this adds exactly one field
+surface. The document is the only state: no persisted edit layer, no merge, no migration.
+
+- **Active source = personal (imported) copy**: read `filesDir/profiles/imported_profile.conf`,
+  parse entries with the bundled include resolver, find the running release's entry (a
+  list-form document stays a list and every other release's entry is preserved), set
+  `timer.exit_files` to the value or `null`, render canonically (`HoconSupport.render`), run
+  the existing `verifyProfile` gate, and replace the copy atomically
+  (`ExternalProfileStore.writeImportedProfile`: temp + fsync + rename). On rejection nothing is
+  written and the dialog reports the `timer.exit_files` error through the localized label.
+- **Active source = bundled asset or hand-picked builtin**: take that release's document
+  (includes resolved), apply the same single-field edit, render it as a self-contained HOCON
+  document, verify, write it as the personal copy, clear `PrefBuiltinRelease`/`forcedSelection`
+  and select External — the same transactional pattern as `selectExternalProfile` (if the
+  candidate rejects, no copy is created and the bundled/builtin selection is unchanged).
+- **Canonical rewrite (settled)**: saving renders the document from the parsed tree, so
+  comments, blank lines and formatting of the original imported file are lost; the copy becomes
+  app-owned and self-contained. The original file on the SD card is never modified.
+- **Only that field changes**: the rendered result may differ from the input only at
+  `timer.exit_files` (test asserts the map diff); all other keys, values and other-release
+  entries are unchanged.
+- **Way back**: the existing "Clear external profile" action deletes the personal copy and
+  reverts to the bundled/builtin document (the edit is discarded).
+
+**UI placement (Advanced → Parameters).**
+
+- A single **"Timer timing"** card in the existing Parameters screen, shown only when the
+  active resolved document carries a `timer` block (no timer route → no card).
+- The card shows the source (bundled / builtin / personal copy, the screen's existing source
+  state) and the field state: `Exit work: Auto (default)` when absent/`null`, or
+  `Exit work: Manual: N` when set.
+- **Edit…** opens one dialog: `Auto | Manual` segmented control; Manual reveals the numeric
+  field (0–13000, hint naming the compiled default 13000/6000); Save / Cancel; when the source
+  is bundled/builtin the dialog carries the inline hint **"Saving creates your personal copy of
+  this profile"** (settled: no separate confirmation dialog). A successful save shows a toast
+  and the card/source updates; an invalid or rejected value shows the field error and leaves
+  the document and selection untouched. "Reset to auto" saves `null`.
+- Editing is not a run-time action: the change applies to the next timer run (no reboot
+  required for a profile change; the usual one-attempt-per-boot rule is unrelated).
+- Strings (en + `values-zh`): `field_timer_exit_files`, the card/dialog labels (title, auto,
+  manual, value hint, save, cancel, reset-to-auto), the copy hint, the saved toast and
+  validation messages.
 
 ## 5. Tests and gates
 
 - **Native host**: `timer_arm_test` extended for `timer_timing` (OK / HOLD_SHORT / NO_HOLD /
   NO_KILL / ARM, `kill < h2e` vs `kill >= h2e`, missing `gone`, `ed` ignored) and
   `timer_lever_retune` (the V80 vectors, floor clamp, no-up, already-target no-op, `B`
-  subtraction, zero inputs); `make -C src ghostlock` 0 warnings; `make -C src lint-tidy` exit 0;
-  `make -C src native-host-tests` all targets.
-- **App**: `:app:testDebugUnitTest` (TimerVerdictTest and the existing suite); offline
-  `assembleDebug` (JDK 25); both string files compile.
+  subtraction, zero inputs); `timer_profile_test` for the `timer.exit_files` parse (absent,
+  `null`, integer, out-of-range rejected, `has_exit_files` set only for a number) and the mode
+  precedence (env > profile number > compiled default); `make -C src ghostlock` 0 warnings;
+  `make -C src lint-tidy` exit 0; `make -C src native-host-tests` all targets.
+- **Extractor validator**: `cargo test --release --offline` with cases for
+  `timer.exit_files` null / 0 / 13000 / out-of-range / wrong type and for an absent key still
+  valid; existing timer profiles and goldens unchanged.
+- **App**: `:app:testDebugUnitTest` — `TimerVerdictTest` (new cases §4.2); editor tests for
+  `setTimerExitFiles`: in-place edit of a personal copy; bundled/builtin edit copies first and
+  selects External; list-form and other-release entries preserved; rejected value leaves the
+  copy/selection untouched; `null` = auto; the rendered map differs only at `timer.exit_files`;
+  `Timer98260` typed parse; existing suite. Offline `assembleDebug` (JDK 25); both string
+  files compile.
 - **QEMU**: on the gated killable Images (13T 6.6.66, POCO 6.1.138) and the core_state Image
   (diting 5.10.236), run the timer `fake` with the verifier on: every healthy plant classifies
   OK, no retune fires, the chain still completes (no regression), and no contradiction line
   appears. Force the miss path with a diagnostic-only `TIMER_GATE_VMAS=4000` (tiny hold) to see
   `[verify] … timing-miss`, the retune log, and eventually `[!] timing:` + park; confirm the
   parent-side logs stay after reap and the actor syscall sequence is unchanged.
+- **Auto vs manual gate**: on a gated Image, a profile without `timer.exit_files` logs the
+  auto mode and retunes on the diagnostic tiny hold; a profile with `timer.exit_files = 4000`
+  logs `manual 4000 (fixed)`, uses 4000 in `[stage] … files=`, and never logs
+  `[verify] retune`; a manual value that misses emits the terminal `[!] timing: … exit_files
+  fixed at N` line and parks without changing the value. The editor's saved copy is what the
+  timer actually receives (`timer-profile.json` carries `"exit_files": 4000`).
 - **Device**: a fresh-boot run on a gated rig with the diagnostic tiny hold (lab build only)
   to observe the retune on real hardware; and, once the exact V80 `boot.img` is in hand, a
   store-gated run showing `[verify] retune exit_files 13000->…` followed by landing
-  (`enforce=0`, child `uid=0`, handoff ok).
+  (`enforce=0`, child `uid=0`, handoff ok), plus a manual `timer.exit_files` run with the
+  retune silent.
 - **Logs/no-window audit**: diff shows no change in the exec/killer/gate/locker/observer
   functions; `[stage]` line fields unchanged; `[verify]` lines only after reap/zombie.
 
@@ -281,8 +421,24 @@ terminal outcome and the user-facing failure text.
 - **Core-state retune**: deferred pending its own gate; classification only, so no behaviour
   change there in this slice.
 - **Plant cost**: a first miss on a new device costs one plant (~1–2 s on the V80) and then
-  retunes; the value is not persisted across boots in this slice (next boot pays one retune
-  again) — acceptable, or follow-up per §7.
+  retunes; auto is per-run, so the next boot pays one retune again unless the user (or a
+  shipped golden) sets `timer.exit_files` manually to the value that landed — the profile field
+  is the durable path (§4.3).
+- **Manual wrong value**: manual = fixed, so a too-large value parks the boot after the stage
+  retries (fail-closed with the timing outcome) and a too-small value can miss the other edge
+  (read arrives before the hold is granted). Mitigation: the dialog hints the compiled default
+  and range; the auto mode remains the default for every shipped profile that does not set
+  the field.
+- **Editor writes the document**: canonical rewrite loses comments/formatting of the imported
+  source (settled and hinted in the dialog); the bundled asset is never modified; the original
+  SAF file is never touched; a rejected candidate leaves the copy and selection untouched
+  (transactional test). The editor surface is exactly one field — no override layer to migrate
+  or drift.
+- **Profile/schema compatibility**: the field is optional; absent stays valid and existing
+  profiles/goldens are byte-identical. An old build's validator has no `OPTIONAL_TIMER_KEYS`
+  entry and rejects any profile that carries the key as an unknown key, so the validator,
+  native tool and app changes ship together; profiles without the key remain valid for old
+  builds.
 
 ## 7. Open questions for the operator
 
@@ -291,32 +447,47 @@ terminal outcome and the user-facing failure text.
    log-only in this slice (proposed)?
 3. App outcome: distinct code `TimingMiss = 5` + timing dialog/notification strings
    (proposed), or keep `ParkedFailure = 2` and only change the note text?
-4. Persistence of the retuned seed across runs/boots: defer (this plan) or add a
-   `/data/local/tmp/ghostlock-app` cache / a future profile field later?
-5. Early rejection: at the zombie line (`wait_zombie`) a `t_kill >= t_h2_end` plant is already
+4. Early rejection: at the zombie line (`wait_zombie`) a `t_kill >= t_h2_end` plant is already
    known to be a miss; skipping the spray/reap would save 1–2 s per missed plant, but reaping
    without the payload relies on the successful exec having removed the timers. Proposed:
    defer this optimization (measure the verifier first); keep the existing spray+reap path.
+5. Optional slice 2: after an auto retune lands and the run succeeds, offer a one-tap "save
+   this value to my profile" in the result dialog (writes the personal copy through the same
+   one-field editor). Proposed: defer until field data shows how often auto retunes.
 
 ## 8. Files to change (implementation, after approval)
 
-- `src/timer/arm_mode.h` — `timer_timing_class`, `timer_timing`, `timer_timing_eval()`,
-  `timer_lever_retune()`, new `TIMER_PLANT_HOLD_SHORT` outcome and its `timer_arm_next()`
-  entry, host-testable constants.
-- `src/timer/timer.c` — verifier call after reap; `stage_write()` probe parameter and retune
-  state/log; `[verify]` and `[!] timing:` lines; per-run retune counter; no actor changes.
-- `src/core/tests/timer_arm_test.cpp` — vectors for eval/retune/outcome.
-- `app/src/main/kotlin/com/sesame/app/shizuku/TimerVerdict.kt`,
-  `GhostlockUserService.kt`, `ui/GhostlockViewModel.kt`,
-  `app/src/main/res/values/strings.xml`, `values-zh/strings.xml`,
+- **Verifier/tuner (native)**: `src/timer/arm_mode.h` — `timer_timing_class`, `timer_timing`,
+  `timer_timing_eval()`, `timer_lever_retune()`, new `TIMER_PLANT_HOLD_SHORT` outcome and its
+  `timer_arm_next()` entry, host-testable constants; `src/timer/timer.c` — verifier call after
+  reap, `stage_write()` probe parameter, retune state/log, `[verify]` and `[!] timing:` lines,
+  per-run retune counter, `g_exit_fixed`/mode log; `src/core/tests/timer_arm_test.cpp`,
+  `src/core/tests/timer_profile_test.cpp` — vectors for eval/retune/outcome and field/mode
+  parsing.
+- **Profile field (schema/native/app plumbing)**: `tools/extract_rs/src/validate.rs`
+  (`OPTIONAL_TIMER_KEYS`, `check_keys`, range); `src/timer/profile_fields.h/.c`
+  (`has_exit_files`, optional `exit_files`); `profile-core/.../Timer98260.kt`
+  (`TimerBlock.exitFiles`); `app/src/main/kotlin/com/sesame/app/ui/FieldLabels.kt`; docs
+  `docs/kernel_profiles/PROFILE_SCHEMA.md` + `_ZH`; Rust validator tests. No extractor
+  emission; no bundled profile rewrite; `ship_golden_profiles.py --check` unchanged.
+- **One-field editor (app)**: `domain/repository/ProfileConfigController.kt`,
+  `data/AndroidProfileConfigController.kt` (`setTimerExitFiles` transactional copy-on-edit /
+  in-place edit), `data/ExternalProfileStore.kt` (reuse, no change expected),
+  `ui/AdvancedUI.kt` (Parameters card/dialog), `ui/GhostlockViewModel.kt` + state actions,
+  `res/values/strings.xml`, `res/values-zh/strings.xml`, controller/editor unit tests.
+- **App outcome/UI**: `app/src/main/kotlin/com/sesame/app/shizuku/TimerVerdict.kt`,
+  `GhostlockUserService.kt`, `ui/GhostlockViewModel.kt` (dialog/notification/result line),
   `app/src/test/kotlin/com/sesame/app/shizuku/TimerVerdictTest.kt` (and the optional
   `meta` slice).
-- Docs after implementation: update the issue #60 memo's "what would change the verdict" and
-  the timer route docs; no profile/store changes (`ship_golden_profiles.py --check` unchanged).
+- **Docs after implementation**: update the issue #60 memo's "what would change the verdict"
+  and the timer route docs.
 
 ## 9. Rollback
 
-Native: revert the `arm_mode.h` / `timer.c` commits (behavior with the verifier off or on
-healthy plants is identical to today; the only new behavior is on a detected miss). App: revert
-the Kotlin/string commits (old apps already accept the new native line as generic
-`ParkedFailure`). No data, profile, or schema migration.
+Native: revert the `arm_mode.h` / `timer.c` / `profile_fields.*` commits (behavior on healthy
+plants is identical to today; the only new behavior is on a detected miss and on a profile
+carrying the optional field). App: revert the Kotlin/string commits (old apps treat the new
+native `[!] timing:` line as generic `ParkedFailure`; a profile carrying `timer.exit_files`
+would be rejected by an old validator, so the app/validator/native ship together, and profiles
+without the key are unaffected). The editor writes only the personal copy; "Clear external
+profile" returns to the bundled document. No data or profile migration.
