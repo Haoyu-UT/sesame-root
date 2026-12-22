@@ -31,6 +31,13 @@ deterministic from stamps the tool already records; today `run_plant()` still se
   (`src/timer/arm_mode.h` pure policy + `timer.c` state); the UI only carries the profile field,
   the log lines and the terminal timing outcome.
 
+**Refined (2026-12-23):** the verifier keeps a single miss predicate — `hold_short` =
+`t_kill && t_h2_end && t_kill >= t_h2_end` — and reuses the existing plant outcome
+(`TIMER_PLANT_EXEC_SUCCEEDED_KILLED`); the five-value timing-class enum and the new
+`TIMER_PLANT_HOLD_SHORT` outcome are dropped (§3.2). Arm-side and no-kill cases stay in the
+existing arm state machine, and `t_kill && !t_h2_end` is not a miss (the target cannot become a
+zombie before `h2e`, because its `exit_mm()` read waits on the hold).
+
 Still open (see §7): retune constants (α, floor, cap), core-state retune gating, whether the app
 gets a distinct `TimingMiss` outcome code, and the early-rejection optimization.
 
@@ -103,62 +110,58 @@ All times ns, already relative-printed as µs in `[stage]`:
 
 ### 3.2 Pure verdict (new in `src/timer/arm_mode.h`, host-testable)
 
+The verifier answers **one** question, because the only lever the run can move is the exit
+file count:
+
 ```c
-enum timer_timing_class {
-    TIMER_TIMING_OK = 0,
-    TIMER_TIMING_HOLD_SHORT = 1,  /* t_kill >= t_h2_end: hold returned before the kill */
-    TIMER_TIMING_NO_HOLD = 2,     /* kill present, second hold never completed */
-    TIMER_TIMING_NO_KILL = 3,     /* no kill (arm-side; existing outcome classes win) */
-    TIMER_TIMING_ARM = 4,         /* existing arm-side violation (t4>=h1, d/h2q, ...) */
-};
 struct timer_timing {
-    int cls;
+    int hold_short;                  /* 1 iff t_kill && t_h2_end && t_kill >= t_h2_end */
     unsigned long long hold_ns;      /* h2e - h1 when both present */
     unsigned long long lever_ns;     /* kill - h1 when both present (includes dispatch) */
     long long margin_ns;             /* h2e - kill; negative = hold-short */
     unsigned long long dispatch_ns;  /* kill - gone when both present (diagnostic) */
-    unsigned mv;                     /* timer_order_violations() bits */
+    unsigned mv;                     /* timer_order_violations() bits (diagnostic) */
 };
 ```
 
-Rules (in order):
-
-1. Existing arm-side outcomes (`arm-not-stamped`, `t4-after-h1`, `killer-missing`) keep
-   precedence from the current `plant_outcome` logic; no retune on them.
-2. If `t_kill && t_h2_end && t_kill >= t_h2_end` → **HOLD_SHORT**. This is the deterministic
-   miss: the second hold's mprotect returned at `h2e`, so the mmap write lock was free when the
-   exec thread's read arrived (the pending signal does not stop the lockless trylock), and the
-   exec read was granted. It is the issue #60 class.
-3. If `t_kill && !t_h2_end` → **NO_HOLD** (a kill with the hold never returning; retryable
-   timing miss, no retune; existing arm outcome may already cover it).
-4. `mv != 0` other than the hold-short bit → **ARM** (logged; retry as today).
-5. `t_kill && t_h2_end && t_kill < t_h2_end` with `mv` hold-short clear → **OK** (the hold was
-   still held at the kill; the read queues behind it and the pending SIGKILL aborts
-   `exec_mmap` with `-EINTR`).
-6. `ed` (`t_exec_d`) is recorded as diagnostic only: a fast aborted wait can return `-EINTR`
-   without the observer ever sampling `D`, so `ed = -1` is not a miss predicate; `ed` present
-   is useful in the `[verify]` line and for field data.
-7. Add `TIMER_ORDER_HOLD_SHORT` to the existing `h2e < gone + B` check unchanged; the
-   `kill >= h2e` rule is the hard predicate (kill is stamped by the killer, not polled; `gone`
-   may be `-1` when the observer misses the exit).
-
-The existing `timer_order_violations()`/`mv=`/`model-failed` stay; this function decides
-acceptance, not just logging.
+- **The predicate**: `hold_short = t_kill && t_h2_end && t_kill >= t_h2_end`. The second
+  hold's mprotect returned at `h2e`, so the mmap write lock was free when the exec thread's
+  read arrived (the pending signal does not stop the lockless trylock) and the read was
+  granted — the issue #60 class, the only miss the exit-file retune can address.
+- **No separate class enum**; the cases that would have been the other classes already have
+  homes and are not restated here:
+  - *no hold* (`arm-not-stamped`): an arm-side outcome, already in `plant_outcome` /
+    `kill_reason`. Also `t_kill && !t_h2_end` is not a miss: on the failure path the target's
+    `exit_mm()` takes the non-killable `mmap_read_lock` on the old mm, which the second hold
+    owns until `h2e`, so the task cannot become a zombie (or be reaped) before `h2e` is
+    stamped. By reap time a hold that ran has returned; a hold that never ran is the existing
+    arm outcome.
+  - *no kill* / *killer-missing* / *t4-after-h1*: the existing `kill_reason` and
+    `timer_plant_outcome` classes and `timer_arm_next()`.
+  - *arm-side violations* (`t4 >= h1`, `h2a >= h1`, d-phase, `h2q`): the existing
+    `timer_order_violations()` / `mv=` model check and the arm states; the verifier does not
+    duplicate them (the model stays a logged diagnostic, as now).
+- `ed` (`t_exec_d`) stays diagnostic only (a fast aborted wait can return `-EINTR` without the
+  observer sampling `D`); `B` (`TIMER_ORDER_B_US`) stays the checker threshold for the
+  existing `h2e < gone + B` bit; the hard predicate uses the exact `t_kill` stamp.
+- **Reuse the existing plant outcome**: a hold-short plant reports
+  `TIMER_PLANT_EXEC_SUCCEEDED_KILLED` ("kill sent, the read still acquired") — the same fact
+  the `CLD_EXITED` branch already classifies — so no new `timer_plant_outcome` value and no
+  new `timer_arm_next()` entry: the existing transition leaves the arm unchanged for it.
 
 ### 3.3 Acceptance flow in `run_plant()` / `stage_write()`
 
 - After `waitpid(T)` (the existing reap point) and **before** setting `res->ok = 1` and logging
   `write mode=…`:
-  - Evaluate `timer_timing`. On **OK**: `res->ok = 1; res->outcome = TIMER_PLANT_OK;` as today;
-    log `[+] plant%d write mode=…` unchanged. No new log on the healthy path (optionally
-    `mv=0` already in `[stage]`).
-  - On **HOLD_SHORT / NO_HOLD**: do **not** log `write mode=…`; log (parent-side, after reap)
+  - Evaluate `timer_timing`. On `hold_short == 0`: `res->ok = 1; res->outcome =
+    TIMER_PLANT_OK;` as today; log `[+] plant%d write mode=…` unchanged. No new log on the
+    healthy path (optionally `mv=0` already in `[stage]`).
+  - On `hold_short == 1`: do **not** log `write mode=…`; log (parent-side, after reap)
     ```
-    [verify] plant%d timing-miss class=%s hold_us=%llu lever_us=%llu margin_us=%lld exit_files=%d
+    [verify] plant%d timing-miss hold-short hold_us=%llu lever_us=%llu margin_us=%lld exit_files=%d
     ```
-    and hand back a retryable result with the new outcome `TIMER_PLANT_HOLD_SHORT` (extend
-    `enum timer_plant_outcome` in `arm_mode.h`; `timer_arm_next()` leaves the arm unchanged for
-    it — the arm is not the problem in this class).
+    and hand back a retryable result with `res->outcome = TIMER_PLANT_EXEC_SUCCEEDED_KILLED`
+    (arm unchanged).
 - `stage_write()` gains an optional readback probe:
 
   ```c
@@ -180,7 +183,7 @@ acceptance, not just logging.
   - When the retry budget is spent (or the lever is at its floor and cannot satisfy the
     verifier), emit one terminal line before returning failure:
     ```
-    [!] timing: %s, retune exhausted (hold_us=%llu lever_us=%llu exit_files=%d)
+    [!] timing: hold-short, retune exhausted (hold_us=%llu lever_us=%llu exit_files=%d)
     ```
     (stable prefix `[!] timing:` for the app — §4.1) and return −1 so the caller's existing
     stage failure / `park_forever()` follows.
@@ -205,13 +208,13 @@ The forked target child reads `g_exit_files` at its exit-lever prep each plant (
 existing `[stage] … files=` prep count as the per-plant proof). Never raised in this slice;
 `gate.vmas` untouched.
 
-Retune applies only in **auto** (`!g_exit_fixed`). In manual/fixed mode a HOLD_SHORT plant is
+Retune applies only in **auto** (`!g_exit_fixed`). In manual/fixed mode a hold-short plant is
 logged and retried with the same value while the stage budget lasts (the hold varies plant to
 plant, so a value on the edge can still land); if no plant lands, the terminal
-`[!] timing: %s, exit_files fixed at %d (hold_us=… lever_us=…)` line is emitted and the stage
-fails closed. No silent change of a manual value.
+`[!] timing: hold-short, exit_files fixed at %d (hold_us=… lever_us=…)` line is emitted and
+the stage fails closed. No silent change of a manual value.
 
-On a verified `TIMER_TIMING_HOLD_SHORT` with `hold_ns = h2e − h1` and
+On a verified hold-short with `hold_ns = h2e − h1` and
 `lever_ns = kill − h1` (fallback `gone − h1` if `kill` is absent; both computed from the
 stamps above):
 
@@ -369,10 +372,11 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
 
 ## 5. Tests and gates
 
-- **Native host**: `timer_arm_test` extended for `timer_timing` (OK / HOLD_SHORT / NO_HOLD /
-  NO_KILL / ARM, `kill < h2e` vs `kill >= h2e`, missing `gone`, `ed` ignored) and
-  `timer_lever_retune` (the V80 vectors, floor clamp, no-up, already-target no-op, `B`
-  subtraction, zero inputs); `timer_profile_test` for the `timer.exit_files` parse (absent,
+- **Native host**: `timer_arm_test` extended for `timer_timing` (`hold_short` true on
+  `kill >= h2e`, false on `kill < h2e`, missing `t_kill` / `t_h2_end`, missing `gone`, `ed`
+  ignored, `B` carried in `mv`) and `timer_lever_retune` (the V80 vectors, floor clamp, no-up,
+  already-target no-op, `B` subtraction, zero inputs); `timer_profile_test` for the
+  `timer.exit_files` parse (absent,
   `null`, integer, out-of-range rejected, `has_exit_files` set only for a number) and the mode
   precedence (env > profile number > compiled default); `make -C src ghostlock` 0 warnings;
   `make -C src lint-tidy` exit 0; `make -C src native-host-tests` all targets.
@@ -414,8 +418,8 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
 - **Retune overshoot / oscillation**: down-only, α headroom (1/2, or 1/3), floor 512, cap 3,
   sticky per run; lever never raised by the retune. The per-plant `files=` in `[stage]` proves
   the applied value.
-- **Interaction with arm escalation**: arm outcomes (`h1`/`d`) keep precedence; only
-  `HOLD_SHORT`/`NO_HOLD` retune; burst misses and `exec succeeded` stay as today.
+- **Interaction with arm escalation**: arm outcomes (`h1`/`d`) keep precedence; only a
+  hold-short miss retunes; burst misses and `exec succeeded` stay as today.
 - **Version skew**: new app + old native never sees code 5 (timing line absent); old app + new
   native falls back to code 2 via the generic park match. Both are safe; tests cover both.
 - **Core-state retune**: deferred pending its own gate; classification only, so no behaviour
@@ -457,11 +461,11 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
 
 ## 8. Files to change (implementation, after approval)
 
-- **Verifier/tuner (native)**: `src/timer/arm_mode.h` — `timer_timing_class`, `timer_timing`,
-  `timer_timing_eval()`, `timer_lever_retune()`, new `TIMER_PLANT_HOLD_SHORT` outcome and its
-  `timer_arm_next()` entry, host-testable constants; `src/timer/timer.c` — verifier call after
-  reap, `stage_write()` probe parameter, retune state/log, `[verify]` and `[!] timing:` lines,
-  per-run retune counter, `g_exit_fixed`/mode log; `src/core/tests/timer_arm_test.cpp`,
+- **Verifier/tuner (native)**: `src/timer/arm_mode.h` — `struct timer_timing`,
+  `timer_timing_eval()`, `timer_lever_retune()`, host-testable constants (no new outcome enum;
+  reuses `TIMER_PLANT_EXEC_SUCCEEDED_KILLED`); `src/timer/timer.c` — verifier call after
+  reap, `stage_write()` probe parameter, retune state/log, `[verify]` and `[!] timing:`
+  lines, per-run retune counter, `g_exit_fixed`/mode log; `src/core/tests/timer_arm_test.cpp`,
   `src/core/tests/timer_profile_test.cpp` — vectors for eval/retune/outcome and field/mode
   parsing.
 - **Profile field (schema/native/app plumbing)**: `tools/extract_rs/src/validate.rs`
