@@ -36,7 +36,10 @@ deterministic from stamps the tool already records; today `run_plant()` still se
 (`TIMER_PLANT_EXEC_SUCCEEDED_KILLED`); the five-value timing-class enum and the new
 `TIMER_PLANT_HOLD_SHORT` outcome are dropped (§3.2). Arm-side and no-kill cases stay in the
 existing arm state machine, and `t_kill && !t_h2_end` is not a miss (the target cannot become a
-zombie before `h2e`, because its `exit_mm()` read waits on the hold).
+zombie before `h2e`, because its `exit_mm()` read waits on the hold). The check runs **at the
+zombie point, before the burst**: a hold-short plant is never sprayed or reaped (the zombie is
+held like a burst miss), so it cannot reach the unplanted stale-node reap path and the tuner
+can retune immediately (§3.3).
 
 Still open (see §7): retune constants (α, floor, cap), core-state retune gating, whether the app
 gets a distinct `TimingMiss` outcome code, and the early-rejection optimization.
@@ -151,17 +154,36 @@ struct timer_timing {
 
 ### 3.3 Acceptance flow in `run_plant()` / `stage_write()`
 
-- After `waitpid(T)` (the existing reap point) and **before** setting `res->ok = 1` and logging
-  `write mode=…`:
-  - Evaluate `timer_timing`. On `hold_short == 0`: `res->ok = 1; res->outcome =
-    TIMER_PLANT_OK;` as today; log `[+] plant%d write mode=…` unchanged. No new log on the
-    healthy path (optionally `mv=0` already in `[stage]`).
-  - On `hold_short == 1`: do **not** log `write mode=…`; log (parent-side, after reap)
-    ```
-    [verify] plant%d timing-miss hold-short hold_us=%llu lever_us=%llu margin_us=%lld exit_files=%d
-    ```
-    and hand back a retryable result with `res->outcome = TIMER_PLANT_EXEC_SUCCEEDED_KILLED`
-    (arm unchanged).
+**Early check at the zombie point (the primary path).** Immediately after `wait_zombie(T)`
+returns a `CLD_KILLED` zombie and **before** the burst/spray is released:
+
+- Both stamps are already final. `t_h2_end` is stamped before the target can exit — on the
+  abort path its `exit_mm()` takes the non-killable `mmap_read_lock` on the old mm, which the
+  second hold owns until `h2e` (the gated logs show the zombie 4–15 ms after `h2e` on the
+  POCO and ~140 ms on the 13T) — and `t_kill` is stamped before the killer's `tgkill` that
+  kills it.
+- If `t_kill && t_h2_end && t_kill >= t_h2_end` (`hold_short`): log
+  ```
+  [verify] plant%d timing-miss hold-short hold_us=%llu lever_us=%llu margin_us=%lld exit_files=%d
+  ```
+  and return a retryable result (`res->outcome = TIMER_PLANT_EXEC_SUCCEEDED_KILLED`, arm
+  unchanged; `res->retry = 1`; `g_held++`; `free(payload)`), **without spraying and without
+  `waitpid(T)`**. The zombie is held exactly like a burst miss; the plant's helpers expire on
+  the per-plant generation; `cleanup_timerqueue()` is never entered for this plant, so the
+  unplanted stale-node path cannot run at all. The tuner retunes (auto) or the stage retries
+  the fixed value (manual) on the next plant.
+- Otherwise fall through to the existing burst/spray/reap flow unchanged.
+
+**Backstop after reap.** After `waitpid(T)` (the existing reap point) and **before** setting
+`res->ok = 1` and logging `write mode=…`, evaluate `timer_timing` again (covers a zombie whose
+stamps were incomplete at the early check):
+
+- `hold_short == 0`: `res->ok = 1; res->outcome = TIMER_PLANT_OK;` as today; log
+  `[+] plant%d write mode=…` unchanged. No new log on the healthy path.
+- `hold_short == 1`: do not log `write mode=…`; log the `[verify]` timing-miss line and reject
+  (retry/retune). The reap already ran here; that is safe because `hold_short` means the lock
+  was free at the read, the exec succeeded, and the successful exec removed the timers — the
+  same fact the existing `CLD_EXITED` branch relies on, so `cleanup_timerqueue()` is a no-op.
 - `stage_write()` gains an optional readback probe:
 
   ```c
@@ -233,12 +255,12 @@ new_files    = clamp(new_files, TIMER_EXIT_FILES_FLOOR, g_exit_files)
 - If `new_files < g_exit_files` by less than a small delta (already at/under target), no-op;
   if the lever is already at the floor and the class persists, emit the `[!] timing:` line and
   fail closed.
-- Log once per retune (parent-side, after reap):
+- Log once per retune (parent-side, after the zombie/early check or after the reap backstop):
   `[verify] retune exit_files %d->%d (hold_us=%llu lever_us=%llu margin_us=%lld)`.
 - Sticky for the rest of the run; the next plant uses the new value and its `[stage] … files=`
   must show it. The retune is **not** written back to the profile or persisted across
   runs/boots: the durable control is the profile field `timer.exit_files` (manual), set by the
-  user through the one-field editor or shipped in a measured golden (§4.3, §7 Q4).
+  user through the one-field editor or shipped in a measured golden (§4.3).
 - Core state trigger: classification and the `[verify]` lines apply to it, but the automatic
   retune is **enabled for `killable` in this slice**; `core_state` stays log/verifier-only
   until its own device/QEMU gate (its crash-release ordering has its own invariants,
@@ -248,14 +270,26 @@ new_files    = clamp(new_files, TIMER_EXIT_FILES_FLOOR, g_exit_files)
 
 - Actors (exec thread, killer, gate, locker, leader, observer) are **not modified**; no new
   syscall or log between the carrier stamp and the walk. All verifier logging is in the parent
-  after `waitpid`/reap (or after `wait_zombie`, where the existing `[stage]` zombie line
-  already logs).
-- Do not add a log call before the reap; `write mode=…` is logged only on acceptance (the
-  reaped path still has the existing `[+] plant%d reaped status=…` line).
+  after `wait_zombie` (the early check, where the existing `[stage]` zombie line already logs)
+  or after `waitpid`/reap (the backstop); nothing is logged before `wait_zombie`.
+- The early hold-short path never sprays and never calls `waitpid`: it holds the zombie like a
+  burst miss (`g_held++`), the plant's helpers expire on the per-plant generation, and
+  `cleanup_timerqueue()` is never entered for that plant — the unplanted stale-node path
+  cannot run. The existing burst-hit gating on the store path is unchanged.
+- `write mode=…` is logged only on acceptance; the reaped path keeps the existing
+  `[+] plant%d reaped status=…` line.
 - No new stamp is required; reuse `g_stage_page` fields. `stage_attempts` stays the outer
   budget; the retune cap bounds the extra plants.
 - Readback probes are parent-side file reads (as `read_enforce` / `read_panic_on_warn` already
   are), outside the window.
+- **The verifier is not a crash guard.** A step order that is crash-capable is already excluded
+  by the existing fail-closed gates — the killer waits for `ESRCH` (de_thread done) and the
+  second-hold arm stamp, the arm-side outcomes retry without killing, and the reap is gated on
+  the payload hit. The class the verifier catches (`kill >= h2e`) is benign: the lock is free,
+  the read is granted, exec succeeds and the timers are dequeued at exec, so the system stays
+  up and the tuner gets to run. If a plant does panic the machine in spite of those gates (or a
+  later stage does), no parent code runs — unchanged by this work, and the verifier adds no
+  code to the actor window that could widen that surface.
 
 ## 4. App / UI design
 
@@ -269,7 +303,7 @@ terminal outcome, the user-facing failure text and the one-field `timer.exit_fil
 
 - New native terminal line, emitted only when the timing retune is exhausted and the tool is
   about to fail the stage:
-  `[!] timing: <class>, retune exhausted (hold_us=… lever_us=… exit_files=…)`
+  `[!] timing: hold-short, retune exhausted (hold_us=… lever_us=… exit_files=…)`
   It precedes the caller's existing `[!] <stage> failed -- parking without reap (zombie held)`
   line.
 - The app detects this line before the generic park match. Old apps keep mapping it to
@@ -393,8 +427,11 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
   (diting 5.10.236), run the timer `fake` with the verifier on: every healthy plant classifies
   OK, no retune fires, the chain still completes (no regression), and no contradiction line
   appears. Force the miss path with a diagnostic-only `TIMER_GATE_VMAS=4000` (tiny hold) to see
-  `[verify] … timing-miss`, the retune log, and eventually `[!] timing:` + park; confirm the
-  parent-side logs stay after reap and the actor syscall sequence is unchanged.
+  `[verify] … timing-miss`, the retune log, and eventually `[!] timing:` + park; on the early
+  path confirm the hold-short plant logs the `[verify]` line at the zombie point with **no**
+  `[tax] HIT frag`, no `reaped`, no `write mode=` and a held zombie, and that the actor syscall
+  sequence is unchanged. Confirm the healthy plants' zombie/reap lines are byte-comparable to
+  today (same `[stage]` fields, `mv=0`, no `[verify]` line).
 - **Auto vs manual gate**: on a gated Image, a profile without `timer.exit_files` logs the
   auto mode and retunes on the diagnostic tiny hold; a profile with `timer.exit_files = 4000`
   logs `manual 4000 (fixed)`, uses 4000 in `[stage] … files=`, and never logs
@@ -407,7 +444,8 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
   (`enforce=0`, child `uid=0`, handoff ok), plus a manual `timer.exit_files` run with the
   retune silent.
 - **Logs/no-window audit**: diff shows no change in the exec/killer/gate/locker/observer
-  functions; `[stage]` line fields unchanged; `[verify]` lines only after reap/zombie.
+  functions; `[stage]` line fields unchanged; `[verify]` lines only after `wait_zombie` or
+  after reap (never inside the window).
 
 ## 6. Risks and mitigations
 
@@ -424,10 +462,14 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
   native falls back to code 2 via the generic park match. Both are safe; tests cover both.
 - **Core-state retune**: deferred pending its own gate; classification only, so no behaviour
   change there in this slice.
-- **Plant cost**: a first miss on a new device costs one plant (~1–2 s on the V80) and then
-  retunes; auto is per-run, so the next boot pays one retune again unless the user (or a
-  shipped golden) sets `timer.exit_files` manually to the value that landed — the profile field
-  is the durable path (§4.3).
+- **Plant cost**: a first hold-short miss on a new device costs the time to spawn one plant
+  and see its zombie (the early check skips the burst and the reap), then retunes; auto is
+  per-run, so the next boot pays one retune again unless the user (or a shipped golden) sets
+  `timer.exit_files` manually to the value that landed — the profile field is the durable path
+  (§4.3). Each early-rejected plant leaves one held zombie, the same as a burst miss.
+- **Out-of-order crash risk**: covered in §3.5 — the verifier runs only between plants and adds
+  nothing to the actor window; the crash-capable orders are the existing fail-closed gates'
+  business, and the hold-short path is benign and never reaped.
 - **Manual wrong value**: manual = fixed, so a too-large value parks the boot after the stage
   retries (fail-closed with the timing outcome) and a too-small value can miss the other edge
   (read arrives before the hold is granted). Mitigation: the dialog hints the compiled default
@@ -451,11 +493,7 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
    log-only in this slice (proposed)?
 3. App outcome: distinct code `TimingMiss = 5` + timing dialog/notification strings
    (proposed), or keep `ParkedFailure = 2` and only change the note text?
-4. Early rejection: at the zombie line (`wait_zombie`) a `t_kill >= t_h2_end` plant is already
-   known to be a miss; skipping the spray/reap would save 1–2 s per missed plant, but reaping
-   without the payload relies on the successful exec having removed the timers. Proposed:
-   defer this optimization (measure the verifier first); keep the existing spray+reap path.
-5. Optional slice 2: after an auto retune lands and the run succeeds, offer a one-tap "save
+4. Optional slice 2: after an auto retune lands and the run succeeds, offer a one-tap "save
    this value to my profile" in the result dialog (writes the personal copy through the same
    one-field editor). Proposed: defer until field data shows how often auto retunes.
 
@@ -463,9 +501,10 @@ surface. The document is the only state: no persisted edit layer, no merge, no m
 
 - **Verifier/tuner (native)**: `src/timer/arm_mode.h` — `struct timer_timing`,
   `timer_timing_eval()`, `timer_lever_retune()`, host-testable constants (no new outcome enum;
-  reuses `TIMER_PLANT_EXEC_SUCCEEDED_KILLED`); `src/timer/timer.c` — verifier call after
-  reap, `stage_write()` probe parameter, retune state/log, `[verify]` and `[!] timing:`
-  lines, per-run retune counter, `g_exit_fixed`/mode log; `src/core/tests/timer_arm_test.cpp`,
+  reuses `TIMER_PLANT_EXEC_SUCCEEDED_KILLED`); `src/timer/timer.c` — verifier call at the
+  zombie point (before the burst) and the backstop call after reap, `stage_write()` probe
+  parameter, retune state/log, `[verify]` and `[!] timing:` lines, per-run retune counter,
+  `g_exit_fixed`/mode log; `src/core/tests/timer_arm_test.cpp`,
   `src/core/tests/timer_profile_test.cpp` — vectors for eval/retune/outcome and field/mode
   parsing.
 - **Profile field (schema/native/app plumbing)**: `tools/extract_rs/src/validate.rs`
