@@ -243,6 +243,18 @@ The forked target child reads `g_exit_files` at its exit-lever prep each plant (
 existing `[stage] … files=` prep count as the per-plant proof). Never raised in this slice;
 `gate.vmas` untouched.
 
+**CPU placement is a separate concern and is not a retune input.** `cpu_alloc`, `leader_away`
+and the app's CPU hold already own placement (unchanged — a non-goal here). Both `hold` and
+`lever` are measured after placement, so a different core class, frequency or WALT/`core_ctl`
+state is reflected in the measurement and the formula self-corrects for it: the V80 shows
+`hold` 108–188 ms and `lever` 137–284 ms at the same 13000 fds across plants, which is exactly
+the variation the α = 1/2 headroom and the retune cap are for. Placement/arm failures keep
+precedence and never retune the lever — shrinking `exit_files` cannot fix `t4 >= h1`,
+`h2a >= h1`, a missing pre-exchange `D`, `SCHED_ERR_*` or layout-lost; those stay with the
+existing arm state machine and `cpu_alloc`. A manual `timer.exit_files` seed is therefore
+layout-dependent by nature (it is measured with the default placement; prefer auto if the
+placement rules change) — noted in the schema/editor hint.
+
 Retune applies only in **auto** (`!g_exit_fixed`). In manual/fixed mode a hold-short plant is
 logged and retried with the same value while the stage budget lasts (the hold varies plant to
 plant, so a value on the edge can still land); if no plant lands, the terminal
