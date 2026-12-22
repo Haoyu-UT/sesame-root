@@ -37,12 +37,13 @@ deterministic from stamps the tool already records; today `run_plant()` still se
 `TIMER_PLANT_HOLD_SHORT` outcome are dropped (§3.2). Arm-side and no-kill cases stay in the
 existing arm state machine, and `t_kill && !t_h2_end` is not a miss (the target cannot become a
 zombie before `h2e`, because its `exit_mm()` read waits on the hold). The check runs **at the
-zombie point, before the burst**: a hold-short plant is never sprayed or reaped (the zombie is
-held like a burst miss), so it cannot reach the unplanted stale-node reap path and the tuner
-can retune immediately (§3.3).
+zombie point, before the burst**: a hold-short plant detected there is never sprayed or reaped
+(the zombie is held like a burst miss), so it cannot reach the unplanted stale-node reap path
+and the tuner can retune immediately; the post-reap check is only a backstop for incomplete
+stamps (§3.3).
 
 Still open (see §7): retune constants (α, floor, cap), core-state retune gating, whether the app
-gets a distinct `TimingMiss` outcome code, and the early-rejection optimization.
+gets a distinct `TimingMiss` outcome code, and the optional save-to-profile shortcut.
 
 ## 1. Problem
 
@@ -154,61 +155,73 @@ struct timer_timing {
 
 ### 3.3 Acceptance flow in `run_plant()` / `stage_write()`
 
-**Early check at the zombie point (the primary path).** Immediately after `wait_zombie(T)`
-returns a `CLD_KILLED` zombie and **before** the burst/spray is released:
+**The flow (killable trigger — the only one with a killer/`t_kill`):**
 
-- Both stamps are already final. `t_h2_end` is stamped before the target can exit — on the
-  abort path its `exit_mm()` takes the non-killable `mmap_read_lock` on the old mm, which the
-  second hold owns until `h2e` (the gated logs show the zombie 4–15 ms after `h2e` on the
-  POCO and ~140 ms on the 13T) — and `t_kill` is stamped before the killer's `tgkill` that
-  kills it.
-- If `t_kill && t_h2_end && t_kill >= t_h2_end` (`hold_short`): log
-  ```
-  [verify] plant%d timing-miss hold-short hold_us=%llu lever_us=%llu margin_us=%lld exit_files=%d
-  ```
-  and return a retryable result (`res->outcome = TIMER_PLANT_EXEC_SUCCEEDED_KILLED`, arm
-  unchanged; `res->retry = 1`; `g_held++`; `free(payload)`), **without spraying and without
-  `waitpid(T)`**. The zombie is held exactly like a burst miss; the plant's helpers expire on
-  the per-plant generation; `cleanup_timerqueue()` is never entered for this plant, so the
-  unplanted stale-node path cannot run at all. The tuner retunes (auto) or the stage retries
-  the fixed value (manual) on the next plant.
-- Otherwise fall through to the existing burst/spray/reap flow unchanged.
+1. `wait_zombie(T)` returns and `si.si_code == CLD_KILLED` (the killable-kill exit). The
+   spray threads created before the release are still waiting on the burst; nothing has been
+   sprayed or reaped yet.
+2. **Early check, at the zombie point, before the burst.** Placed right after the existing
+   `wait_zombie` + zombie log line (`[stage] plant … zombie …`) and the `si_code` check, and
+   before the `g_burst` release. Evaluate `timer_timing` on the shared page. Both stamps are
+   already final: `t_h2_end` is stamped before the target can exit — on the abort path its
+   `exit_mm()` takes the non-killable `mmap_read_lock` on the old mm, which the second hold
+   owns until `h2e` (the gated logs show the zombie 4–15 ms after `h2e` on the POCO and
+   ~140 ms on the 13T) — and `t_kill` is stamped before the killer's `tgkill` that kills it.
+   - `hold_short == 1` → **fail closed here**: set `g_burst`/`g_stop_spray`/`g_burst2`, join
+     the spray threads (the observer was already stopped and joined just after `wait_zombie`),
+     `trace_stop()`, log
+     ```
+     [verify] plant%d timing-miss hold-short hold_us=%llu lever_us=%llu margin_us=%lld exit_files=%d
+     ```
+     and return a retryable result (`res->outcome = TIMER_PLANT_EXEC_SUCCEEDED_KILLED`, arm
+     unchanged; `res->retry = 1`; `res->reaped = 0`; `g_held++`; `free(payload)`),
+     **without spraying, without `waitpid(T)` and without `plant_kill_group(T)`**. The zombie
+     is held exactly like a burst miss; the plant's helpers expire on the per-plant
+     generation; `cleanup_timerqueue()` is never entered for this plant, so the unplanted
+     stale-node path cannot run at all. The tuner retunes (auto) or the stage retries the
+     fixed value (manual) on the next plant.
+   - `hold_short == 0` → fall through to the existing burst/spray/reap flow unchanged (the
+     hit-gated reap and the burst-miss hold-zombie path are untouched).
+3. **Backstop, after `waitpid(T)` and before `res->ok = 1` / `write mode=…`.** Evaluate
+   `timer_timing` again (covers a zombie whose stamps were incomplete at step 2):
+   - `hold_short == 0` → `res->ok = 1; res->outcome = TIMER_PLANT_OK; res->reaped = 1;` as
+     today; log `[+] plant%d write mode=…` unchanged. No new log on the healthy path.
+   - `hold_short == 1` → `res->reaped = 1`; do not log `write mode=…`; reject (retry/retune).
+     The reap already ran here; that is safe because `hold_short` means the lock was free at
+     the read, the exec succeeded, and the successful exec removed the timers — the same fact
+     the existing `CLD_EXITED` branch relies on, so `cleanup_timerqueue()` is a no-op.
+4. **Readback probe** (only where a store could have happened — i.e. after a reap,
+   `res->reaped == 1`; the early path in step 2 rejects without calling it because no store
+   can have landed):
 
-**Backstop after reap.** After `waitpid(T)` (the existing reap point) and **before** setting
-`res->ok = 1` and logging `write mode=…`, evaluate `timer_timing` again (covers a zombie whose
-stamps were incomplete at the early check):
+   ```c
+   typedef int (*stage_probe_fn)(void *ctx); /* 1 = landed, 0 = not, -1 = unavailable */
+   static int stage_write(unsigned long long target, int mode, const char *what,
+                          unsigned char *raw, struct plant_res *out,
+                          stage_probe_fn probe, void *probe_ctx);
+   ```
 
-- `hold_short == 0`: `res->ok = 1; res->outcome = TIMER_PLANT_OK;` as today; log
-  `[+] plant%d write mode=…` unchanged. No new log on the healthy path.
-- `hold_short == 1`: do not log `write mode=…`; log the `[verify]` timing-miss line and reject
-  (retry/retune). The reap already ran here; that is safe because `hold_short` means the lock
-  was free at the read, the exec succeeded, and the successful exec removed the timers — the
-  same fact the existing `CLD_EXITED` branch relies on, so `cleanup_timerqueue()` is a no-op.
-- `stage_write()` gains an optional readback probe:
+   - On a rejected plant with `res->reaped == 1`: if `probe` exists and returns 1, accept the
+     plant (log `[verify] plant%d readback=landed (timing predictor contradicted; readback
+     wins)`) and return 0. Ground truth wins; this also measures the predictor's false-positive
+     rate in the field.
+   - Otherwise retry (existing `g_stage_attempts` budget), applying the retune first (§3.4).
+   - Callers with an immediate readback pass it: `selinux` (`read_enforce() == 0`),
+     `panic_on_warn` (`read_panic_on_warn() == 0`). Callers without one pass `NULL`:
+     `vrko_clear` (tag clear), `fake_cred`, `fake_uid` (the child's verified-repair round is
+     the check; a hold-short plant is retried instead of feeding a guaranteed dirty uid).
+   - When the retry budget is spent (or the lever is at its floor and cannot satisfy the
+     verifier), emit one terminal line before returning failure:
+     ```
+     [!] timing: hold-short, retune exhausted (hold_us=%llu lever_us=%llu exit_files=%d)
+     ```
+     (auto; the manual/fixed form is in §3.4; stable prefix `[!] timing:` for the app — §4.1)
+     and return −1 so the caller's existing stage failure / `park_forever()` follows.
 
-  ```c
-  typedef int (*stage_probe_fn)(void *ctx); /* 1 = landed, 0 = not, -1 = unavailable */
-  static int stage_write(unsigned long long target, int mode, const char *what,
-                         unsigned char *raw, struct plant_res *out,
-                         stage_probe_fn probe, void *probe_ctx);
-  ```
-
-  - On a timing-miss plant: if `probe` exists and returns 1, accept the plant (log
-    `[verify] plant%d readback=landed (timing predictor contradicted; readback wins)`) and
-    return 0. Ground truth wins; this is also the field measurement of the predictor's false
-    positive rate.
-  - Otherwise retry (existing `g_stage_attempts` budget), applying the retune first (§3.4).
-  - Callers with an immediate readback pass it: `selinux` (`read_enforce() == 0`),
-    `panic_on_warn` (`read_panic_on_warn() == 0`). Callers without one pass `NULL`:
-    `vrko_clear` (tag clear), `fake_cred`, `fake_uid` (the child's verified-repair round is the
-    check; a timing-miss plant is retried instead of feeding a guaranteed dirty uid).
-  - When the retry budget is spent (or the lever is at its floor and cannot satisfy the
-    verifier), emit one terminal line before returning failure:
-    ```
-    [!] timing: hold-short, retune exhausted (hold_us=%llu lever_us=%llu exit_files=%d)
-    ```
-    (stable prefix `[!] timing:` for the app — §4.1) and return −1 so the caller's existing
-    stage failure / `park_forever()` follows.
+**Core_state trigger:** there is no killer and no `t_kill`; its zombie is the `CLD_DUMPED`
+branch, so the early step 2 does not apply and `hold_short` is always 0 with `t_kill` unset.
+Core_state keeps its existing outcome machine and `timer_order_violations()` checks; the
+verifier only logs there in this slice (no retune, §3.4).
 
 ### 3.4 Adaptive exit lever (retune)
 
@@ -301,9 +314,10 @@ terminal outcome, the user-facing failure text and the one-field `timer.exit_fil
 
 ### 4.1 Native↔Kotlin marker contract
 
-- New native terminal line, emitted only when the timing retune is exhausted and the tool is
-  about to fail the stage:
-  `[!] timing: hold-short, retune exhausted (hold_us=… lever_us=… exit_files=…)`
+- New native terminal line, emitted only when the tool gives up on a hold-short stage (auto:
+  retune budget spent/floor reached; manual: the fixed value kept missing):
+  `[!] timing: hold-short, retune exhausted (hold_us=… lever_us=… exit_files=…)` or
+  `[!] timing: hold-short, exit_files fixed at N (hold_us=… lever_us=…)`.
   It precedes the caller's existing `[!] <stage> failed -- parking without reap (zombie held)`
   line.
 - The app detects this line before the generic park match. Old apps keep mapping it to
