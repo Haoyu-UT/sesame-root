@@ -394,6 +394,10 @@ HAND_FINISHED_ASSETS = {
         "soc_family": "unverified",
         "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
     },
+    "6.1.157-android14-11-gb3d4cdadf339-ab16160610": {
+        "soc_family": "mtk",
+        "note": "hand-finished timer-only profile generated from the stock OS4.0.1.0.XPPEUXM OTA (boot + vendor_boot + dtbo); device-confirmed 2026-12-22 on Redmi Note 15 Pro 5G (lapis, MT6878)",
+    },
     "6.1.145-android14-11-g9b69cc399ae1-ab14819715": {
         "soc_family": "unverified",
         "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
