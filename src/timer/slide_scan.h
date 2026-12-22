@@ -89,6 +89,24 @@ static inline int timer_slide_site(unsigned long long static_site,
 }
 
 /*
+ * Same invariant but accepts an exact site match (slide 0), which is a valid
+ * boot with KASLR and physical placement aligned (and the F956B Δ = 0 case).
+ */
+static inline int timer_slide_site_allow_zero(unsigned long long static_site,
+                                              unsigned long long site,
+                                              unsigned long long *slide)
+{
+    if (!static_site)
+        return -1;
+    if (site == static_site)
+    {
+        *slide = 0;
+        return 0;
+    }
+    return timer_slide_site(static_site, site, slide);
+}
+
+/*
  * Pick the boot slide from candidate site buckets.
  *
  *  1. A unique surviving bucket with count == made (the number of successful
@@ -104,10 +122,11 @@ static inline int timer_slide_site(unsigned long long static_site,
  * the failure reason and leaves the out parameters untouched.
  */
 static inline enum timer_slide_result
-timer_slide_pick(unsigned long long static_site, int made,
-                 const struct timer_slide_bucket *buckets, int n_buckets,
-                 int overflow, unsigned long long *slide_out,
-                 int *win_count_out, int *second_count_out)
+timer_slide_pick_impl(unsigned long long static_site, int made,
+                      const struct timer_slide_bucket *buckets, int n_buckets,
+                      int overflow, int allow_zero,
+                      unsigned long long *slide_out, int *win_count_out,
+                      int *second_count_out)
 {
     int top = -1, top_count = 0, second_count = 0;
     int made_idx = -1, made_buckets = 0;
@@ -120,10 +139,14 @@ timer_slide_pick(unsigned long long static_site, int made,
     for (int i = 0; i < n_buckets; i++)
     {
         unsigned long long slide;
+        int ok = allow_zero
+                     ? timer_slide_site_allow_zero(static_site,
+                                                   buckets[i].site, &slide)
+                     : timer_slide_site(static_site, buckets[i].site, &slide);
 
         if (buckets[i].count <= 0)
             continue;
-        if (timer_slide_site(static_site, buckets[i].site, &slide) != 0)
+        if (ok != 0)
             continue;
         if (buckets[i].count > top_count)
         {
@@ -149,7 +172,11 @@ timer_slide_pick(unsigned long long static_site, int made,
     {
         unsigned long long slide;
 
-        timer_slide_site(static_site, buckets[made_idx].site, &slide);
+        if (allow_zero)
+            timer_slide_site_allow_zero(static_site, buckets[made_idx].site,
+                                        &slide);
+        else
+            timer_slide_site(static_site, buckets[made_idx].site, &slide);
         *slide_out = slide;
         if (win_count_out)
             *win_count_out = buckets[made_idx].count;
@@ -164,7 +191,10 @@ timer_slide_pick(unsigned long long static_site, int made,
     {
         unsigned long long slide;
 
-        timer_slide_site(static_site, buckets[top].site, &slide);
+        if (allow_zero)
+            timer_slide_site_allow_zero(static_site, buckets[top].site, &slide);
+        else
+            timer_slide_site(static_site, buckets[top].site, &slide);
         *slide_out = slide;
         if (win_count_out)
             *win_count_out = top_count;
@@ -172,6 +202,27 @@ timer_slide_pick(unsigned long long static_site, int made,
             *second_count_out = second_count;
     }
     return TIMER_SLIDE_OK;
+}
+
+static inline enum timer_slide_result
+timer_slide_pick(unsigned long long static_site, int made,
+                 const struct timer_slide_bucket *buckets, int n_buckets,
+                 int overflow, unsigned long long *slide_out,
+                 int *win_count_out, int *second_count_out)
+{
+    return timer_slide_pick_impl(static_site, made, buckets, n_buckets, overflow,
+                                 0, slide_out, win_count_out, second_count_out);
+}
+
+static inline enum timer_slide_result
+timer_slide_pick_allow_zero(unsigned long long static_site, int made,
+                            const struct timer_slide_bucket *buckets,
+                            int n_buckets, int overflow,
+                            unsigned long long *slide_out,
+                            int *win_count_out, int *second_count_out)
+{
+    return timer_slide_pick_impl(static_site, made, buckets, n_buckets, overflow,
+                                 1, slide_out, win_count_out, second_count_out);
 }
 
 #endif /* TIMER_SLIDE_SCAN_H */

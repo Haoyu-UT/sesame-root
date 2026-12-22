@@ -1162,6 +1162,10 @@ fn collect_kernel_facts(
         }
     }
 
+    let mut kdp_slide_leak_site: Option<u64> = None;
+    if kdp_source.is_some() {
+        kdp_slide_leak_site = timer::derive::derive_create_site(&boot.kernel, &ks);
+    }
     let symbols = ks.symbols;
     let text_base = kallsyms::unique(&symbols, "_text");
     let base = text_base.or_else(|| kallsyms::unique(&symbols, "_head"));
@@ -1231,7 +1235,7 @@ fn collect_kernel_facts(
         .as_deref()
         .is_some_and(family::is_5_10)
         .then(umh::layout_5_10);
-    let umh_facts = if kdp_source.is_some() || cli.umh {
+    let mut umh_facts = if kdp_source.is_some() || cli.umh {
         umh::derive(
             &boot.kernel,
             base,
@@ -1242,7 +1246,35 @@ fn collect_kernel_facts(
     } else {
         None
     };
-    if (kdp_source.is_some() || cli.umh) && umh_facts.is_none() {
+    /* A KDP document with the GhostLock/UMH stage must carry the runtime-slide
+     * leak recipe: the validator requires it. A site that cannot be derived
+     * omits the whole umh block, so the image degrades to a DirtyFrag-only
+     * profile when feasible (and otherwise fails the existing KDP rule) rather
+     * than aborting the extraction. Non-KDP `--umh` lab documents stay
+     * unchanged (no slide_leak, tracefs-free). */
+    let mut slide_leak_failed = false;
+    if kdp_source.is_some() && umh_facts.is_some() {
+        match kdp_slide_leak_site {
+            Some(offset) => {
+                if let Some(facts) = umh_facts.as_mut() {
+                    facts.slide_leak = Some(umh::UmhSlideLeak {
+                        kind: umh::UmhLeakKind::KmemTimerCreate,
+                        offset,
+                    });
+                }
+            }
+            None => {
+                slide_leak_failed = true;
+                umh_facts = None;
+                eprintln!(
+                    "warning: KDP slide-leak site (do_timer_create -> \
+                     kmem_cache_alloc(posix_timers_cache)) not found; the umh \
+                     block is omitted so GhostLock is not offered"
+                );
+            }
+        }
+    }
+    if (kdp_source.is_some() || cli.umh) && umh_facts.is_none() && !slide_leak_failed {
         eprintln!(
             "warning: the KDP-safe stage facts are incomplete \
              (BTF/layout, helper pointer form, or host symbols); no umh block \

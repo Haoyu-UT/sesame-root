@@ -59,6 +59,7 @@
 
 #include "arm_mode.h"
 #include "slide_scan.h"
+#include "support/trace_slide.h"
 #include "stat_line.h"
 #include "handoff_script.h"
 #include "kbuilds.h"
@@ -1022,38 +1023,26 @@ static void enable_events(void)
         {"mm_page_alloc", "enable_event:kmem:mm_page_alloc\n"},
     };
     for (unsigned i = 0; i < sizeof(evs) / sizeof(evs[0]); i++)
-        if (wr(TR "/events/kmem/rss_stat/trigger", evs[i].write) != 0)
+        if (trace_slide_enable_event(evs[i].write) != 0)
             logf("[trace] enable_event %s write failed errno=%d\n",
                  evs[i].name, errno);
 }
 
 static void drain_cpu(int cpu)
 {
-    unsigned char tmp[65536];
-    char path[128];
-    snprintf(path, sizeof(path), TR "/per_cpu/cpu%d/trace_pipe_raw", cpu);
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0)
-        return;
-    while (read(fd, tmp, sizeof(tmp)) > 0)
-        ;
-    close(fd);
+    trace_slide_drain_cpu(cpu);
 }
 /* A tracefs reset needs an O_TRUNC open: the trace file's write handler is a
  * no-op stub, and only tracing_open() performs the reset. */
 static void trace_clear(void)
 {
-    int fd = open(TR "/trace", O_WRONLY | O_TRUNC);
-
-    if (fd >= 0)
-        close(fd);
-    else
+    if (trace_slide_clear() != 0)
         logf("[trace] clear failed errno=%d\n", errno);
 }
 
 static void trace_start(void)
 {
-    if (wr(TR "/tracing_on", "0") != 0)
+    if (trace_slide_tracing_on(0) != 0)
         logf("[trace] tracing_on=0 failed errno=%d\n", errno);
     trace_clear();
     /* The victim's CPU carries the target's records; the logger's carries
@@ -1061,12 +1050,12 @@ static void trace_start(void)
     drain_cpu(g_cpus.victim);
     if (g_cpus.log != g_cpus.victim)
         drain_cpu(g_cpus.log);
-    if (wr(TR "/tracing_on", "1") != 0)
+    if (trace_slide_tracing_on(1) != 0)
         logf("[trace] tracing_on=1 failed errno=%d\n", errno);
 }
 static void trace_stop(void)
 {
-    if (wr(TR "/tracing_on", "0") != 0)
+    if (trace_slide_tracing_on(0) != 0)
         logf("[trace] tracing_on=0 (stop) failed errno=%d\n", errno);
 }
 
@@ -1081,41 +1070,16 @@ static void trace_stop(void)
  */
 /* The readback is a bare decimal only when every CPU's buffer has one size
  * and ring_buffer_expanded is set; unexpanded prints "1 (expanded: 1408)" and
- * heterogeneous prints "X". Accept nothing but a single decimal integer. */
-static int parse_kb(const char *s, unsigned long *out)
-{
-    unsigned long v = 0;
-
-    while (*s == ' ' || *s == '\t')
-        s++;
-    if (*s < '0' || *s > '9')
-        return -1;
-    while (*s >= '0' && *s <= '9')
-    {
-        if (v > 100000000UL)
-            return -1;
-        v = v * 10 + (unsigned long)(*s - '0');
-        s++;
-    }
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
-        s++;
-    if (*s)
-        return -1;
-    *out = v;
-    return 0;
-}
-
+ * heterogeneous prints "X". trace_slide_parse_kb accepts only a single
+ * decimal integer. */
 static void trace_buffer_prepare(void)
 {
     /* Diagnostic tuning (like TIMER_SPRAY_*): the bare guest boots with a
      * tiny ring and some host harnesses want a larger one than the product
      * default; the product path keeps 2048. */
     char want[32] = "2048";
-    char buf[64], shown[64];
-    unsigned long kb = 0;
-    ssize_t r = -1;
-    int fd, rc, parsed = 0;
-    size_t k;
+    int write_rc = 0;
+    unsigned long kb;
     {
         const char *e = getenv("TIMER_TRACE_KB");
         int v = e ? atoi(e) : 0;
@@ -1124,52 +1088,22 @@ static void trace_buffer_prepare(void)
             snprintf(want, sizeof want, "%d", v);
     }
 
-    rc = wr(TR "/buffer_size_kb", want);
-    fd = open(TR "/buffer_size_kb", O_RDONLY);
-    if (fd >= 0)
-    {
-        r = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-    }
-    if (r > 0)
-    {
-        buf[r] = 0;
-        parsed = parse_kb(buf, &kb) == 0;
-    }
-    else
-        buf[0] = 0;
-    for (k = 0; buf[k] && buf[k] != '\n' && k + 1 < sizeof(shown); k++)
-        shown[k] = buf[k];
-    shown[k] = 0;
-    if (parsed && kb >= 1024)
+    kb = trace_slide_prepare_buffer(atoi(want), &write_rc);
+    if (kb >= 1024)
     {
         logf("[trace] buffer_size_kb=%lu%s\n", kb,
-             rc != 0 ? " (write refused; already expanded)" : "");
+             write_rc != 0 ? " (write refused; already expanded)" : "");
         return;
     }
     logf("[!] trace: buffer_size_kb not expanded (write=%s readback=%s); "
          "the ring may stay at one page per CPU and pairing/calibration "
          "may find no records\n",
-         rc != 0 ? "failed" : "ok", shown[0] ? shown : "unreadable");
+         write_rc != 0 ? "failed" : "ok", kb ? "ok" : "unreadable");
 }
 
 static long read_cpu(int cpu, unsigned char *buf, size_t cap)
 {
-    char path[128];
-    size_t tot = 0;
-    snprintf(path, sizeof(path), TR "/per_cpu/cpu%d/trace_pipe_raw", cpu);
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0)
-        return -1;
-    while (tot < cap)
-    {
-        ssize_t r = read(fd, buf + tot, cap - tot);
-        if (r <= 0)
-            break;
-        tot += (size_t)r;
-    }
-    close(fd);
-    return (long)tot;
+    return trace_slide_read_cpu(cpu, buf, cap);
 }
 
 /*
@@ -1259,53 +1193,10 @@ static int scan_slide_candidates(const unsigned char *b, size_t n, int pid,
                                  struct timer_slide_bucket *buckets,
                                  int max_buckets, int *n_buckets, int *overflow)
 {
-    int total = 0, nb = 0;
+    const uint64_t sizes[] = {TIMER_ALLOC};
 
-    *n_buckets = 0;
-    *overflow = 0;
-    if (!STATIC_TIMER_SITE)
-        return 0;
-    for (size_t i = 8; i + 40 <= n; i += 4)
-    {
-        unsigned long long site, ptr, slide;
-        int k, found = 0;
-
-        if (u32(b, i - 4) != (unsigned)pid)
-            continue;
-        site = u64(b, i);
-        if (!is_kernel_ptr(site))
-            continue;
-        if (timer_slide_site(STATIC_TIMER_SITE, site, &slide) != 0)
-            continue;
-        ptr = u64(b, i + 8);
-        if (!is_kernel_ptr(ptr))
-            continue;
-        if (u64(b, i + 16) != TIMER_ALLOC &&
-            u64(b, i + 24) != TIMER_ALLOC &&
-            u64(b, i + 32) != TIMER_ALLOC)
-            continue;
-        total++;
-        for (k = 0; k < nb; k++)
-            if (buckets[k].site == site)
-            {
-                buckets[k].count++;
-                found = 1;
-                break;
-            }
-        if (!found)
-        {
-            if (nb < max_buckets)
-            {
-                buckets[nb].site = site;
-                buckets[nb].count = 1;
-                nb++;
-            }
-            else
-                *overflow = 1;
-        }
-    }
-    *n_buckets = nb;
-    return total;
+    return trace_slide_scan_sites(b, n, pid, STATIC_TIMER_SITE, sizes, 1, 0,
+                                  buckets, max_buckets, n_buckets, overflow);
 }
 
 /*
@@ -1954,17 +1845,7 @@ static unsigned long long calibrate_base(unsigned char *raw)
 
     trace_start();
     d0 = sched_getcpu();
-    for (int i = 0; i < 512; i++)
-    {
-        struct sigevent ev;
-        timer_t t;
-
-        memset(&ev, 0, sizeof(ev));
-        ev.sigev_notify = SIGEV_NONE;
-        if (timer_create(CLOCK_MONOTONIC, &ev, &t))
-            break;
-        made++;
-    }
+    made = trace_slide_timer_burst(512);
     usleep(3000);
     d1 = sched_getcpu();
     trace_stop();

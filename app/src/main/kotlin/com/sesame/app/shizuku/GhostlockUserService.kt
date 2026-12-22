@@ -52,6 +52,63 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         const val TIMER_TIMEOUT_MS = 10L * 60 * 1000
     }
 
+    /**
+     * The KDP runtime-slide leak reads tracefs from this shell-uid service;
+     * the pre-flight calls this before starting a profile that carries
+     * `ghostlock.umh.slide_leak`. It exercises exactly the three accesses the
+     * native leak stage needs and restores the event/tracing state:
+     * `trace_pipe_raw` read, `events/kmem/rss_stat/trigger` enable/disable and
+     * `tracing_on` write. Returns "ok" or a one-line diagnostic.
+     */
+    override fun probeTracefs(): String {
+        if (Process.myUid() != Process.SHELL_UID) {
+            return "Shizuku UserService uid=${Process.myUid()}, expected ${Process.SHELL_UID}"
+        }
+        val root = "/sys/kernel/tracing"
+        val trigger = "$root/events/kmem/rss_stat/trigger"
+        val raw = "$root/per_cpu/cpu0/trace_pipe_raw"
+        fun err(what: String, error: ErrnoException): String =
+            "$what: errno=${error.errno} ${Os.strerror(error.errno)}"
+        fun writeFile(path: String, text: String): ErrnoException? {
+            return try {
+                val fd = Os.open(
+                    path,
+                    OsConstants.O_WRONLY or OsConstants.O_CLOEXEC,
+                    0,
+                )
+                try {
+                    val bytes = text.toByteArray(StandardCharsets.UTF_8)
+                    Os.write(fd, bytes, 0, bytes.size)
+                } finally {
+                    runCatching { Os.close(fd) }
+                }
+                null
+            } catch (error: ErrnoException) {
+                error
+            }
+        }
+        try {
+            val fd = Os.open(
+                raw,
+                OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or
+                    OsConstants.O_CLOEXEC,
+                0,
+            )
+            runCatching { Os.close(fd) }
+        } catch (error: ErrnoException) {
+            return err("tracefs raw read denied", error)
+        }
+        writeFile(trigger, "enable_event:kmem:kmem_cache_alloc\n")?.let {
+            return err("tracefs trigger write denied", it)
+        }
+        /* Restore the event state; a disable failure is diagnostic only. */
+        runCatching { writeFile(trigger, "disable_event:kmem:kmem_cache_alloc\n") }
+        writeFile("$root/tracing_on", "0")?.let {
+            return err("tracefs tracing_on write denied", it)
+        }
+        return "ok"
+    }
+
     override fun runExploit(
         safeMode: Boolean,
         anchorTrusted: Boolean,

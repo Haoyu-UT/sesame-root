@@ -2153,6 +2153,14 @@ class GhostlockViewModel(
                 title = R.string.preflight_app_list_title
                 message = R.string.manager_picker_empty
             }
+            PreflightFailure.SHIZUKU_REQUIRED -> {
+                title = R.string.preflight_shizuku_title
+                message = R.string.preflight_shizuku_leak
+            }
+            PreflightFailure.TRACEFS_DENIED -> {
+                title = R.string.preflight_tracefs_title
+                message = R.string.preflight_tracefs_denied
+            }
         }
         showNotice(title, message)
     }

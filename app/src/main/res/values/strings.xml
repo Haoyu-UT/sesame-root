@@ -414,6 +414,10 @@
     <string name="preflight_anchor_boot">Installed after this boot; anchor slots unknown. Reboot, then run.</string>
     <string name="preflight_anchor_spent">Anchor slots are spent; continuing could corrupt kernel data. Reboot.</string>
     <string name="preflight_anchor_grid">The anchor state does not match the slot grid; reboot, then run.</string>
+    <string name="preflight_shizuku_title">Shizuku required</string>
+    <string name="preflight_shizuku_leak">This profile needs Shizuku for the tracefs slide leak. Enable Shizuku and run again.</string>
+    <string name="preflight_tracefs_title">tracefs unavailable</string>
+    <string name="preflight_tracefs_denied">Shell cannot access kernel tracefs. This profile cannot run on this system.</string>
     <!-- Run-status notification: the foreground service keeps the attack out of
          the cached (freezable) state while the KernelSU manager is in front. -->
     <string name="run_notif_channel_name">Run status</string>
