@@ -2953,6 +2953,8 @@ class GhostlockViewModel(
                 R.string.parse_required_vendor_boot_title
             }
             messageRes = when {
+                question.reason == "phys_pair_exynos" ->
+                    R.string.parse_required_phys_exynos_vendor_boot_message
                 question.reason == "phys_pair" && question.image == "dtbo" ->
                     R.string.parse_required_phys_dtbo_message
                 question.reason == "phys_pair" ->

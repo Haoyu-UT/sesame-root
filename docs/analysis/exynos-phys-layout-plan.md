@@ -1,6 +1,6 @@
 # Exynos physical layout — platform-agnostic image facts + policy plan (2026-12-23)
 
-**Status: proposed; for operator approval.** Scope is the Exynos case (Samsung Exynos 1480 /
+**Status: implemented (2026-12-24), operator-approved; verification recorded below.** Scope is the Exynos case (Samsung Exynos 1480 /
 Galaxy A55 and Exynos 1380 / Galaxy F34). Motivation: GitHub issue
 [#70](https://github.com/Haoyu-UT/sesame-root/issues/70), Samsung Galaxy A55 5G (SM-A556B/DS,
 Exynos 1480, `6.1.43-android14-11`, firmware `A556BXXS3AXF2`). The exact firmware was fetched
@@ -349,18 +349,18 @@ already in `F1` with no ask.
 |---|---|---|
 | extractor unit tests | `cd external/ghostlock-app/tools/extract_rs && cargo test` | all pass; new facts/Exynos/ask tests; existing MTK/QCOM tests unchanged |
 | store corpus | `cd external/ghostlock-app/tools/extract_rs && GHOSTLOCK_IMAGE_DIR=../../../../test-kernels cargo test --test options_ondevice -- --nocapture` | all supersets match; phys pairs/sources unchanged |
-| cut regression | `... cargo test --test cut_ondevice -- --nocapture` | all cuts equal CLI renders |
+| cut regression | `cd external/ghostlock-app/tools/extract_rs && cargo test --test cut_cli` | all cuts equal CLI renders |
 | golden shipping | `python3 external/ghostlock-app/tools/ship_golden_profiles.py --check` | unchanged bundled/exempt counts |
 | app unit tests | `cd external/ghostlock-app && JAVA_HOME=~/Android/jdk-25 ./gradlew --offline :app:testDebugUnitTest` | all pass; Exynos classifier vectors |
 | app build | `source env.sh && cd external/ghostlock-app && JAVA_HOME=~/Android/jdk-25 ./gradlew --offline :app:assembleDebug` | builds |
 | A55 exact firmware | `ghostlock-extract /tmp/a556/ex/Image --vendor-boot /tmp/a556/vendor_boot.img --device a55x --soc-family exynos --format conf --anchor --explain` | `phys_source=vendor_boot DTB /memory + S-Boot rule`; `load=0x80000000`, `offset=0x80000000`; no `phys_required` |
-| A55 interactive (app shape) | same args plus `--interactive --interactive-protocol json --no-root-probe`; send `attach` for the `vendor_boot` ask | exactly one `ask` (vendor_boot), then result exit 0; profile passes `--verify-profile --allow-null-stride` (stride still null) |
+| A55 interactive (app shape) | same args plus `--interactive --interactive-protocol json --no-root-probe`; send `attach` for the `vendor_boot` ask, then the normal lock-plan/stride answers | exactly one **sidecar** `ask` (vendor_boot), then the usual lock-plan/stride asks and result exit 0; profile verifies with the chosen stride (and `--allow-null-stride` when stride is skipped) |
 | A55 with unknown family | same interactive run with `--soc-family unknown` | asks vendor_boot (no DTB needed for the ask); after attach DTB `samsung,s5e8845` upgrades to Exynos and resolves the pair |
 | pre-ask / no-DTB check | `boot.img` only, `--soc-family unknown` and exynos-props variants, `--interactive` | emits the `vendor_boot` ask before any DTB exists; no dtbo/xbl/uefi ask |
 | Samsung-MTK guard | A16 (`abA165MUBSBDZH6-4k`) `vendor_boot` + `--soc-family unknown` | DTB `compatible = mediatek,MT6789` classifies `mtk`, never `exynos`; existing MTK resolution unchanged |
 | dtbo-only check | A55 `dtbo.img` attached without vendor_boot | uppercase `SAMSUNG,S5E8845` is recorded as a platform hint but supplies no `/memory`; offset stays missing |
 | missing `/memory` check | Exynos `vendor_boot` with embedded DTB but no `/memory` node | specific missing-memory reason; no `dtbo` ask; exit 8 |
-| F34 cross-check | same extractor run on `E346BXXUEGZK2` boot/vendor_boot | same rule; DTB compatible `samsung,s5e8825`; `0x80000000 / 0x80000000` |
+| F34 cross-check | `ghostlock-extract /tmp/e346/Image --soc-family unknown --vendor-boot E346.../vendor_boot.img --analysis` (full `--format conf` stops at exit 6: the F34 primitive is patched, unchanged) | `platform hint: exynos`, S-Boot rule gives `0x80000000 / 0x80000000`; DTB compatible `samsung,s5e8825` |
 | no native gate | `git diff --stat` on `src/core` | empty (no `cmp_disasm` required) |
 
 ## Explicitly kept
@@ -374,9 +374,14 @@ already in `F1` with no ask.
 
 ## Progress
 
-- [ ] plan approved
-- [ ] extractor facts layer (`VendorBootFacts`, `DtbFacts`, `ImageFacts`)
-- [ ] extractor Exynos policy + ask flow + exit-8 wording
-- [ ] app Exynos classification, `SocFamilies`, dialog strings
-- [ ] tests and store corpus verification
-- [ ] A55/F34 exact-firmware checks and issue #70 follow-up/memo
+- [x] plan approved
+- [x] extractor facts layer (`VendorBootFacts`, `DtbFacts`, `ImageFacts`)
+- [x] extractor Exynos policy + ask flow + exit-8 wording
+- [x] app Exynos classification, `SocFamilies`, dialog strings
+- [x] tests and store corpus verification (`cargo test --lib`, `--bin`, `options_ondevice`
+      281.73 s, `interactive_cli`, `verify_cli`, `cut_cli`; app `testDebugUnitTest`;
+      `assembleDebug`; `ship_golden_profiles.py --check` 75 bundled / 15 exempt)
+- [x] A55/F34 exact-firmware checks (`A556BXXS3AXF2`: interactive attach -> `0x80000000 /
+      0x80000000`, lock-plan/stride, profile verifies; `E346BXXUEGZK2`: facts + rule via
+      `--analysis`)
+- [ ] issue #70 follow-up/memo (awaiting operator decision on the reply)

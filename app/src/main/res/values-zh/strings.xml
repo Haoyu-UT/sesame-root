@@ -46,6 +46,7 @@
     <string name="parse_required_skip_fail">跳过（无法生成配置）</string>
     <string name="parse_required_skip_timer">跳过（定时器路线不可用）</string>
     <string name="parse_required_phys_vendor_boot_message">本平台无默认物理地址；请附加 vendor_boot.img 提供加载地址与 DRAM 基址。</string>
+    <string name="parse_required_phys_exynos_vendor_boot_message">Exynos DRAM 布局需要 vendor_boot.img：其内嵌 DTB 提供 DRAM 基址，内核加载地址由镜像的 text_offset 加 S-Boot 基址推导。</string>
     <string name="parse_required_phys_dtbo_message">vendor_boot 不含可用 /memory；请附加 dtbo.img 提供 DRAM 基址。</string>
     <string name="parse_required_skipped">已跳过：启动命令行未知，无法推导定时器布局，且该内核的原生路线已修复。</string>
     <string name="parse_required_skipped_phys">物理地址不完整，无法生成配置。</string>

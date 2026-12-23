@@ -46,6 +46,7 @@
     <string name="parse_required_skip_fail">Skip (no profile can be generated)</string>
     <string name="parse_required_skip_timer">Skip (timer route stays unavailable)</string>
     <string name="parse_required_phys_vendor_boot_message">No default physical addresses on this platform; attach vendor_boot.img to supply the load address and DRAM base.</string>
+    <string name="parse_required_phys_exynos_vendor_boot_message">Exynos DRAM layout needs vendor_boot.img: its embedded DTB supplies the DRAM base, and the kernel load address is derived from the image text_offset plus the S-Boot base.</string>
     <string name="parse_required_phys_dtbo_message">vendor_boot carries no usable /memory; attach dtbo.img for the DRAM base.</string>
     <string name="parse_required_skipped">Skipped: the boot command line is unknown, so the timer layout cannot be derived, and the native route is patched on this kernel.</string>
     <string name="parse_required_skipped_phys">Physical layout incomplete; no profile can be generated.</string>
