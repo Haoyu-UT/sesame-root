@@ -1589,6 +1589,8 @@ class GhostlockViewModel(
                             0 -> "result: timer route completed"
                             TimerVerdict.LayoutLost ->
                                 "result: timer route did not start (not enough usable CPUs)"
+                            TimerVerdict.TimingMiss ->
+                                "result: timer route failed (timing rendezvous missed)"
                             else -> "result: timer route failed (exit code=$code)"
                         },
                     )
@@ -1608,6 +1610,16 @@ class GhostlockViewModel(
                                     dialog = AppDialog.Notice(
                                         titleRes = R.string.timer_layout_lost_title,
                                         messageRes = R.string.timer_layout_lost_message,
+                                    ),
+                                ),
+                            )
+                        }
+                        TimerVerdict.TimingMiss -> mutableState.update {
+                            it.copy(
+                                overlay = it.overlay.copy(
+                                    dialog = AppDialog.Notice(
+                                        titleRes = R.string.timer_timing_title,
+                                        messageRes = R.string.timer_timing_message,
                                     ),
                                 ),
                             )
@@ -1929,6 +1941,7 @@ class GhostlockViewModel(
         val message = application.getString(
             when {
                 code == TimerVerdict.LayoutLost -> R.string.timer_notif_layout_text
+                code == TimerVerdict.TimingMiss -> R.string.timer_notif_timing_text
                 code == RunVerdict.LayoutLost -> R.string.run_notif_layout_text
                 rooted && dirtyfrag -> R.string.run_notif_success_text_dirtyfrag
                 rooted -> R.string.run_notif_success_text_ghostlock

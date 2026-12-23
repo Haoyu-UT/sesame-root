@@ -91,6 +91,9 @@
     <string name="timer_layout_lost_title">定时器路线未启动</string>
     <string name="timer_layout_lost_message">可用 CPU 不足。请重启后重试。</string>
     <string name="timer_notif_layout_text">定时器路线未启动：可用 CPU 不足。请重启后重试。</string>
+    <string name="timer_timing_title">定时器写入时机未命中</string>
+    <string name="timer_timing_message">定时器路线未能在时间窗口内完成写入，自动调整已用尽。请重启后再试；如果反复出现，请导出报告。</string>
+    <string name="timer_notif_timing_text">定时器路线失败：写入时机未命中，请重启后重试。</string>
     <string name="run_layout_lost_title">路线未启动</string>
     <string name="run_layout_lost_message">可用 CPU 不足。请重试；仍失败再重启。</string>
     <string name="run_notif_layout_text">路线未启动：可用 CPU 不足。请重试。</string>

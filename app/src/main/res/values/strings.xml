@@ -95,6 +95,9 @@
     <string name="timer_layout_lost_title">Timer route did not start</string>
     <string name="timer_layout_lost_message">Not enough usable CPUs. Reboot, then retry.</string>
     <string name="timer_notif_layout_text">Timer route did not start: not enough usable CPUs. Reboot, then retry.</string>
+    <string name="timer_timing_title">Timer write timing missed</string>
+    <string name="timer_timing_message">The timer route could not land its write in time and automatic tuning ran out. Reboot before trying again; export the report if it happens again.</string>
+    <string name="timer_notif_timing_text">Timer route failed: the write timing missed; reboot before retrying.</string>
     <!-- The GhostLock carrier plants nothing on a layout loss and has no
          boot contract, so the same failure is retried in the same boot. -->
     <string name="run_layout_lost_title">Route did not start</string>
