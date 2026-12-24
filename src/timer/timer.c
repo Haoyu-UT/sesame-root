@@ -186,6 +186,9 @@ static const char *g_profile_path;
  * NULL on a probe or when the service supplied none (fails closed). */
 static const char *g_handoff_targets_path;
 #define HANDOFF_SCRIPT_PATH "/data/local/tmp/ksu_stage.sh"
+/* The handoff core's log when its sidecar carries LOG='' (the fake-cred
+ * stage); keep in sync with the default in core/handoff/handoff.sh. */
+#define TIMER_HANDOFF_LOG "/data/local/tmp/.timer_handoff.log"
 #define HANDOFF_MAX_TARGETS 16
 #define HANDOFF_TARGET_MAX 1200
 
@@ -3735,6 +3738,18 @@ static void write_ksu_script(void)
     fclose(out);
     (void)chmod(HANDOFF_SCRIPT_PATH, 0755);
     write_handoff_sidecar(HANDOFF_SCRIPT_PATH);
+    /* Pre-create the handoff log writable by both the fake-cred worker (root)
+     * and this parent (shell uid), which reads it after the worker exits. */
+    {
+        int fd = open(TIMER_HANDOFF_LOG,
+                      O_CREAT | O_TRUNC | O_WRONLY, 0666);
+
+        if (fd >= 0)
+        {
+            (void)fchmod(fd, 0666);
+            close(fd);
+        }
+    }
 }
 
 static int read_panic_on_warn(void)
@@ -3765,6 +3780,35 @@ static int read_enforce_quiet(void)
         fclose(f);
     }
     return value;
+}
+
+/* The handoff core's file (see handoff.sh): the stage's own stdout is denied
+ * after the enforcing restore, so the core's lines, the manager's stderr and
+ * the failure diagnostics land here; the parent (shell domain) prints them to
+ * its stdout, which the service captures into the run log. */
+static void dump_handoff_log(void)
+{
+    FILE *f = fopen(TIMER_HANDOFF_LOG, "r");
+    char line[512];
+    int n = 0;
+
+    if (!f)
+        return;
+    while (fgets(line, sizeof line, f))
+    {
+        size_t len = strlen(line);
+
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        logf("[handoff] %s\n", line);
+        if (++n >= 400)
+        {
+            logf("[handoff] ... (truncated)\n");
+            break;
+        }
+    }
+    fclose(f);
+    (void)unlink(TIMER_HANDOFF_LOG);
 }
 
 static int read_enforce(void)
@@ -7095,6 +7139,7 @@ int main(int argc, char **argv)
          * fake-cred SID is checked as u:r:kernel:s0); the parent runs in the
          * shell domain, so it reports the authoritative state instead. */
         logf("[+] stage tail: enforce=%d\n", read_enforce_quiet());
+        dump_handoff_log();
     }
     /* A failed child must not print the hit marker: the parked process holds
      * the page either way, but the app reads "fake cred page held" as a hit

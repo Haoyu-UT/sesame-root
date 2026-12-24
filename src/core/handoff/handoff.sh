@@ -23,6 +23,12 @@ if [ -r "$HANDOFF_PARAMS" ]; then
   . "$HANDOFF_PARAMS"
 fi
 LOG="${LOG:-}"
+# The timer's fake-cred stage carries an empty LOG in its sidecar: the stage's
+# stdout is denied once enforcing returns, so default to a file the timer
+# parent pre-creates and dumps to its own stdout after the worker exits.
+if [ -z "$LOG" ]; then
+  LOG="/data/local/tmp/.timer_handoff.log"
+fi
 SAFE_MODE="${SAFE_MODE:-0}"
 VRKO_SELINUX_BLOCK="${VRKO_SELINUX_BLOCK:-auto}"
 MODULE_PATH="${MODULE_PATH:-}"
@@ -44,6 +50,27 @@ handoff_log() {
 handoff_say() {
   echo "$*"
   handoff_log "$*"
+}
+
+# Failure diagnostics for the KernelSU attempt: the core's own lines and the
+# manager's stderr go to LOG; the kernel ring buffer and logcat add the reason
+# init_module or the detached loader gave up. Both run inside the permissive
+# window, before the restore.
+handoff_diag_dmesg() {
+  handoff_log "[!] ksu diagnostics: kernel log tail"
+  timeout 2 dmesg 2>/dev/null |
+    command grep -iE 'kernelsu|module|vermagic|version magic|signature|blacklist|disallowed|denied|kallsyms|protected symbol' |
+    tail -n 60 |
+    while IFS= read -r hd_line; do handoff_log "  $hd_line"; done
+}
+
+handoff_diag_logcat() {
+  [ -x /system/bin/logcat ] || return 0
+  handoff_log "[!] ksu diagnostics: logcat tail"
+  timeout 2 /system/bin/logcat -d -t 120 2>/dev/null |
+    command grep -iE 'ksud|KernelSU|kernelsu|init_module|vermagic' |
+    tail -n 30 |
+    while IFS= read -r hd_line; do handoff_log "  $hd_line"; done
 }
 
 # One restore for every exit of the handoff phase. The DirtyFrag shell may set
@@ -185,6 +212,7 @@ sgpatch_load() {
 handoff_ksu() {
   hk_kmi="$1"
   hk_src="$2"
+  handoff_log "[*] ksu env: modules_disabled=$(cat /proc/sys/kernel/modules_disabled 2>/dev/null) kptr_restrict=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null) dmesg_restrict=$(cat /proc/sys/kernel/dmesg_restrict 2>/dev/null) uid=$(id -u 2>/dev/null)"
   if ksu_ready; then
     handoff_log "[*] kernelsu already loaded; skipping late-load"
     handoff_say "[+] KernelSU already loaded"
@@ -216,6 +244,7 @@ handoff_ksu() {
   case "$hk_help" in *--package-name*) hk_if_pkg=1 ;; *) hk_if_pkg=0 ;; esac
   if [ "$hk_help_rc" -ne 0 ] || [ "$hk_if_kmi" -ne 1 ] || [ "$hk_if_shell" -ne 1 ]; then
     handoff_log "[!] late-load interface missing: rc=$hk_help_rc kmi=$hk_if_kmi allow-shell=$hk_if_shell source=$hk_src"
+    handoff_diag_dmesg
     handoff_say "[!] KernelSU late-load interface missing"
     [ "$hk_run" = "$hk_src" ] || rm -f "$hk_run" 2>/dev/null
     return 4
@@ -293,6 +322,10 @@ handoff_ksu() {
     handoff_say "[+] KernelSU module loaded"
     hk_out=0
   else
+    handoff_log "[!] late-load did not load kernelsu (exit=$hk_rc)"
+    handoff_log "[*] /proc/modules kernelsu: $(command grep '^kernelsu ' /proc/modules 2>/dev/null | head -n 1)"
+    handoff_diag_dmesg
+    handoff_diag_logcat
     handoff_say "[!] KernelSU module not loaded"
     hk_out=1
   fi

@@ -133,6 +133,7 @@ check_contains "$HARNESS_KSU_ARGS" "boot-info current-kmi"
 check_contains "$HARNESS_KSU_ARGS" "late-load --kmi android12-5.10 --allow-shell"
 check_contains "$WORK/ksu_ready/core.log" "ksud exec copy: $WORK/exec/ghostlock-ksud-"
 check_contains "$WORK/ksu_ready/core.log" "late-load interface confirmed (rc=0 --kmi=1 --allow-shell=1)"
+check_contains "$WORK/ksu_ready/core.log" "ksu env: modules_disabled="
 
 # 3. Magisk attempted and not ready, then the KSU fallback carries it.
 rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
@@ -197,6 +198,7 @@ run_case no_interface 1 \
     "ksu|com.bogus.manager|$WORK/ksud|android12-5.10"
 [ "$RC" -eq 1 ] || fail "no_interface: exit $RC"
 check_contains "$OUTPUT" "KernelSU late-load interface missing"
+check_contains "$WORK/no_interface/core.log" "ksu diagnostics: kernel log tail"
 grep -q 'late-load --kmi' "$HARNESS_KSU_ARGS" && fail "no_interface: late-load --kmi was invoked"
 HARNESS_KSU_NO_INTERFACE=""
 
