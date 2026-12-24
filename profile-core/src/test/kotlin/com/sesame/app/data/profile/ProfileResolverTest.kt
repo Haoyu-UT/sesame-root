@@ -517,6 +517,7 @@ class ProfileResolverTest {
         } else {
             null
         },
+        "slide_leak" to valueMapOf("kind" to "kmem_timer_create", "offset" to 4L),
     )
 
     private fun ValueMap.withUmh(block: ValueMap): ValueMap = apply {

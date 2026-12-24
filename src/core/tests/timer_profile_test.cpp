@@ -295,5 +295,57 @@ int32_t main(void) {
     }
 
     std::puts("timer profile test passed");
+    /* KDP-safe pipe + umh document: accepted only with every fact. */
+    {
+        std::string kdp(kDocument);
+        replace_all(&kdp, "  \"kernel\": {", "  \"devices\": { \"gts10u\": { \"phys\": { \"load\": \"0x40000000\", \"offset\": \"0x40000000\" } } },\n  \"kernel\": {");
+        replace_all(&kdp, "\"kdp\": false",
+            "\"kdp\": true, \"pipe\": {"
+            "\"anon_pipe_buf_ops\": \"0x1168c10\", \"info_size\": 184,"
+            "\"info_alloc\": 192, \"bufs\": 168, \"head\": 96, \"tail\": 100,"
+            "\"buffer_size\": 40, \"ring_bytes\": 640, \"buffer_page\": 0,"
+            "\"buffer_offset\": 8, \"buffer_len\": 12, \"buffer_ops\": 16,"
+            "\"buffer_flags\": 24, \"buffer_private\": 32,"
+            "\"struct_page_size\": 64, \"page_offset_base\": \"0xffffff8000000000\","
+            "\"vmemmap_start\": \"0xfffffffe00000000\", \"layout_source\": \"btf\" }");
+        replace_all(&kdp, "\"ghostlock\": null",
+            "\"ghostlock\": {"
+            "\"anchor\": { \"image\": \"0x240b068\", \"bytes\": 4096, \"stride\": 32, \"scratch\": \"0x23b5000\" },"
+            "\"umh\": {"
+            "\"text_base_delta\": -2013265920, \"exec_work\": \"0xd3950\", \"work_func\": 24,"
+            "\"subprocess_info\": { \"work\": 0, \"complete\": 48, \"path\": 56, \"argv\": 64,"
+            "\"envp\": 72, \"wait\": 80, \"init\": 88, \"cleanup\": 96, \"data\": 104 },"
+            "\"completion\": { \"done\": 0, \"wait\": 8, \"task_list\": 16 },"
+            "\"slide\": null, \"carrier\": null, \"delivery\": null,"
+            "\"host\": { \"binder\": { \"symbol\": 36908480, \"restorable\": false,"
+            "\"original\": { \"func\": 13970200, \"envp\": 0, \"wait\": 0, \"init\": 0 } },"
+            "\"key_gc\": null, \"netstamp\": null, \"bio_dirty\": null } } }");
+        struct timer_profile kp;
+        {
+            char kerr[256] = {};
+            if (timer_profile_parse(kdp.data(), kdp.size(), &kp, kerr,
+                                    sizeof(kerr)) != 0) {
+                std::fprintf(stderr, "the KDP-safe document did not decode: %s\n",
+                             kerr);
+                return 1;
+            }
+        }
+        if (!kp.kdp || !kp.has_pipe || !kp.umh.present || kp.umh.host_kind != 1 ||
+            kp.umh.host_symbol != 36908480ULL || kp.scratch_image != 0x23b5000ULL ||
+            kp.phys_load != 0x40000000ULL ||
+            kp.pipe.anon_pipe_buf_ops != 0x1168c10ULL ||
+            kp.pipe.bufs != 168 || !kp.umh.host_has[0] ||
+            kp.umh.host_original[0] != 13970200ULL) {
+            std::fputs("KDP-safe facts wrong\n", stderr);
+            return 1;
+        }
+        std::string no_pipe(kdp);
+        replace_all(&no_pipe, "\"pipe\": {", "\"pipe_off\": {");
+        struct timer_profile kp2;
+        if (parse(no_pipe, &kp2) == 0) {
+            std::fputs("a KDP document without pipe must be refused\n", stderr);
+            return 1;
+        }
+    }
     return 0;
 }

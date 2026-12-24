@@ -105,34 +105,63 @@ object ProfileResolver {
     }
 
     /**
+     * The `kernel.pipe` carrier block's completeness
+     * (`docs/analysis/pipe-rw-carrier-plan.md`): every key present with a
+     * numeric/address value. Mirrors the extractor validator's
+     * `pipe_facts_complete`.
+     */
+    fun pipeFactsComplete(document: Map<String, Any?>): Boolean {
+        val kernel = document[KernelKey] as? Map<*, *> ?: return false
+        val pipe = kernel["pipe"] as? Map<*, *> ?: return false
+        val addressKeys = listOf("anon_pipe_buf_ops", "page_offset_base", "vmemmap_start")
+        val numberKeys = listOf(
+            "info_size", "info_alloc", "bufs", "head", "tail", "buffer_size",
+            "ring_bytes", "buffer_page", "buffer_offset", "buffer_len", "buffer_ops",
+            "buffer_flags", "buffer_private", "struct_page_size",
+        )
+        val source = pipe["layout_source"]
+        return addressKeys.all { unsigned(pipe[it]) != null } &&
+            numberKeys.all { number(pipe[it]) != null } &&
+            (source == "btf" || source == "5.10-template")
+    }
+
+    /** True when the kernel block states a non-null `pipe` member. */
+    fun pipeFactsStated(document: Map<String, Any?>): Boolean {
+        val kernel = document[KernelKey] as? Map<*, *> ?: return false
+        return kernel.containsKey("pipe") && kernel["pipe"] != null
+    }
+
+    /**
      * The native `has_umh()` mirror: the KDP-safe stage is armed only when its
-     * core facts, the carrier and the delivery probe are all present. The
-     * delivery block is mandatory inside a umh document
-     * (docs/analysis/kdp-delivery-oracle-plan.md §5.3); a document without
-     * `umh` is unaffected.
+     * core facts and one R/W carrier are complete. The carrier is the
+     * node-free pipe (`kernel.pipe`) when the document states it, else the
+     * legacy miscdevice/simple_attr carrier + delivery probe. A stated but
+     * incomplete `pipe` block fails closed.
      */
     fun umhStageComplete(document: Map<String, Any?>): Boolean {
         val umh = (document[GhostlockKey] as? Map<*, *>)?.get("umh") as? Map<*, *>
             ?: return false
         val sub = umh["subprocess_info"] as? Map<*, *> ?: return false
         val comp = umh["completion"] as? Map<*, *> ?: return false
-        val carrier = umh["carrier"] as? Map<*, *> ?: return false
-        val delivery = umh["delivery"] as? Map<*, *> ?: return false
         fun has(map: Map<*, *>, key: String) = map[key] != null
-        return has(umh, "text_base_delta") && has(umh, "exec_work") &&
+        val core = has(umh, "text_base_delta") && has(umh, "exec_work") &&
             has(umh, "work_func") &&
             listOf("complete", "path", "argv", "envp", "wait", "init", "cleanup")
                 .all { has(sub, it) } &&
-            listOf("done", "wait", "task_list").all { has(comp, it) } &&
-            listOf(
-                "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
-                "debugfs_u64_set", "debugfs_u64_get", "default_llseek",
-                "miscdevice_minor", "miscdevice_fops", "miscdevice_list",
-                "simple_attr_set", "simple_attr_data", "simple_attr_fmt",
-                "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
-                "fops_write",
-            ).all { has(carrier, it) } &&
-            listOf("entry_data", "value").all { has(delivery, it) }
+            listOf("done", "wait", "task_list").all { has(comp, it) }
+        if (!core) return false
+        val delivery = umh["delivery"] as? Map<*, *> ?: return false
+        if (!listOf("entry_data", "value").all { has(delivery, it) }) return false
+        if (pipeFactsStated(document)) return pipeFactsComplete(document)
+        val carrier = umh["carrier"] as? Map<*, *> ?: return false
+        return listOf(
+            "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
+            "debugfs_u64_set", "debugfs_u64_get", "default_llseek",
+            "miscdevice_minor", "miscdevice_fops", "miscdevice_list",
+            "simple_attr_set", "simple_attr_data", "simple_attr_fmt",
+            "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
+            "fops_write",
+        ).all { has(carrier, it) }
     }
 
     /**
@@ -201,6 +230,16 @@ object ProfileResolver {
             val text = value.trim()
             if (text.startsWith("0x", ignoreCase = true)) text.substring(2).toLongOrNull(16)
             else text.toLongOrNull()
+        }
+        else -> null
+    }
+
+    private fun unsigned(value: Any?): ULong? = when (value) {
+        is Number -> value.toDouble().takeIf { it == Math.floor(it) && it >= 0.0 }?.toULong()
+        is String -> {
+            val text = value.trim()
+            if (text.startsWith("0x", ignoreCase = true)) text.substring(2).toULongOrNull(16)
+            else text.toULongOrNull()
         }
         else -> null
     }

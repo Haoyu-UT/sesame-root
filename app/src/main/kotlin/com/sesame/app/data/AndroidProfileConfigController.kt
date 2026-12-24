@@ -425,6 +425,13 @@ internal class AndroidProfileConfigController(
      * applicability fact. The measured database is not merged: every timer
      * constant is profile data, and the tool re-checks its own invariants.
      */
+    /** The timer tool's mode: `kdp` on a KDP image (the pipe + UMH endgame),
+     *  `fake` otherwise. */
+    fun timerMode(release: String): String {
+        val full = resolve(release).profile
+        return if (full != null && ProfileResolver.kdpEnabled(full)) "kdp" else "fake"
+    }
+
     fun renderTimerDocument(release: String): String? {
         val resolved = resolve(release).profile ?: return null
         if (resolved[Timer98260.BLOCK_KEY] !is Map<*, *>) return null

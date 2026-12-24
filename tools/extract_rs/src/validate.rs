@@ -291,11 +291,19 @@ fn validate_devices(document: &Node, errors: &mut Vec<ValidationError>) {
 }
 
 fn validate_kernel(kernel: &Node, errors: &mut Vec<ValidationError>) {
-    check_keys(kernel, &["image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp"], "kernel", errors);
+    check_keys(
+        kernel,
+        &["image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp", "pipe"],
+        "kernel",
+        errors,
+    );
     for key in ["image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp"] {
         if !contains(kernel, key) {
             errors.push(ValidationError::new(format!("kernel.{key}"), "missing"));
         }
+    }
+    if let Some(pipe) = member(kernel, "pipe") {
+        validate_pipe(pipe, errors);
     }
     if !is_null(member(kernel, "image_base")) && unsigned(member(kernel, "image_base")).is_none() {
         errors.push(ValidationError::new("kernel.image_base", "not an address"));
@@ -341,6 +349,53 @@ fn validate_kernel(kernel: &Node, errors: &mut Vec<ValidationError>) {
         None => errors.push(ValidationError::new("kernel.kdp", "missing")),
         Some(Node::Bool(_)) => {}
         Some(_) => errors.push(ValidationError::new("kernel.kdp", "not a boolean")),
+    }
+}
+
+const PIPE_KEYS: &[&str] = &[
+    "anon_pipe_buf_ops", "info_size", "info_alloc", "bufs", "head", "tail",
+    "buffer_size", "ring_bytes", "buffer_page", "buffer_offset", "buffer_len",
+    "buffer_ops", "buffer_flags", "buffer_private", "struct_page_size",
+    "page_offset_base", "vmemmap_start", "layout_source",
+];
+
+fn validate_pipe(pipe: &Node, errors: &mut Vec<ValidationError>) {
+    if !matches!(pipe, Node::Obj(_)) {
+        errors.push(ValidationError::new("kernel.pipe", "not an object"));
+        return;
+    }
+    check_keys(pipe, PIPE_KEYS, "kernel.pipe", errors);
+    for key in PIPE_KEYS {
+        if !contains(pipe, key) {
+            errors.push(ValidationError::new(format!("kernel.pipe.{key}"), "missing"));
+        }
+    }
+    if !is_null(member(pipe, "anon_pipe_buf_ops"))
+        && unsigned(member(pipe, "anon_pipe_buf_ops")).is_none()
+    {
+        errors.push(ValidationError::new("kernel.pipe.anon_pipe_buf_ops", "not an address"));
+    }
+    for key in ["page_offset_base", "vmemmap_start"] {
+        if !is_null(member(pipe, key)) && unsigned(member(pipe, key)).is_none() {
+            errors.push(ValidationError::new(format!("kernel.pipe.{key}"), "not an address"));
+        }
+    }
+    for key in [
+        "info_size", "info_alloc", "bufs", "head", "tail", "buffer_size",
+        "ring_bytes", "buffer_page", "buffer_offset", "buffer_len", "buffer_ops",
+        "buffer_flags", "buffer_private", "struct_page_size",
+    ] {
+        if !is_null(member(pipe, key)) && number(member(pipe, key)).is_none() {
+            errors.push(ValidationError::new(format!("kernel.pipe.{key}"), "not a number"));
+        }
+    }
+    match member(pipe, "layout_source") {
+        None | Some(Node::Null) => {}
+        Some(Node::Str(text)) if text == "btf" || text == "5.10-template" => {}
+        Some(_) => errors.push(ValidationError::new(
+            "kernel.pipe.layout_source",
+            "unknown layout source",
+        )),
     }
 }
 
@@ -593,6 +648,42 @@ fn rt_size(kernel: Option<&Node>) -> Option<i64> {
     number(member(rt, "size"))
 }
 
+/// True when the document states a complete `kernel.pipe` carrier block
+/// (`docs/analysis/pipe-rw-carrier-plan.md`).
+pub fn pipe_facts_complete(document: &Node) -> bool {
+    let Some(kernel) = object_member(document, "kernel") else {
+        return false;
+    };
+    let Some(pipe) = member(kernel, "pipe") else {
+        return false;
+    };
+    if !matches!(pipe, Node::Obj(_)) {
+        return false;
+    }
+    if !PIPE_KEYS.iter().all(|key| !is_null(member(pipe, key))) {
+        return false;
+    }
+    unsigned(member(pipe, "anon_pipe_buf_ops")).is_some()
+        && unsigned(member(pipe, "page_offset_base")).is_some()
+        && unsigned(member(pipe, "vmemmap_start")).is_some()
+        && [
+            "info_size", "info_alloc", "bufs", "head", "tail", "buffer_size",
+            "ring_bytes", "buffer_page", "buffer_offset", "buffer_len",
+            "buffer_ops", "buffer_flags", "buffer_private", "struct_page_size",
+        ]
+        .iter()
+        .all(|key| number(member(pipe, key)).is_some())
+        && matches!(member(pipe, "layout_source"), Some(Node::Str(text)) if text == "btf" || text == "5.10-template")
+}
+
+/// True when the document carries a non-null `kernel.pipe` member (the
+/// carrier choice; an incomplete block fails closed instead of falling back).
+pub fn pipe_facts_stated(document: &Node) -> bool {
+    object_member(document, "kernel")
+        .and_then(|kernel| member(kernel, "pipe"))
+        .is_some_and(|pipe| !matches!(pipe, Node::Null))
+}
+
 fn umh_stage_complete(document: &Node) -> bool {
     let Some(umh) = member(document, "ghostlock").and_then(|ghostlock| member(ghostlock, "umh")) else {
         return false;
@@ -609,6 +700,26 @@ fn umh_stage_complete(document: &Node) -> bool {
     if !matches!(comp, Node::Obj(_)) {
         return false;
     }
+    let core = ["text_base_delta", "exec_work", "work_func"]
+        .iter()
+        .all(|key| has(umh, key))
+        && ["complete", "path", "argv", "envp", "wait", "init", "cleanup"]
+            .iter()
+            .all(|key| has(sub, key))
+        && ["done", "wait", "task_list"].iter().all(|key| has(comp, key));
+    if !core {
+        return false;
+    }
+    if pipe_facts_stated(document) {
+        if !pipe_facts_complete(document) {
+            return false;
+        }
+        let Some(delivery) = member(umh, "delivery") else { return false };
+        if !matches!(delivery, Node::Obj(_)) {
+            return false;
+        }
+        return ["entry_data", "value"].iter().all(|key| has(delivery, key));
+    }
     let Some(carrier) = member(umh, "carrier") else { return false };
     if !matches!(carrier, Node::Obj(_)) {
         return false;
@@ -617,22 +728,15 @@ fn umh_stage_complete(document: &Node) -> bool {
     if !matches!(delivery, Node::Obj(_)) {
         return false;
     }
-    ["text_base_delta", "exec_work", "work_func"]
-        .iter()
-        .all(|key| has(umh, key))
-        && ["complete", "path", "argv", "envp", "wait", "init", "cleanup"]
-            .iter()
-            .all(|key| has(sub, key))
-        && ["done", "wait", "task_list"].iter().all(|key| has(comp, key))
-        && [
-            "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
-            "debugfs_u64_set", "debugfs_u64_get", "default_llseek", "miscdevice_minor",
-            "miscdevice_fops", "miscdevice_list", "simple_attr_set", "simple_attr_data",
-            "simple_attr_fmt", "simple_attr_mutex", "fops_owner", "fops_llseek",
-            "fops_read", "fops_write",
-        ]
-        .iter()
-        .all(|key| has(carrier, key))
+    [
+        "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
+        "debugfs_u64_set", "debugfs_u64_get", "default_llseek", "miscdevice_minor",
+        "miscdevice_fops", "miscdevice_list", "simple_attr_set", "simple_attr_data",
+        "simple_attr_fmt", "simple_attr_mutex", "fops_owner", "fops_llseek",
+        "fops_read", "fops_write",
+    ]
+    .iter()
+    .all(|key| has(carrier, key))
         && ["entry_data", "value"].iter().all(|key| has(delivery, key))
 }
 
@@ -1351,7 +1455,15 @@ pub fn pipeline_order(document: &Node) -> Vec<String> {
     let kdp = kernel
         .and_then(|kernel| member(kernel, "kdp"))
         == Some(&Node::Bool(true));
-    let timer = if kdp { None } else { object_member(document, "timer") };
+    let timer = if kdp {
+        if timer_kdp_supported(document) {
+            object_member(document, "timer")
+        } else {
+            None
+        }
+    } else {
+        object_member(document, "timer")
+    };
     let Some(ghostlock) = ghostlock else {
         return if timer.is_some() {
             vec!["timer".to_string()]
@@ -1390,6 +1502,74 @@ pub fn requires_w1(document: &Node) -> bool {
         .any(|name| name == "ghostlock" || name == "dirtyfrag")
 }
 
+/// The KDP-safe timer endgame's document facts: the timer tool's KDP mode
+/// needs the node-free pipe facts, the KDP-safe UMH host layout, the anchor
+/// scratch, the image base and the device physical load. Mirrors
+/// `timer_profile_parse`'s KDP requirements.
+pub fn timer_kdp_supported(document: &Node) -> bool {
+    let Some(kernel) = object_member(document, "kernel") else {
+        return false;
+    };
+    if member(kernel, "kdp") != Some(&Node::Bool(true)) {
+        return false;
+    }
+    if unsigned(member(kernel, "image_base")).is_none() {
+        return false;
+    }
+    if !pipe_facts_complete(document) {
+        return false;
+    }
+    let Some(devices) = object_member(document, "devices") else {
+        return false;
+    };
+    let Some(Node::Obj(entries)) = Some(devices) else {
+        return false;
+    };
+    let load = entries
+        .iter()
+        .find_map(|(_, value)| object_member(value, "phys"))
+        .and_then(|phys| unsigned(member(phys, "load")));
+    if load.unwrap_or(0) == 0 {
+        return false;
+    }
+    let Some(ghostlock) = object_member(document, "ghostlock") else {
+        return false;
+    };
+    let scratch = object_member(ghostlock, "anchor")
+        .and_then(|anchor| unsigned(member(anchor, "scratch")));
+    if scratch.unwrap_or(0) == 0 {
+        return false;
+    }
+    let Some(umh) = object_member(ghostlock, "umh") else {
+        return false;
+    };
+    let has = |node: &Node, key: &str| !is_null(member(node, key));
+    let Some(sub) = object_member(umh, "subprocess_info") else {
+        return false;
+    };
+    let Some(comp) = object_member(umh, "completion") else {
+        return false;
+    };
+    let core = ["text_base_delta", "exec_work", "work_func"]
+        .iter()
+        .all(|key| has(umh, key))
+        && ["complete", "path", "argv", "envp", "wait", "init", "cleanup"]
+            .iter()
+            .all(|key| has(sub, key))
+        && ["done", "wait", "task_list"].iter().all(|key| has(comp, key));
+    if !core {
+        return false;
+    }
+    let Some(hosts) = object_member(umh, "host") else {
+        return false;
+    };
+    ["binder", "key_gc"].iter().any(|name| {
+        object_member(hosts, name)
+            .and_then(|host| unsigned(member(host, "symbol")))
+            .is_some_and(|value| value != 0)
+    })
+}
+
 /// Mirror the app's `Timer98260.fakeSupported`: the KDP-safe timer fake group
 /// needs the shared kernel facts, the credential overlay and the timer block.
 pub fn timer_fake_supported(document: &Node) -> bool {
@@ -1397,7 +1577,7 @@ pub fn timer_fake_supported(document: &Node) -> bool {
         return false;
     };
     if member(kernel, "kdp") == Some(&Node::Bool(true)) {
-        return false;
+        return timer_kdp_supported(document);
     }
     if unsigned(member(kernel, "image_base")).is_none() {
         return false;
@@ -1627,7 +1807,11 @@ fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> 
         validate_ghostlock(ghostlock, kernel, release, &mut errors);
     }
     let timer = if kdp {
-        None
+        if timer_kdp_supported(document) {
+            block(document, "timer", "timer", &mut errors)
+        } else {
+            None
+        }
     } else {
         block(document, "timer", "timer", &mut errors)
     };

@@ -1157,8 +1157,9 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 }",
             )
             val release = deviceRelease()
+            val mode = profileController.timerMode(release)
             val document = profileController.renderTimerDocument(release) ?: run {
-                archivedLog("<s> error: no way-2 timer profile for $release")
+                archivedLog("<s> error: no timer profile for $release")
                 return@withDebugAttackLog TimerVerdict.NotStarted
             }
             writeSidecar("timer-profile.json", document.toByteArray(StandardCharsets.UTF_8))
@@ -1179,12 +1180,12 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 }.toByteArray(StandardCharsets.UTF_8),
             )
             archivedLog(
-                "<s> timer document ${document.length}B sha256=${sha256Of(document)} mode=fake",
+                "<s> timer document ${document.length}B sha256=${sha256Of(document)} mode=$mode",
             )
             logHandoff(plan, archivedLog, null)
             shizukuRunner.runTimer(
                 document,
-                "fake",
+                mode,
                 HandoffWire.encode(plan),
                 vrKoTagClear.wire,
                 archivedLog,

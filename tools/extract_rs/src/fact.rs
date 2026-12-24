@@ -698,6 +698,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
             phys_source: "test",
         }
     }

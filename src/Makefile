@@ -19,7 +19,7 @@ endif
 
 C_SRCS := core/profile/json.c core/vrko/vrko_tag.c \
   core/support/cpu_alloc.c core/support/cpu_facts.c \
-  core/support/trace_slide.c
+  core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c
 
 CXX_SRCS := \
   core/main.cpp \
@@ -141,8 +141,8 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
-TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
+TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product
@@ -222,7 +222,7 @@ NATIVE_HOST_TESTS := \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
-  carrier_nodes_test umh_handoff_test slide_leak_test
+  carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -386,11 +386,13 @@ $(HOST_BUILD_DIR)/json_test: core/tests/json_test.cpp core/profile/json_profile.
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/json_test_json.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/json_test.cpp core/profile/json_profile.cpp $(HOST_BUILD_DIR)/json_test_json.o -o $@
 
-$(HOST_BUILD_DIR)/timer_profile_test: core/tests/timer_profile_test.cpp timer/profile_fields.c timer/profile_fields.h timer/kbuilds.h core/profile/json.c core/profile/json.h
+$(HOST_BUILD_DIR)/timer_profile_test: core/tests/timer_profile_test.cpp timer/profile_fields.c timer/profile_fields.h timer/kbuilds.h core/profile/json.c core/profile/json.h core/support/pipe_rw.c core/support/pipe_rw.h core/support/trace_slide.c core/support/trace_slide.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/timer_test_json.o
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c timer/profile_fields.c -o $(HOST_BUILD_DIR)/timer_test_fields.o
-	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/timer_profile_test.cpp $(HOST_BUILD_DIR)/timer_test_fields.o $(HOST_BUILD_DIR)/timer_test_json.o -o $@
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -Itimer -c timer/profile_fields.c -o $(HOST_BUILD_DIR)/timer_test_fields.o
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/pipe_rw.c -o $(HOST_BUILD_DIR)/timer_test_pipe.o
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/trace_slide.c -o $(HOST_BUILD_DIR)/timer_test_trace.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/timer_profile_test.cpp $(HOST_BUILD_DIR)/timer_test_fields.o $(HOST_BUILD_DIR)/timer_test_json.o $(HOST_BUILD_DIR)/timer_test_pipe.o $(HOST_BUILD_DIR)/timer_test_trace.o -o $@
 
 $(HOST_BUILD_DIR)/timer_arm_test: core/tests/timer_arm_test.cpp timer/arm_mode.h timer/stat_line.h
 	@mkdir -p $(HOST_BUILD_DIR)
@@ -403,6 +405,12 @@ $(HOST_BUILD_DIR)/timer_slide_test: core/tests/timer_slide_test.cpp timer/slide_
 $(HOST_BUILD_DIR)/slide_leak_test: core/tests/slide_leak_test.cpp core/support/trace_slide.c core/support/trace_slide.h timer/slide_scan.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/slide_leak_test.cpp core/support/trace_slide.c -o $@
+
+$(HOST_BUILD_DIR)/pipe_rw_test: core/tests/pipe_rw_test.cpp core/support/pipe_rw.c core/support/pipe_rw.h core/support/trace_slide.c core/support/trace_slide.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/pipe_rw.c -o $(HOST_BUILD_DIR)/pipe_rw_test_pipe.o
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/trace_slide.c -o $(HOST_BUILD_DIR)/pipe_rw_test_trace.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/pipe_rw_test.cpp $(HOST_BUILD_DIR)/pipe_rw_test_pipe.o $(HOST_BUILD_DIR)/pipe_rw_test_trace.o -o $@
 
 $(HOST_BUILD_DIR)/payload_builder_test: core/tests/payload_builder_test.cpp core/memory/payload_builder.cpp core/memory/payload_builder.h
 	@mkdir -p $(HOST_BUILD_DIR)

@@ -12,6 +12,7 @@
 #include <stddef.h>
 
 #include "kbuilds.h"
+#include "support/pipe_rw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -63,6 +64,32 @@ struct timer_profile
      * (6.6+: 1). Profile values override the release defaults. */
     unsigned selinux_enforcing_off;
     unsigned selinux_initialized_off;
+
+    /* The KDP-safe mode (docs/analysis/pipe-rw-carrier-plan.md). */
+    unsigned long long image_base; /* kernel.image_base */
+    int has_image_base;
+    unsigned long long scratch_image; /* ghostlock.anchor.scratch */
+    int has_scratch;
+    unsigned long long phys_load; /* devices.<id>.phys.load */
+    int has_phys_load;
+    unsigned long long phys_offset_doc; /* devices.<id>.phys.offset */
+    int has_phys_offset_doc;
+    struct pipe_rw_facts pipe;
+    int has_pipe;
+    struct
+    {
+        unsigned long long exec_work;
+        unsigned work_func;
+        unsigned sub_complete, sub_path, sub_argv, sub_envp, sub_wait,
+            sub_init, sub_cleanup;
+        unsigned comp_task_list;
+        unsigned long long host_symbol;
+        int host_kind; /* 1 binder, 2 key_gc */
+        unsigned char host_has[8];
+        unsigned long long host_original[8];
+        int present;
+    } umh;
+    int kdp;
 };
 
 #define TIMER_PROFILE_MAX_BYTES (1u << 20)

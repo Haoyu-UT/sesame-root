@@ -442,6 +442,10 @@ pub struct ConfInputs<'a> {
     /// The KDP-safe stage's per-image facts. `Some` only when KDP is present
     /// and every core fact derived; the block's absence disables the stage.
     pub umh: Option<&'a crate::umh::UhmFacts>,
+    /// The node-free pipe R/W carrier's per-image facts
+    /// (`docs/analysis/pipe-rw-carrier-plan.md`). Absent withholds the block
+    /// and the stage keeps the legacy miscdevice carrier.
+    pub pipe: Option<&'a crate::pipe::PipeFacts>,
 }
 
 /// The two page-free Stage 1 profile blocks.
@@ -751,6 +755,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
             phys_source: "vendor_boot header (MediaTek)",
             image_base: None,
         };
@@ -785,6 +790,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
             phys_source: "test",
             image_base: Some(0xffff_ffc0_0800_0000),
         };
@@ -822,6 +828,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -869,6 +876,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -956,6 +964,7 @@ mod tests {
             layouts: Some(&layouts),
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1055,6 +1064,7 @@ mod tests {
             layouts: Some(&layouts),
             stage1: None,
             umh: None,
+            pipe: None,
         });
         assert!(out.contains("caps {\n        offset = 40"));
         assert!(out.contains("copy_size = 128"));
@@ -1117,6 +1127,7 @@ mod tests {
             layouts: Some(&layouts),
             stage1: None,
             umh: None,
+            pipe: None,
         });
         /* A 5.x block keeps its copy size: `security + 8` is not sizeof(cred)
          * there (the fields follow `security`). Its cap set is the image's
@@ -1149,6 +1160,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
         });
         assert!(out.contains("devices.<device>.phys.load=2818572288 (--phys)"));
         assert!(out.contains("devices = null"));
@@ -1196,6 +1208,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1409,6 +1422,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1438,6 +1452,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1478,6 +1493,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 
@@ -1659,6 +1675,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
 
             phys_source: "test",
 

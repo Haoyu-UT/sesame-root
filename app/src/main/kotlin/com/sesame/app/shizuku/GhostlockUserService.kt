@@ -432,7 +432,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
          * log at start, so a failed run still carries the CPU/cgroup state. */
         logRunEnvironment(callback)
         require(profileJson.isNotBlank()) { "timer profile document is empty" }
-        require(mode == "probe" || mode == "fake" || mode == "zero") {
+        require(mode == "probe" || mode == "fake" || mode == "zero" || mode == "kdp") {
             "unknown timer mode: $mode"
         }
         val binary = File(context.applicationInfo.nativeLibraryDir, "libtimer.so")

@@ -19,6 +19,9 @@ object TimerOnlyDocument {
             ?: return null
         if (!ProfileResolver.isCleanedShape(raw)) return null
         val map = raw
+        /* A KDP timer run needs the full document's ghostlock.umh and
+         * devices.phys; the timer-only projection strips both. */
+        if (ProfileResolver.kdpEnabled(map)) return null
         if (!Timer98260.fakeSupported(map)) return null
         val view = map.copyValue().asValueMap() ?: return null
         view["ghostlock"] = null

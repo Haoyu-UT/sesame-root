@@ -245,6 +245,14 @@ namespace ghostlock::json_profile {
         };
         const char *const kKernelKeys[] = {
             "image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp",
+            "pipe",
+        };
+        const char *const kPipeKeys[] = {
+            "anon_pipe_buf_ops", "info_size", "info_alloc", "bufs", "head",
+            "tail", "buffer_size", "ring_bytes", "buffer_page",
+            "buffer_offset", "buffer_len", "buffer_ops", "buffer_flags",
+            "buffer_private", "struct_page_size", "page_offset_base",
+            "vmemmap_start", "layout_source",
         };
         const char *const kSymbolKeys[] = {
             "init_task",      "init_cred",       "root_task_group",
@@ -680,6 +688,57 @@ namespace ghostlock::json_profile {
             }
             return opt_u32(heap, "collisions", "kernel.heap",
                            out->misc.kernelsnitch_collisions, c);
+        }
+
+        /* The node-free pipe R/W carrier
+         * (docs/analysis/pipe-rw-carrier-plan.md). Every member is optional
+         * here; `has_pipe()` is the fail-closed completeness gate. */
+        bool map_pipe(const gl_json_value *kernel, profile::kernel_offsets *out,
+                      ctx &c) {
+            const gl_json_value *pipe = member(kernel, "pipe");
+
+            if (null_or_absent(pipe)) return true;
+            if (!want_object(pipe, "kernel.pipe", c)) return false;
+            if (!keys_of(pipe, kPipeKeys, "kernel.pipe", c)) return false;
+            profile::PipeFacts &p = out->pipe;
+            if (!opt_u64(pipe, "anon_pipe_buf_ops", "kernel.pipe",
+                         p.anon_pipe_buf_ops, c) ||
+                !opt_u32(pipe, "info_size", "kernel.pipe", p.info_size, c) ||
+                !opt_u32(pipe, "info_alloc", "kernel.pipe", p.info_alloc, c) ||
+                !opt_u32(pipe, "bufs", "kernel.pipe", p.bufs, c) ||
+                !opt_u32(pipe, "head", "kernel.pipe", p.head, c) ||
+                !opt_u32(pipe, "tail", "kernel.pipe", p.tail, c) ||
+                !opt_u32(pipe, "buffer_size", "kernel.pipe",
+                         p.buffer_size, c) ||
+                !opt_u32(pipe, "ring_bytes", "kernel.pipe",
+                         p.ring_bytes, c) ||
+                !opt_u32(pipe, "buffer_page", "kernel.pipe",
+                         p.buffer_page, c) ||
+                !opt_u32(pipe, "buffer_offset", "kernel.pipe",
+                         p.buffer_offset, c) ||
+                !opt_u32(pipe, "buffer_len", "kernel.pipe",
+                         p.buffer_len, c) ||
+                !opt_u32(pipe, "buffer_ops", "kernel.pipe",
+                         p.buffer_ops, c) ||
+                !opt_u32(pipe, "buffer_flags", "kernel.pipe",
+                         p.buffer_flags, c) ||
+                !opt_u32(pipe, "buffer_private", "kernel.pipe",
+                         p.buffer_private, c) ||
+                !opt_u32(pipe, "struct_page_size", "kernel.pipe",
+                         p.struct_page_size, c) ||
+                !opt_u64(pipe, "page_offset_base", "kernel.pipe",
+                         p.page_offset_base, c) ||
+                !opt_u64(pipe, "vmemmap_start", "kernel.pipe",
+                         p.vmemmap_start, c)) {
+                return false;
+            }
+            const gl_json_value *source = member(pipe, "layout_source");
+            if (!null_or_absent(source)) {
+                if (source->type != GL_JSON_STRING) {
+                    return fail(c, "profile: kernel.pipe.layout_source is not a string");
+                }
+            }
+            return true;
         }
 
         bool map_devices(const gl_json_value *devices, profile::kernel_offsets *out,
@@ -1436,6 +1495,7 @@ namespace ghostlock::json_profile {
             if (!map_symbols(kernel, out, c)) break;
             if (!map_struct(kernel, out, c)) break;
             if (!map_heap(kernel, out, c)) break;
+            if (!map_pipe(kernel, out, c)) break;
 
             const gl_json_value *ghostlock = member(root, "ghostlock");
             if (null_or_absent(ghostlock)) {

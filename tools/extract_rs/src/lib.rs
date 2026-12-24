@@ -22,6 +22,7 @@ pub mod layout;
 pub mod options;
 pub mod payload;
 pub mod phys;
+pub mod pipe;
 pub mod pipeline;
 pub mod probe;
 pub mod proxy_exec;

@@ -32,6 +32,7 @@ use ghostlock_extract::layout;
 use ghostlock_extract::options;
 use ghostlock_extract::payload;
 use ghostlock_extract::phys;
+use ghostlock_extract::pipe;
 use ghostlock_extract::pipeline;
 use ghostlock_extract::probe;
 use ghostlock_extract::proxy_exec::{self, CmdlineSource};
@@ -583,6 +584,7 @@ struct KernelFacts {
     primitive_error: Option<String>,
     cve_fixed: bool,
     umh_facts: Option<umh::UhmFacts>,
+    pipe_facts: Option<pipe::PipeFacts>,
     kdp_enabled: bool,
     pipeline_facts: pipeline::PipelineFacts,
     timer_analysis: Option<timer::Analysis>,
@@ -1103,22 +1105,14 @@ fn collect_kernel_facts(
             .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?;
         eprintln!("info: QEMU boot info written to {}", path.display());
     }
-    let timer_analysis = if kdp_source.is_some() {
-        eprintln!(
-            "info: timer: KDP is enabled; the timer route cannot bypass KDP; \
-             timer block omitted"
-        );
-        None
-    } else {
-        analyze_timer(
-            &boot,
-            &ks,
-            btf.as_ref(),
-            cli,
-            &cmdline_evidence,
-            kernel_config.as_ref(),
-        )?
-    };
+    let timer_analysis = analyze_timer(
+        &boot,
+        &ks,
+        btf.as_ref(),
+        cli,
+        &cmdline_evidence,
+        kernel_config.as_ref(),
+    )?;
     let timer_endgame = timer::report::Endgame::parse(&cli.timer_endgame).ok_or_else(|| {
         ExtractError::new(format!(
             "--timer-endgame {}: expected real, fake or real,fake",
@@ -1238,11 +1232,63 @@ fn collect_kernel_facts(
         }
         None
     });
-    let timer_guard: Option<String> = match (&proxy_guard, &task_size_guard) {
-        (Some(proxy), Some(size)) => Some(format!("{proxy}; {size}")),
-        (Some(proxy), None) => Some(proxy.clone()),
-        (None, Some(size)) => Some(size.clone()),
-        (None, None) => None,
+    /* On KDP the timer route runs only through the KDP-safe pipe + umh
+     * endgame; withhold the block unless all its facts derive on this image. */
+    let kdp_timer_guard: Option<String> = if kdp_source.is_some() {
+        let base_early = kallsyms::unique(&ks.symbols, "_text")
+            .or_else(|| kallsyms::unique(&ks.symbols, "_head"));
+        let rel = boot.release();
+        let layout_fallback = rel
+            .as_deref()
+            .is_some_and(family::is_5_10)
+            .then(umh::layout_5_10);
+        let pipe_ok = base_early.is_some_and(|b| {
+            pipe::derive(
+                b,
+                &ks.symbols,
+                btf.as_ref(),
+                kernel_config.as_ref(),
+                rel.as_deref(),
+            )
+            .is_some()
+        });
+        let umh_ok = base_early.is_some_and(|b| {
+            umh::derive(
+                &boot.kernel,
+                b,
+                &ks.symbols,
+                btf.as_ref(),
+                layout_fallback.as_ref(),
+            )
+            .is_some()
+                && timer::derive::derive_create_site(&boot.kernel, &ks).is_some()
+        });
+        if pipe_ok && umh_ok {
+            None
+        } else {
+            Some(
+                "KDP is enabled and the KDP-safe timer endgame facts \
+                 (kernel.pipe, ghostlock.umh, slide_leak) are incomplete"
+                    .to_string(),
+            )
+        }
+    } else {
+        None
+    };
+    let mut guard_reasons: Vec<String> = Vec::new();
+    if let Some(reason) = &proxy_guard {
+        guard_reasons.push(reason.clone());
+    }
+    if let Some(reason) = &task_size_guard {
+        guard_reasons.push(reason.clone());
+    }
+    if let Some(reason) = &kdp_timer_guard {
+        guard_reasons.push(reason.clone());
+    }
+    let timer_guard: Option<String> = if guard_reasons.is_empty() {
+        None
+    } else {
+        Some(guard_reasons.join("; "))
     };
     /* The interactive prompt for a missing command-line sidecar is deferred
      * until the pass knows whether the physical pair also needs it, so the
@@ -1410,6 +1456,22 @@ fn collect_kernel_facts(
             "warning: the KDP-safe stage facts are incomplete \
              (BTF/layout, helper pointer form, or host symbols); no umh block \
              is emitted and the stage stays disabled"
+        );
+    }
+    /* The node-free pipe R/W carrier (docs/analysis/pipe-rw-carrier-plan.md).
+     * Emitted whenever every fact derives; its absence keeps the legacy
+     * miscdevice carrier on the KDP stage. */
+    let pipe_facts = pipe::derive(
+        base,
+        &symbols,
+        btf.as_ref(),
+        kernel_config.as_ref(),
+        release.as_deref(),
+    );
+    if pipe_facts.is_none() {
+        eprintln!(
+            "info: pipe carrier facts incomplete; the legacy carrier stays in \
+             effect on the KDP-safe stage"
         );
     }
     if release.as_deref().is_some_and(family::is_5_10) {
@@ -2019,6 +2081,7 @@ fn collect_kernel_facts(
         primitive_error,
         cve_fixed,
         umh_facts,
+        pipe_facts,
         kdp_enabled,
         pipeline_facts,
         timer_analysis,
@@ -2192,8 +2255,8 @@ fn build_timer_only_profile(
         }
         if facts.kdp_enabled {
             eprintln!(
-                "error: no engine can run: the native route is patched and the \
-                 timer route cannot bypass KDP"
+                "error: no engine can run: the native route is patched and KDP is \
+                 enabled; a KDP-safe timer run needs the full ghostlock.umh document"
             );
         } else if let Some(reason) = &facts.proxy_guard {
             eprintln!(
@@ -2280,6 +2343,7 @@ fn build_timer_only_profile(
         layouts: Some(layouts),
         stage1: stage1.clone(),
         umh: facts.umh_facts.as_ref(),
+        pipe: facts.pipe_facts.as_ref(),
     };
     let document = report::conf_document(
         &inputs,
@@ -2417,6 +2481,7 @@ fn build_conf_profile(
     let phys_reason = facts.phys_reason.as_deref();
     let primitive_refusal = &facts.primitive_refusal;
     let umh_facts = &facts.umh_facts;
+    let pipe_facts = &facts.pipe_facts;
     let pipeline_facts = &facts.pipeline_facts;
     let timer_fragment = &facts.timer_fragment;
     let timer_evidence = &facts.timer_evidence;
@@ -2947,6 +3012,7 @@ fn build_conf_profile(
         layouts: Some(layouts),
         stage1: stage1.clone(),
         umh: umh_facts.as_ref(),
+        pipe: pipe_facts.as_ref(),
     };
     /* Fail closed on non-Qualcomm platforms: a GhostLock document must
      * carry both physical fields there (only Qualcomm has compiled

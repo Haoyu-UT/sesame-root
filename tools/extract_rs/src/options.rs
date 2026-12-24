@@ -747,6 +747,7 @@ mod tests {
             layouts: None,
             stage1: None,
             umh: None,
+            pipe: None,
         }
     }
 

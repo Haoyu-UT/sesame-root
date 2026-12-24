@@ -111,8 +111,38 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
     static const char *const trace_keys[] = {"gfp"};
     static const char *const gfp_keys[] = {"offset", "size"};
     static const char *const kernel_keys[] = {
-        "image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp",
+        "image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp", "pipe",
     };
+    static const char *const pipe_keys[] = {
+        "anon_pipe_buf_ops", "info_size", "info_alloc", "bufs", "head",
+        "tail", "buffer_size", "ring_bytes", "buffer_page", "buffer_offset",
+        "buffer_len", "buffer_ops", "buffer_flags", "buffer_private",
+        "struct_page_size", "page_offset_base", "vmemmap_start",
+        "layout_source",
+    };
+    static const char *const anchor_keys[] = {
+        "image", "bytes", "stride", "scratch",
+    };
+    static const char *const umh_keys[] = {
+        "text_base_delta", "exec_work", "work_func", "subprocess_info",
+        "completion", "slide", "host", "carrier", "delivery", "slide_leak",
+    };
+    static const char *const umh_sub_keys[] = {
+        "work", "complete", "path", "argv", "envp", "wait", "init",
+        "cleanup", "data",
+    };
+    static const char *const umh_comp_keys[] = {
+        "done", "wait", "task_list",
+    };
+    static const char *const umh_host_keys[] = {
+        "symbol", "restorable", "original",
+    };
+    static const char *const umh_orig_keys[] = {
+        "func", "complete", "path", "argv", "envp", "wait", "init",
+        "cleanup",
+    };
+    static const char *const device_keys[] = {"phys", "umh_carrier_nodes"};
+    static const char *const phys_keys[] = {"load", "offset"};
     static const char *const symbol_keys[] = {
         "init_task", "init_cred", "root_task_group", "empty_zero_page",
         "selinux_state", "selinux_blob_sizes", "security_hook_heads",
@@ -158,6 +188,7 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
     int have_image_base = 0;
     int present = 0;
     int fake = 1;
+    int kdp_on = 0;
     int rc = -1;
 
     if (err && errlen)
@@ -380,11 +411,9 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
                    errlen) != 0)
         goto done;
     {
-        /* Fail closed on a KDP profile: the timer endgame has no KDP bypass
-         * (fake cred panics at the first LSM hook; the real uid write targets
-         * the read-only cred jar). */
+        /* The KDP fact is checked after the pipe/umh blocks parse: a KDP
+         * image is runnable only through the KDP-safe pipe+umh endgame. */
         const struct gl_json_value *kdp = get(kernel, "kdp");
-        int kdp_on = 0;
 
         if (!is_null(kdp))
         {
@@ -393,11 +422,96 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
                 fail(err, errlen, "profile: kernel.kdp is not a boolean");
                 goto done;
             }
-            if (kdp_on)
+            out->kdp = kdp_on;
+        }
+    }
+    /* kernel.pipe: the node-free R/W carrier facts. */
+    {
+        const struct gl_json_value *pipe = get(kernel, "pipe");
+        struct pipe_rw_facts pf;
+
+        memset(&pf, 0, sizeof(pf));
+        if (!is_null(pipe))
+        {
+            unsigned long long v = 0;
+
+            if (pipe->type != GL_JSON_OBJECT)
             {
-                fail(err, errlen,
-                     "profile: kernel.kdp is true; the timer route cannot bypass KDP");
+                fail(err, errlen, "profile: kernel.pipe is not an object");
                 goto done;
+            }
+            if (check_keys(pipe, pipe_keys,
+                           sizeof(pipe_keys) / sizeof(pipe_keys[0]),
+                           "kernel.pipe", err, errlen) != 0)
+                goto done;
+            if (req_u64(pipe, "anon_pipe_buf_ops", "kernel.pipe", &v, err,
+                        errlen) != 0)
+                goto done;
+            pf.anon_pipe_buf_ops = v;
+            if (req_u64(pipe, "info_size", "kernel.pipe", &v, err, errlen) != 0)
+                goto done;
+            pf.info_size = (unsigned)v;
+            if (req_u64(pipe, "info_alloc", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.info_alloc = (unsigned)v;
+            if (req_u64(pipe, "bufs", "kernel.pipe", &v, err, errlen) != 0)
+                goto done;
+            pf.bufs = (unsigned)v;
+            if (req_u64(pipe, "head", "kernel.pipe", &v, err, errlen) != 0)
+                goto done;
+            pf.head = (unsigned)v;
+            if (req_u64(pipe, "tail", "kernel.pipe", &v, err, errlen) != 0)
+                goto done;
+            pf.tail = (unsigned)v;
+            if (req_u64(pipe, "buffer_size", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.buffer_size = (unsigned)v;
+            if (req_u64(pipe, "ring_bytes", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.ring_bytes = (unsigned)v;
+            if (req_u64(pipe, "buffer_page", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.buffer_page = (unsigned)v;
+            if (req_u64(pipe, "buffer_offset", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.buffer_offset = (unsigned)v;
+            if (req_u64(pipe, "buffer_len", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.buffer_len = (unsigned)v;
+            if (req_u64(pipe, "buffer_ops", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.buffer_ops = (unsigned)v;
+            if (req_u64(pipe, "buffer_flags", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.buffer_flags = (unsigned)v;
+            if (req_u64(pipe, "buffer_private", "kernel.pipe", &v, err,
+                        errlen) != 0)
+                goto done;
+            pf.buffer_private = (unsigned)v;
+            if (req_u64(pipe, "struct_page_size", "kernel.pipe", &v, err,
+                        errlen) != 0)
+                goto done;
+            pf.struct_page_size = (unsigned)v;
+            if (req_u64(pipe, "page_offset_base", "kernel.pipe", &v, err,
+                        errlen) != 0)
+                goto done;
+            pf.page_offset_base = v;
+            if (req_u64(pipe, "vmemmap_start", "kernel.pipe", &v, err, errlen) !=
+                0)
+                goto done;
+            pf.vmemmap_start = v;
+            if (pipe_rw_facts_complete(&pf))
+            {
+                out->pipe = pf;
+                out->has_pipe = 1;
             }
         }
     }
@@ -417,6 +531,8 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
             goto done;
         }
         out->kb.static_timer_site = va;
+        out->image_base = image_base;
+        out->has_image_base = 1;
     }
     else
     {
@@ -785,6 +901,275 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
             fail(err, errlen,
                  "profile: kernel.symbols.init_ucounts is required when the cred "
                  "has ucounts");
+            goto done;
+        }
+    }
+
+    /* --- devices.<id>.phys (for the image direct-map alias) -------------- */
+    {
+        const struct gl_json_value *devices = get(root, "devices");
+
+        if (!is_null(devices))
+        {
+            if (devices->type != GL_JSON_OBJECT)
+            {
+                fail(err, errlen, "profile: devices is not an object");
+                goto done;
+            }
+            if (devices->members)
+            {
+                const struct gl_json_value *dev = devices->members->value;
+                const struct gl_json_value *phys;
+
+                if (!is_null(dev))
+                {
+                    if (dev->type != GL_JSON_OBJECT)
+                    {
+                        fail(err, errlen, "profile: devices.<id> is not an object");
+                        goto done;
+                    }
+                    if (check_keys(dev, device_keys,
+                                   sizeof(device_keys) / sizeof(device_keys[0]),
+                                   "devices.<id>", err, errlen) != 0)
+                        goto done;
+                    phys = get(dev, "phys");
+                    if (!is_null(phys))
+                    {
+                        if (phys->type != GL_JSON_OBJECT)
+                        {
+                            fail(err, errlen,
+                                 "profile: devices.<id>.phys is not an object");
+                            goto done;
+                        }
+                        if (check_keys(phys, phys_keys,
+                                       sizeof(phys_keys) / sizeof(phys_keys[0]),
+                                       "devices.<id>.phys", err, errlen) != 0)
+                            goto done;
+                        if (opt_u64(phys, "load", "devices.<id>.phys",
+                                    &out->phys_load, &present, err,
+                                    errlen) != 0)
+                            goto done;
+                        if (present)
+                            out->has_phys_load = 1;
+                        if (opt_u64(phys, "offset", "devices.<id>.phys",
+                                    &out->phys_offset_doc, &present, err,
+                                    errlen) != 0)
+                            goto done;
+                        if (present)
+                            out->has_phys_offset_doc = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* --- ghostlock.anchor.scratch + ghostlock.umh (KDP-safe endgame) ----- */
+    {
+        const struct gl_json_value *gl = get(root, "ghostlock");
+
+        if (!is_null(gl))
+        {
+            const struct gl_json_value *anchor;
+            const struct gl_json_value *umh;
+            const struct gl_json_value *sub, *comp, *hosts;
+
+            if (gl->type != GL_JSON_OBJECT)
+            {
+                fail(err, errlen, "profile: ghostlock is not an object");
+                goto done;
+            }
+            anchor = get(gl, "anchor");
+            if (!is_null(anchor))
+            {
+                if (anchor->type != GL_JSON_OBJECT)
+                {
+                    fail(err, errlen, "profile: ghostlock.anchor is not an object");
+                    goto done;
+                }
+                if (check_keys(anchor, anchor_keys,
+                               sizeof(anchor_keys) / sizeof(anchor_keys[0]),
+                               "ghostlock.anchor", err, errlen) != 0)
+                    goto done;
+                if (opt_u64(anchor, "scratch", "ghostlock.anchor",
+                            &out->scratch_image, &present, err, errlen) != 0)
+                    goto done;
+                if (present && out->scratch_image)
+                    out->has_scratch = 1;
+            }
+            umh = get(gl, "umh");
+            if (!is_null(umh))
+            {
+                unsigned long long v = 0;
+
+                if (umh->type != GL_JSON_OBJECT)
+                {
+                    fail(err, errlen, "profile: ghostlock.umh is not an object");
+                    goto done;
+                }
+                if (check_keys(umh, umh_keys,
+                               sizeof(umh_keys) / sizeof(umh_keys[0]),
+                               "ghostlock.umh", err, errlen) != 0)
+                    goto done;
+                if (req_u64(umh, "exec_work", "ghostlock.umh", &v, err,
+                            errlen) != 0)
+                    goto done;
+                out->umh.exec_work = v;
+                if (req_u64(umh, "work_func", "ghostlock.umh", &v, err,
+                            errlen) != 0)
+                    goto done;
+                out->umh.work_func = (unsigned)v;
+                sub = get(umh, "subprocess_info");
+                if (!is_null(sub))
+                {
+                    if (sub->type != GL_JSON_OBJECT)
+                    {
+                        fail(err, errlen,
+                             "profile: ghostlock.umh.subprocess_info is not an "
+                             "object");
+                        goto done;
+                    }
+                    if (check_keys(sub, umh_sub_keys,
+                                   sizeof(umh_sub_keys) / sizeof(umh_sub_keys[0]),
+                                   "ghostlock.umh.subprocess_info", err,
+                                   errlen) != 0)
+                        goto done;
+                    {
+                        static const char *const keys[] = {
+                            "complete", "path", "argv", "envp",
+                            "wait", "init", "cleanup",
+                        };
+                        unsigned *slots[] = {
+                            &out->umh.sub_complete, &out->umh.sub_path,
+                            &out->umh.sub_argv, &out->umh.sub_envp,
+                            &out->umh.sub_wait, &out->umh.sub_init,
+                            &out->umh.sub_cleanup,
+                        };
+                        for (size_t k = 0;
+                             k < sizeof(keys) / sizeof(keys[0]); k++)
+                        {
+                            if (req_u64(sub, keys[k],
+                                        "ghostlock.umh.subprocess_info", &v,
+                                        err, errlen) != 0)
+                                goto done;
+                            *slots[k] = (unsigned)v;
+                        }
+                    }
+                }
+                comp = get(umh, "completion");
+                if (is_null(comp) || comp->type != GL_JSON_OBJECT ||
+                    check_keys(comp, umh_comp_keys,
+                               sizeof(umh_comp_keys) / sizeof(umh_comp_keys[0]),
+                               "ghostlock.umh.completion", err, errlen) != 0)
+                {
+                    if (comp && comp->type == GL_JSON_OBJECT)
+                        goto done;
+                    fail(err, errlen,
+                         "profile: ghostlock.umh.completion is required");
+                    goto done;
+                }
+                if (!is_null(comp))
+                {
+                    if (req_u64(comp, "task_list", "ghostlock.umh.completion",
+                                &v, err, errlen) != 0)
+                        goto done;
+                    out->umh.comp_task_list = (unsigned)v;
+                }
+                hosts = get(umh, "host");
+                if (!is_null(hosts))
+                {
+                    static const char *const names[] = {"binder", "key_gc"};
+                    const struct gl_json_value *picked = NULL;
+                    int picked_kind = 0;
+
+                    if (hosts->type != GL_JSON_OBJECT)
+                    {
+                        fail(err, errlen,
+                             "profile: ghostlock.umh.host is not an object");
+                        goto done;
+                    }
+                    for (size_t k = 0; k < 2 && !picked; k++)
+                    {
+                        const struct gl_json_value *h = get(hosts, names[k]);
+
+                        if (!is_null(h) && h->type == GL_JSON_OBJECT)
+                        {
+                            if (opt_u64(h, "symbol", "ghostlock.umh.host",
+                                        &v, &present, err, errlen) != 0)
+                                goto done;
+                            if (present && v)
+                            {
+                                picked = h;
+                                picked_kind = (k == 0) ? 1 : 2;
+                                out->umh.host_symbol = v;
+                            }
+                        }
+                    }
+                    if (picked)
+                    {
+                        const struct gl_json_value *orig;
+                        static const char *const fkeys[] = {
+                            "func", "complete", "path", "argv",
+                            "envp", "wait", "init", "cleanup",
+                        };
+                        unsigned char *has = out->umh.host_has;
+
+                        if (check_keys(picked, umh_host_keys,
+                                       sizeof(umh_host_keys) /
+                                           sizeof(umh_host_keys[0]),
+                                       "ghostlock.umh.host", err, errlen) != 0)
+                            goto done;
+                        orig = get(picked, "original");
+                        if (!is_null(orig))
+                        {
+                            if (orig->type != GL_JSON_OBJECT)
+                            {
+                                fail(err, errlen,
+                                     "profile: ghostlock.umh.host.original is "
+                                     "not an object");
+                                goto done;
+                            }
+                            if (check_keys(orig, umh_orig_keys,
+                                           sizeof(umh_orig_keys) /
+                                               sizeof(umh_orig_keys[0]),
+                                           "ghostlock.umh.host.original", err,
+                                           errlen) != 0)
+                                goto done;
+                            for (size_t k = 0;
+                                 k < sizeof(fkeys) / sizeof(fkeys[0]); k++)
+                            {
+                                unsigned long long ov = 0;
+
+                                if (opt_u64(orig, fkeys[k],
+                                            "ghostlock.umh.host.original", &ov,
+                                            &present, err, errlen) != 0)
+                                    goto done;
+                                if (present)
+                                {
+                                    has[k] = 1;
+                                    out->umh.host_original[k] = ov;
+                                }
+                            }
+                        }
+                        out->umh.host_kind = picked_kind;
+                    }
+                }
+                if (out->umh.host_kind && out->umh.sub_complete &&
+                    out->umh.comp_task_list)
+                    out->umh.present = 1;
+            }
+        }
+    }
+
+    /* A KDP image runs only through the KDP-safe pipe + umh endgame. */
+    if (kdp_on)
+    {
+        if (!out->has_pipe || !out->umh.present || !out->has_scratch ||
+            !out->has_image_base || !out->has_phys_load)
+        {
+            fail(err, errlen,
+                 "profile: kernel.kdp is true; the KDP-safe timer endgame "
+                 "requires kernel.pipe, ghostlock.umh, anchor.scratch, "
+                 "kernel.image_base and devices.<id>.phys.load");
             goto done;
         }
     }

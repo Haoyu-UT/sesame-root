@@ -319,6 +319,32 @@ fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
     Node::Obj(entries)
 }
 
+/// The pipe R/W carrier block (`docs/analysis/pipe-rw-carrier-plan.md`).
+/// Emitted only when every fact derived; absence keeps the legacy carrier.
+fn pipe_node(pipe: &crate::pipe::PipeFacts) -> Node {
+    let number = |value: u64| Node::Int(value as i64);
+    Node::Obj(vec![
+        ("anon_pipe_buf_ops".to_string(), hex(pipe.anon_pipe_buf_ops)),
+        ("info_size".to_string(), number(pipe.info_size as u64)),
+        ("info_alloc".to_string(), number(pipe.info_alloc as u64)),
+        ("bufs".to_string(), number(pipe.bufs as u64)),
+        ("head".to_string(), number(pipe.head as u64)),
+        ("tail".to_string(), number(pipe.tail as u64)),
+        ("buffer_size".to_string(), number(pipe.buffer_size as u64)),
+        ("ring_bytes".to_string(), number(pipe.ring_bytes as u64)),
+        ("buffer_page".to_string(), number(pipe.buffer_page as u64)),
+        ("buffer_offset".to_string(), number(pipe.buffer_offset as u64)),
+        ("buffer_len".to_string(), number(pipe.buffer_len as u64)),
+        ("buffer_ops".to_string(), number(pipe.buffer_ops as u64)),
+        ("buffer_flags".to_string(), number(pipe.buffer_flags as u64)),
+        ("buffer_private".to_string(), number(pipe.buffer_private as u64)),
+        ("struct_page_size".to_string(), number(pipe.struct_page_size as u64)),
+        ("page_offset_base".to_string(), hex(pipe.page_offset_base)),
+        ("vmemmap_start".to_string(), hex(pipe.vmemmap_start)),
+        ("layout_source".to_string(), Node::Str(pipe.layout_source.to_string())),
+    ])
+}
+
 fn kernel(input: &DocumentInput<'_>) -> Node {
     let facts = input.facts;
     let offsets = crate::report::conf_offsets(facts.symbols, facts.extra_offsets);
@@ -560,7 +586,7 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
         "unknown"
     };
 
-    obj(vec![
+    let mut entries = vec![
         ("image_base", hex_or_null(facts.image_base)),
         ("symbols", obj(symbols)),
         (
@@ -582,7 +608,11 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
         ),
         ("dirtyfrag", Node::Str(dirtyfrag.to_string())),
         ("kdp", Node::Bool(facts.kdp == Some(true))),
-    ])
+    ];
+    if let Some(pipe) = facts.pipe {
+        entries.push(("pipe", pipe_node(pipe)));
+    }
+    obj(entries)
 }
 
 fn ghostlock(input: &DocumentInput<'_>) -> Node {
