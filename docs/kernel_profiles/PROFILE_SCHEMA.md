@@ -115,7 +115,7 @@ kernel {
 `image_base` is the image's link-time base (`_text`). Every symbol is an
 image-relative offset, quoted hex; the native adds the runtime KASLR slide.
 
-Sixteen required keys, fixed:
+Sixteen required keys, fixed, plus one optional key:
 
 | key | meaning | source |
 |---|---|---|
@@ -125,8 +125,14 @@ Sixteen required keys, fixed:
 | `boot_id` | the boot-id word | main extractor |
 | `panic_on_warn`, `root_user`, `init_user_ns`, `init_ucounts`, `init_groups` | the timer engine's symbol kit | timer analyzer |
 | `sig_enforce` | the module-signature enforcement bool; the W1s gate clears it with an 8-byte zero write when sysfs reports enforcement (`null` when absent or unsafe) | main extractor |
+| `kptr_restrict` | **optional**: image offset of the `kptr_restrict` sysctl; the timer's vivo `hooks_defend` neutraliser clears it before the BPF/BTF symbol lookup when the guard is armed and kptr_restrict is 2; omitted on profiles derived before this key or when the symbol is absent | main extractor |
 
 `init_ucounts` is `null` on a kernel without ucounts (5.x).
+`kptr_restrict` is optional: older profiles omit it; at runtime the timer's
+auto gate needs it only when `hooks_defend` is present and the guest's
+`/proc/sys/kernel/kptr_restrict` is 2. The app's pre-flight refuses a timer
+profile that omits the key when the shell probe reports the guard present and
+kptr_restrict 2 (or unreadable), with a prompt to re-derive the profile.
 `sig_enforce` is always stated: the extractor emits an offset only when the
 symbol exists and the next symbol in kallsyms is at least 8 bytes away (the
 leaf write stores 8 bytes), and writes `null` otherwise (`CONFIG_MODULE_SIG_PROTECT`

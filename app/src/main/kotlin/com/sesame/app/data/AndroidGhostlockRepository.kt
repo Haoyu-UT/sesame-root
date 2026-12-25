@@ -40,6 +40,8 @@ import com.sesame.app.domain.model.ParseResult
 import com.sesame.app.domain.model.PreflightFailure
 import com.sesame.app.domain.model.slideLeakPreflightFailure
 import com.sesame.app.domain.model.PreflightResult
+import com.sesame.app.domain.model.kptrRestrictPreflightFailure
+import com.sesame.app.domain.model.parseGuardRuntimeProbe
 import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
 import com.sesame.app.domain.model.ProfileDiffRow
@@ -959,6 +961,31 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
              * direct mode can never satisfy it, and Shizuku must be READY with
              * a passing tracefs probe. */
             val leakConfig = runCatching { profileController.load(deviceRelease()) }.getOrNull()
+            if (leakConfig?.selectedRoute == Timer98260.BLOCK_KEY &&
+                !leakConfig.hasKptrRestrictSymbol
+            ) {
+                val shizukuStatus = if (useShizuku) shizukuRunner.status() else ShizukuStatus.NOT_REQUIRED
+                val probeRaw = if (useShizuku && shizukuStatus == ShizukuStatus.READY) {
+                    shizukuRunner.probeGuardRuntime()
+                } else {
+                    null
+                }
+                val probe = probeRaw?.let(::parseGuardRuntimeProbe)
+                kptrRestrictPreflightFailure(
+                    timerSelected = true,
+                    hasKptrRestrictSymbol = false,
+                    probe = probe,
+                )?.let { failure ->
+                    return@withContext PreflightResult.Blocked(
+                        failure,
+                        listOf(
+                            "profile lacks optional kernel.symbols.kptr_restrict",
+                            "guard probe: ${probeRaw ?: "unavailable"}",
+                            "re-derive the profile from the device's boot image",
+                        ),
+                    )
+                }
+            }
             if (leakConfig?.slideLeak == true) {
                 val shizukuStatus = if (useShizuku) shizukuRunner.status() else ShizukuStatus.NOT_REQUIRED
                 val probe = if (useShizuku && shizukuStatus == ShizukuStatus.READY) {

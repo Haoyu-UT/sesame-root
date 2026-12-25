@@ -37,6 +37,28 @@ object ProfileResolver {
     fun kdpEnabled(document: Map<*, *>): Boolean =
         (document[KernelKey] as? Map<*, *>)?.get("kdp") == true
 
+    /** True when `kernel.symbols.kptr_restrict` carries a non-zero offset.
+     * Optional for older profiles; needed by the vivo hooks_defend neutraliser
+     * only when kptr_restrict is 2. */
+    fun hasKptrRestrictSymbol(document: Map<*, *>): Boolean {
+        val kernel = document[KernelKey] as? Map<*, *> ?: return false
+        val symbols = kernel["symbols"] as? Map<*, *> ?: return false
+        val value = symbols["kptr_restrict"]
+        return when (value) {
+            is Number -> value.toLong() != 0L
+            is String -> {
+                val text = value.trim()
+                val parsed = if (text.startsWith("0x", ignoreCase = true)) {
+                    text.substring(2).toLongOrNull(16)
+                } else {
+                    text.toLongOrNull()
+                }
+                parsed != null && parsed != 0L
+            }
+            else -> false
+        }
+    }
+
     // ---- validation -------------------------------------------------------
 
     /**

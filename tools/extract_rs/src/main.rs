@@ -1843,6 +1843,15 @@ fn collect_kernel_facts(
             );
             continue;
         }
+        if key == "off_kptr_restrict" {
+            /* Optional target for the vivo hooks_defend gate; absent means
+             * the document omits it and the runtime can still run when
+             * kptr_restrict <= 1. */
+            eprintln!(
+                "info: kptr_restrict symbol absent from kallsyms; omitted"
+            );
+            continue;
+        }
         symbol_offsets.insert(key.clone(), Some(0));
         if report::optional_symbols().contains(key.as_str()) {
             let display = key.strip_prefix("off_").unwrap_or(&key);

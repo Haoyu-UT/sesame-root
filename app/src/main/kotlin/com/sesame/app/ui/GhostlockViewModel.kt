@@ -1763,6 +1763,7 @@ class GhostlockViewModel(
             val preflight = withContext(Dispatchers.IO) { repository.preflight(useShizuku) }
             val plan = when (preflight) {
                 is PreflightResult.Blocked -> {
+                    preflight.reasons.forEach { appendLog("<s> $it") }
                     showPreflightNotice(preflight) { runExploit() }
                     return@launch
                 }
@@ -2106,8 +2107,7 @@ class GhostlockViewModel(
     private fun showPreflightNotice(blocked: PreflightResult.Blocked, retry: (() -> Unit)? = null) {
         if (blocked.failure == PreflightFailure.APP_LIST_RESTRICTED) {
             val state = runCatching { repository.appListPermission() }.getOrNull()
-            val message = application.getString(R.string.preflight_app_list_intro) +
-                "\n" + blocked.reasons.joinToString("\n")
+            val message = application.getString(R.string.preflight_app_list_message)
             pendingRunRetry = retry?.takeIf { state?.canAsk == true }
             val dialog = if (state?.canAsk == true) {
                 AppDialog.AppListPermission(
@@ -2116,63 +2116,43 @@ class GhostlockViewModel(
                 )
             } else {
                 AppDialog.Notice(
-                    titleRes = R.string.preflight_app_list_title,
+                    titleRes = R.string.app_list_permission_title,
                     message = message,
                 )
             }
             mutableState.update { it.copy(overlay = it.overlay.copy(dialog = dialog)) }
             return
         }
-        if (blocked.failure == PreflightFailure.NO_ROOT_MANAGER && blocked.reasons.isNotEmpty()) {
-            /* The refusal names both families and why each was rejected; the
-             * picker's empty toast keeps its old string. */
-            val intro = application.getString(R.string.preflight_no_manager)
-            mutableState.update {
-                it.copy(
-                    overlay = it.overlay.copy(
-                        dialog = AppDialog.Notice(
-                            titleRes = R.string.manager_picker_title,
-                            message = intro + "\n" + blocked.reasons.joinToString("\n"),
-                        ),
-                    ),
-                )
-            }
-            return
-        }
-        val failure = blocked.failure
         val title: Int
         val message: Int
-        when (failure) {
-            PreflightFailure.ANCHOR_STATE_UNCONFIRMED -> {
-                title = R.string.preflight_anchor_title
-                message = R.string.preflight_anchor_boot
-            }
-            PreflightFailure.ANCHOR_BUDGET_SPENT -> {
-                title = R.string.preflight_anchor_title
-                message = R.string.preflight_anchor_spent
-            }
+        when (blocked.failure) {
+            PreflightFailure.ANCHOR_STATE_UNCONFIRMED,
+            PreflightFailure.ANCHOR_BUDGET_SPENT,
             PreflightFailure.ANCHOR_GRID_MISMATCH -> {
+                /* One action for all three anchor-state refusals. */
                 title = R.string.preflight_anchor_title
-                message = R.string.preflight_anchor_grid
+                message = R.string.preflight_anchor_message
             }
             PreflightFailure.NO_ROOT_MANAGER -> {
-                /* The same warning the picker used to show; the picker keeps
-                 * listing/selection, the run attempt is what blocks. */
-                title = R.string.manager_picker_title
-                message = R.string.manager_picker_empty
+                title = R.string.preflight_no_manager_title
+                message = R.string.preflight_no_manager_message
             }
             PreflightFailure.APP_LIST_RESTRICTED -> {
                 /* Handled above; kept for the exhaustive assignment. */
-                title = R.string.preflight_app_list_title
-                message = R.string.manager_picker_empty
+                title = R.string.app_list_permission_title
+                message = R.string.preflight_app_list_message
             }
             PreflightFailure.SHIZUKU_REQUIRED -> {
                 title = R.string.preflight_shizuku_title
-                message = R.string.preflight_shizuku_leak
+                message = R.string.preflight_shizuku_message
             }
             PreflightFailure.TRACEFS_DENIED -> {
                 title = R.string.preflight_tracefs_title
-                message = R.string.preflight_tracefs_denied
+                message = R.string.preflight_tracefs_message
+            }
+            PreflightFailure.KPTR_RESTRICT_SYMBOL_MISSING -> {
+                title = R.string.preflight_kptr_title
+                message = R.string.preflight_kptr_missing
             }
         }
         showNotice(title, message)

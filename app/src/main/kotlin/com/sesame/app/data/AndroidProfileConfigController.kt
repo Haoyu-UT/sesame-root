@@ -154,6 +154,7 @@ internal class AndroidProfileConfigController(
             module = module,
             invalidPaths = invalidPaths,
             slideLeak = ProfileResolver.hasSlideLeak(full),
+            hasKptrRestrictSymbol = ProfileResolver.hasKptrRestrictSymbol(full),
         )
     }
 

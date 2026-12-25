@@ -51,4 +51,10 @@ interface IGhostlockUserService {
      * tracing_on, restoring the event/tracing state. Returns "ok" or a
      * one-line diagnostic. */
     String probeTracefs() = 9;
+
+    /* Pre-flight probe for the timer route's vivo hooks_defend neutraliser:
+     * reports `guard=present|absent|unknown kptr_restrict=<n>|unreadable` so
+     * the app can refuse a profile lacking the optional kptr_restrict symbol
+     * before starting an armed-guard/kptr=2 run. */
+    String probeGuardRuntime() = 10;
 }

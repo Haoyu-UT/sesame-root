@@ -141,8 +141,8 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
-TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
+TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c core/guard/hooks_defend.c
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product

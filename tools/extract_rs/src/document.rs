@@ -380,6 +380,14 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
     ] {
         symbols.push((key, Node::Null));
     }
+    /* Optional: needed only when the vivo hooks_defend guard is armed and
+     * kptr_restrict is 2, so omit it when the image lacks the symbol (older
+     * fixtures and profiles stay byte-identical). */
+    if let Some(Some(offset)) = facts.symbols.get("off_kptr_restrict") {
+        if *offset != 0 {
+            symbols.push(("kptr_restrict", hex(*offset)));
+        }
+    }
 
     let mut task = Vec::new();
     for (macro_name, key) in CONF_TASK_FIELDS {

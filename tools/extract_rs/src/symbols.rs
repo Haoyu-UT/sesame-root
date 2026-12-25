@@ -15,11 +15,14 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("off_slide_nfulnl_logger", "nfulnl_logger"),
     ("off_slide_boot_id", "sysctl_bootid"),
     ("off_sig_enforce", "sig_enforce"),
+    ("off_kptr_restrict", "kptr_restrict"),
 ];
 
 /// GKI kernels drop some data symbols; unresolved optionals emit 0 and the
 /// runtime falls back to target.h defaults.
-pub const OPTIONAL_SYMBOLS: &[&str] = &["off_security_hook_heads", "off_sig_enforce"];
+pub const OPTIONAL_SYMBOLS: &[&str] = &[
+    "off_security_hook_heads", "off_sig_enforce", "off_kptr_restrict",
+];
 
 /// struct name -> (offset macro, BTF field)
 pub const STRUCT_FIELDS: &[(&str, &[(&str, &str)])] = &[

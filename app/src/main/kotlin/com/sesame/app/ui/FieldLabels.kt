@@ -58,6 +58,7 @@ private val SymbolLabels: Map<String, Int> = mapOf(
     "init_user_ns" to R.string.field_symbol_init_user_ns,
     "init_ucounts" to R.string.field_symbol_init_ucounts,
     "init_groups" to R.string.field_symbol_init_groups,
+    "kptr_restrict" to R.string.field_symbol_kptr_restrict,
 )
 
 private val TaskLabels: Map<String, Int> = mapOf(

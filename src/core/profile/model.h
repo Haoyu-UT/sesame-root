@@ -125,6 +125,10 @@ namespace ghostlock::profile {
         uint64_t slide_nfulnl_logger = 0, slide_loggers_0_1 = 0, slide_boot_id = 0;
         /* Optional: 0 (absent) on kernels without CONFIG_MODULE_SIG. */
         uint64_t sig_enforce = 0;
+        /* Optional: image-offset of kptr_restrict; 0 when absent. Needed by
+         * the timer's vivo hooks_defend neutraliser only at runtime when
+         * kptr_restrict is 2. */
+        uint64_t kptr_restrict = 0;
     };
 
     struct KernelMisc {

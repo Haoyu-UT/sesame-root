@@ -60,6 +60,10 @@ struct timer_profile
     /* kernel.symbols.sig_enforce resolved to image_base + offset; 0 = absent
      * (CONFIG_MODULE_SIG off, or the symbol lacked the 8-byte write gap). */
     unsigned long long sig_enforce;
+    /* kernel.symbols.kptr_restrict resolved to image_base + offset; 0 =
+     * absent (the vivo hooks_defend neutraliser can still run at
+     * kptr_restrict <= 1, but needs this when kptr_restrict is 2). */
+    unsigned long long kptr_restrict;
     /* selinux_state field bytes: enforcing 0 (5.4: 1), initialized 2
      * (6.6+: 1). Profile values override the release defaults. */
     unsigned selinux_enforcing_off;

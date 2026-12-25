@@ -34,8 +34,9 @@ const SYMBOL_KEYS: &[&str] = &[
     "init_task", "init_cred", "root_task_group", "empty_zero_page",
     "selinux_state", "selinux_blob_sizes", "security_hook_heads", "nf_logger",
     "loggers_0_1", "boot_id", "panic_on_warn", "root_user", "init_user_ns",
-    "init_ucounts", "init_groups", "sig_enforce",
+    "init_ucounts", "init_groups", "sig_enforce", "kptr_restrict",
 ];
+const OPTIONAL_SYMBOL_KEYS: &[&str] = &["kptr_restrict"];
 const STRUCT_KEYS: &[&str] = &["task", "cred", "waiter", "rt_mutex", "selinux_state"];
 const TASK_KEYS: &[&str] = &[
     "prio", "normal_prio", "sched_task_group", "pi_lock", "pi_waiters",
@@ -312,7 +313,9 @@ fn validate_kernel(kernel: &Node, errors: &mut Vec<ValidationError>) {
         check_keys(symbols, SYMBOL_KEYS, "kernel.symbols", errors);
         for key in SYMBOL_KEYS {
             if !contains(symbols, key) {
-                errors.push(ValidationError::new(format!("kernel.symbols.{key}"), "missing"));
+                if !OPTIONAL_SYMBOL_KEYS.contains(key) {
+                    errors.push(ValidationError::new(format!("kernel.symbols.{key}"), "missing"));
+                }
             } else if !is_null(member(symbols, key)) && unsigned(member(symbols, key)).is_none() {
                 errors.push(ValidationError::new(format!("kernel.symbols.{key}"), "not an address"));
             }
