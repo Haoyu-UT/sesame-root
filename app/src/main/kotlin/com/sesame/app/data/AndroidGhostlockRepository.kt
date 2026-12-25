@@ -2193,6 +2193,9 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                             environment()[SgpatchAssets.ENV_FORCE] = "1"
                         }
                     }
+                    GuardHelperAssets.stage(appContext, File(workDir, "guard-helper"))?.let {
+                        environment()[GuardHelperAssets.ENV_DIR] = it.absolutePath
+                    }
                     /* The ordered handoff list: this process writes the root
                      * script on the full chain paths and hands it to the
                      * victim's shell; the sidecar beside the script carries the

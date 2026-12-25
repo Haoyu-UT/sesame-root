@@ -241,6 +241,12 @@ namespace ghostlock::session::victim {
                 gc.module_name = "hooks_defend";
                 gc.options = HD_OPT_NONE;
                 gc.auto_mode = (cmd == 'A') ? 1 : 0;
+                {
+                    const std::string &helper_dir =
+                            config::runtime_config_snapshot().guard_helper_dir;
+                    gc.helper_dir = helper_dir.empty() ? nullptr
+                                                       : helper_dir.c_str();
+                }
                 gc.log = [](void *opaque, const char *line) {
                     (void) opaque;
                     pr_info("[guard-child] %s\n", line);

@@ -1070,22 +1070,31 @@ int hd_lookup(struct hd_ctx *ctx, const char *name, uint64_t *addr)
 
 /* ---------------- structural discovery ---------------- */
 
-static int add_target(struct hd_targets *t, uint64_t addr, const char *what)
+static int add_target_flags(struct hd_targets *t, uint64_t addr,
+                            const char *what, uint32_t flags)
 {
     int i;
 
     if (!addr || !ptr_canonical(addr))
         return -1;
     for (i = 0; i < t->count; i++) {
-        if (t->v[i].addr == addr)
+        if (t->v[i].addr == addr) {
+            t->v[i].flags |= flags;
             return 0;
+        }
     }
     if (t->count >= HD_MAX_TARGETS)
         return -1;
     t->v[t->count].addr = addr;
+    t->v[t->count].flags = flags;
     snprintf(t->v[t->count].what, sizeof t->v[t->count].what, "%s", what);
     t->count++;
     return 0;
+}
+
+static int add_target(struct hd_targets *t, uint64_t addr, const char *what)
+{
+    return add_target_flags(t, addr, what, 0);
 }
 
 static int walk_modules(struct hd_ctx *ctx, const char *guard_name,
@@ -1274,20 +1283,30 @@ static int visit_kprobe(struct hd_ctx *ctx, struct hd_targets *out,
                is_ret, (unsigned long long)rhandler,
                (unsigned long long)rentry, kp_guard, pre_guard, post_guard,
                ret_guard);
-        if (pre) {
-            snprintf(what, sizeof what, "kp_pre:%.*s",
-                     (int)sizeof what - 8, sym);
-            if (add_target(out, kp + out->off_kprobe_pre, what) != 0) {
-                set_err(err, errlen, "target table overflow");
-                return -1;
+        {
+            const uint32_t gate =
+                    ((out->load_module_addr && hooked == out->load_module_addr) ||
+                     strcmp(sym, "load_module") == 0)
+                        ? HD_TGT_LOAD_GATE
+                        : 0;
+
+            if (pre) {
+                snprintf(what, sizeof what, "kp_pre:%.*s",
+                         (int)sizeof what - 8, sym);
+                if (add_target_flags(out, kp + out->off_kprobe_pre, what,
+                                     gate) != 0) {
+                    set_err(err, errlen, "target table overflow");
+                    return -1;
+                }
             }
-        }
-        if (post && (post_guard || kp_guard)) {
-            snprintf(what, sizeof what, "kp_post:%.*s",
-                     (int)sizeof what - 9, sym);
-            if (add_target(out, kp + out->off_kprobe_post, what) != 0) {
-                set_err(err, errlen, "target table overflow");
-                return -1;
+            if (post && (post_guard || kp_guard)) {
+                snprintf(what, sizeof what, "kp_post:%.*s",
+                         (int)sizeof what - 9, sym);
+                if (add_target_flags(out, kp + out->off_kprobe_post, what,
+                                     gate) != 0) {
+                    set_err(err, errlen, "target table overflow");
+                    return -1;
+                }
             }
         }
         out->guard_kprobes++;
@@ -1386,7 +1405,8 @@ static int unlink_notifier(struct hd_ctx *ctx, struct hd_targets *out,
                    "next=%#llx%s", (unsigned long long)nb,
                    (unsigned long long)call, (unsigned long long)prev_link,
                    (unsigned long long)next, next ? " (non-tail!)" : " (tail)");
-            if (add_target(out, prev_link, "nb_unlink") != 0) {
+            if (add_target_flags(out, prev_link, "nb_unlink",
+                                 HD_TGT_LOAD_GATE) != 0) {
                 set_err(err, errlen, "target table overflow");
                 return -1;
             }
@@ -1468,12 +1488,17 @@ int hd_discover(struct hd_ctx *ctx, const char *module_name, unsigned options,
                rc);
         out->pre_handler_kretprobe = 0;
     }
+    rc = hd_lookup(ctx, "load_module", &out->load_module_addr);
+    if (rc != 0)
+        out->load_module_addr = 0;
     hd_log(ctx, "symbols: modules=%#llx kprobe_table=%#llx "
-           "module_notify_list=%#llx pre_handler_kretprobe=%#llx",
+           "module_notify_list=%#llx pre_handler_kretprobe=%#llx "
+           "load_module=%#llx",
            (unsigned long long)out->modules_head,
            (unsigned long long)out->kprobe_table,
            (unsigned long long)out->module_notify_list,
-           (unsigned long long)out->pre_handler_kretprobe);
+           (unsigned long long)out->pre_handler_kretprobe,
+           (unsigned long long)out->load_module_addr);
 
     if (walk_modules(ctx, module_name, out, err, errlen) != 0)
         return -1;

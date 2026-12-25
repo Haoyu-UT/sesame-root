@@ -124,6 +124,11 @@ namespace ghostlock::config {
          * GhostLock handoff. Auto skips when the guard is absent/unarmed. */
         GuardNeutraliseMode guard_neutralise = GuardNeutraliseMode::Auto;
 
+        /* GHOSTLOCK_GUARD_HELPER_DIR: staged vgo-helper-<kmi>.ko directory for
+         * the load-gate fast path; empty uses the exploit write primitive for
+         * every target. */
+        std::string guard_helper_dir;
+
         /* GHOSTLOCK_HANDOFF_TARGETS: the resolver's feasible managers in
          * attempt order, one `kind|package|source|kmi` wire entry per line
          * (HandoffWire). The app stages every source for this process before

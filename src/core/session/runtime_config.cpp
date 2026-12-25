@@ -122,6 +122,11 @@ static void runtime_config_init_paths(config::RuntimeConfig *config) {
                 ghostlock::config::parse_guard_neutralise_mode(guard_neutralise);
     }
 
+    const char *guard_helper = getenv("GHOSTLOCK_GUARD_HELPER_DIR");
+    if (guard_helper && guard_helper[0]) {
+        config->guard_helper_dir = std::string(guard_helper);
+    }
+
     const char *targets = getenv("GHOSTLOCK_HANDOFF_TARGETS");
     if (targets && targets[0]) {
         config->handoff_targets = ghostlock::config::split_handoff_targets(targets);
@@ -158,6 +163,7 @@ int32_t ghostlock::config::RuntimeConfig::init() {
     vrko_tag_clear = VrKoMode::Auto;
     vrko_selinux_block = VrKoMode::Auto;
     guard_neutralise = GuardNeutraliseMode::Auto;
+    guard_helper_dir.clear();
     handoff_targets.clear();
     module_path.clear();
     module_ko.clear();

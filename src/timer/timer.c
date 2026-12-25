@@ -134,6 +134,9 @@ static unsigned g_selinux_initialized_off = 2;
 static int g_guard_neutralise = 0;
 static int g_guard_neutralise_auto = 0;
 static int g_guard_neutralise_tp = 0;
+/* Directory holding vgo-helper-<kmi>.ko (GHOSTLOCK_GUARD_HELPER_DIR or
+ * --guard-helper-dir); the fake-root child loads it after the load gate. */
+static char g_guard_helper_dir[256];
 
 #define STATIC_TIMER_SITE (g_kbuild->static_timer_site)
 #define TIMER_SITE_LOW21 (g_kbuild->timer_site_low21)
@@ -6466,7 +6469,7 @@ static unsigned long long leak_cred(unsigned char *raw,
                 _exit(126);
             {
                 const char *cmode = shell_mode ? "shell" : (g_fake_stage ? "fake" : "verify");
-                char *av[12];
+                char *av[16];
                 char warg[16] = "";
                 int n = 0;
                 char *const ep[] = {(char *)"PATH=/system/bin:/system/xbin", NULL};
@@ -6488,6 +6491,11 @@ static unsigned long long leak_cred(unsigned char *raw,
                         av[n++] = (char *)"--guard-neutralise";
                         if (g_guard_neutralise_tp)
                             av[n++] = (char *)"--guard-neutralise-tp";
+                    }
+                    if (g_guard_helper_dir[0])
+                    {
+                        av[n++] = (char *)"--guard-helper-dir";
+                        av[n++] = g_guard_helper_dir;
                     }
                 }
                 av[n++] = (char *)"wait";
@@ -6733,6 +6741,7 @@ static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
             gc.options = g_guard_neutralise_tp ? HD_OPT_TRACEPOINT_SYS_EXIT
                                                : HD_OPT_NONE;
             gc.auto_mode = g_guard_neutralise_auto;
+            gc.helper_dir = g_guard_helper_dir[0] ? g_guard_helper_dir : NULL;
             gc.log = timer_guard_log;
             if (guard_driver_child_run(4, 3, &gc) != 0)
             {
@@ -7068,6 +7077,12 @@ int main(int argc, char **argv)
     const int start_cpu = sched_getcpu();
 
     setvbuf(stdout, NULL, _IONBF, 0);
+    {
+        const char *hd = getenv("GHOSTLOCK_GUARD_HELPER_DIR");
+
+        if (hd && hd[0])
+            snprintf(g_guard_helper_dir, sizeof g_guard_helper_dir, "%s", hd);
+    }
     /* A broken pipe (the arm timeout path, a closed spray socket) must not
      * kill a helper thread. */
     signal(SIGPIPE, SIG_IGN);
@@ -7179,6 +7194,20 @@ int main(int argc, char **argv)
                         "(got %s)\n", m);
                 return 1;
             }
+            argi++;
+            continue;
+        }
+        if (!strcmp(argv[argi], "--guard-helper-dir") && argi + 1 < argc)
+        {
+            snprintf(g_guard_helper_dir, sizeof g_guard_helper_dir, "%s",
+                     argv[argi + 1]);
+            argi += 2;
+            continue;
+        }
+        if (!strncmp(argv[argi], "--guard-helper-dir=", 19))
+        {
+            snprintf(g_guard_helper_dir, sizeof g_guard_helper_dir, "%s",
+                     argv[argi] + 19);
             argi++;
             continue;
         }

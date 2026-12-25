@@ -101,6 +101,27 @@ keeps the route primitive out of the driver.
   handoff; `TcpPolicy` remains open because its non-page-free heap path is
   unstable in the QEMU bench and missed W2 on the ad-hoc device profile.
 
+## Helper module fast path (2026-12-25)
+
+`tools/vivo_guard_helper/vgo_helper.ko` (bundled for all five sgpatch KMIs as
+`assets/modules/vgo-helper-<kmi>.ko`) reduces the exploit-write count on an
+armed guard from 9 (10 with kptr=2) to 3 (4 with kptr=2):
+
+1. discovery marks the guard kprobes on `load_module` and the notifier
+   predecessor link as `HD_TGT_LOAD_GATE`;
+2. the child asks the parent to write only those load-gate targets;
+3. the child loads `vgo_helper` with `targets=0x...,...` containing the
+   remaining open-path kprobe `pre_handler` addresses; the module zeros and
+   reads back each target from kernel space;
+4. the child's BPF readback verifies all targets.  A missing asset, a failed
+   module load or a short write falls back to the parent's write primitive
+   for the remaining targets, so the helper is an optimization, not a new
+   hard dependency.
+
+QEMU gates: V2648 exact Image + armed `hooks_defend` (`timer`) planted 3 and
+the helper cleared 6 (9/9 verified, `handoff=ok`, `CHAIN-VERDICT ok`); the
+GhostLock `select_stack` 9-target fixture behaved identically.
+
 ## Limits / open work
 
 - **kptr_restrict window (implemented 2026-12-25).** `bpf_kallsyms_lookup_name`

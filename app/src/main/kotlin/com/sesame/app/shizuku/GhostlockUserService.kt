@@ -15,6 +15,7 @@ import com.sesame.app.data.DropboxKmsg
 import com.sesame.app.data.HandoffWire
 import com.sesame.app.data.KsudPayload
 import com.sesame.app.data.MagiskStage
+import com.sesame.app.data.GuardHelperAssets
 import com.sesame.app.data.SgpatchAssets
 import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.RootManager
@@ -183,6 +184,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                             if (SgpatchAssets.forceMarkerExists(context)) {
                                 environment()[SgpatchAssets.ENV_FORCE] = "1"
                             }
+                        }
+                        GuardHelperAssets.stage(context, File(workDir, "guard-helper"))?.let {
+                            environment()[GuardHelperAssets.ENV_DIR] = it.absolutePath
                         }
                         environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(staged)
                         /* Computed by the app (this service cannot read the
@@ -539,6 +543,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                         if (SgpatchAssets.forceMarkerExists(context)) {
                             environment()[SgpatchAssets.ENV_FORCE] = "1"
                         }
+                    }
+                    GuardHelperAssets.stage(context, File(workDir, "guard-helper"))?.let {
+                        environment()[GuardHelperAssets.ENV_DIR] = it.absolutePath
                     }
                 }
                 .start()

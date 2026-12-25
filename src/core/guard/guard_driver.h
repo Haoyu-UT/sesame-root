@@ -27,6 +27,11 @@ struct guard_driver_child_config {
     const char *module_name;   /* struct module name, normally "hooks_defend" */
     unsigned options;          /* HD_OPT_* */
     int auto_mode;             /* recheck bsp_security attrs; SKIP if unarmed */
+    /* Optional directory holding vgo-helper-<kmi>.ko.  When present, the
+     * parent clears only the load-gate targets through the exploit write
+     * primitive and this module zeroes the remaining open-path targets from
+     * kernel space; absent/unavailable falls back to all primitive writes. */
+    const char *helper_dir;
     guard_driver_log_fn log;
     void *log_opaque;
 };
