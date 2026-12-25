@@ -2,11 +2,11 @@
 
 > 英文版：[BUNDLED_PROFILES.md](BUNDLED_PROFILES.md)
 
-APK 内置 **84 份内核配置**，另有四份内核族模板。内置配置只按 `uname -r` 的完整字符串精确匹配，
+APK 内置 **85 份内核配置**，另有四份内核族模板。内置配置只按 `uname -r` 的完整字符串精确匹配，
 不做模糊匹配；列表之外的内核，可以用本机镜像自行生成配置（见 README 的「自行生成配置」）。权威
 列表是 `app/src/main/assets/kernel_profiles/index.conf`，本页只是它的可读版本。
 
-84 份里，74 份跑原生路线（66 份完全免页面、1 份半页面、7 份基于页面）；8 份只跑定时器
+85 份里，74 份跑原生路线（66 份完全免页面、1 份半页面、7 份基于页面）；9 份只跑定时器
 （CVE-2026-98260），2 份只跑模块链（DirtyFrag）。原生路线见下表，定时器与模块链配置另列一节。
 
 - **路线**：这份配置实际跑的路线。标「兼容」的 `select_stack` / `multicast_waiter`，指的是
@@ -107,6 +107,7 @@ APK 内置 **84 份内核配置**，另有四份内核族模板。内置配置�
 | `6.6.127-android15-8-g3b723d0e8507-abogki558077879-4k` | 定时器（CVE-2026-98260） | QEMU | iQOO Z10 Turbo+（PD2507） |
 | `6.1.145-android14-11-maybe-dirty` | 定时器（CVE-2026-98260） | QEMU | vivo iQOO 12（V2307A）— GitHub issue #13 |
 | `6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k` | 定时器（CVE-2026-98260） | QEMU | REDMI K90 Pro Max / POCO F8 Ultra，OS4 `OS4.0.4`–`OS4.0.6` |
+| `6.1.157-android14-11-gb3d4cdadf339-ab16160610` | 定时器（CVE-2026-98260） | 设备（手工完成） | Redmi Note 15 Pro 5G（`lapis`，MT6878），Global `OS4.0.1.0.XPPEUXM` |
 | `5.4.233-qgki-gbb70cde46897` | DirtyFrag 模块链 | 候选 | Mi 11 Pro |
 | `5.4.274-qgki-g76ac0b265f44` | DirtyFrag 模块链 | 候选 | Mi 11 |
 

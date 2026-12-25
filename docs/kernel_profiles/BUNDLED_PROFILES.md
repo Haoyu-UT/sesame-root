@@ -2,12 +2,12 @@
 
 > 中文版本：[BUNDLED_PROFILES_ZH.md](BUNDLED_PROFILES_ZH.md)
 
-The APK ships **84 kernel profiles** plus four family templates. A profile is matched by the exact
+The APK ships **85 kernel profiles** plus four family templates. A profile is matched by the exact
 `uname -r` and nothing else; a kernel that is not on this list can still generate its own profile
 (see the README's *Generating a profile*). The authoritative list is
 `app/src/main/assets/kernel_profiles/index.conf`; this page is its readable form.
 
-Of the 84, 74 run a native route (66 page-free, 1 half-page, 7 page-based); 8 are timer-only
+Of the 85, 74 run a native route (66 page-free, 1 half-page, 7 page-based); 9 are timer-only
 (CVE-2026-98260) and 2 are module-only (DirtyFrag). The native table is below; the timer-only and
 module-only profiles follow in their own section.
 
@@ -109,6 +109,7 @@ These carry no native GhostLock route; the app runs their engine instead.
 | `6.6.127-android15-8-g3b723d0e8507-abogki558077879-4k` | timer (CVE-2026-98260) | QEMU | iQOO Z10 Turbo+ (PD2507) |
 | `6.1.145-android14-11-maybe-dirty` | timer (CVE-2026-98260) | QEMU | vivo iQOO 12 (V2307A) — GitHub issue #13 |
 | `6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k` | timer (CVE-2026-98260) | QEMU | REDMI K90 Pro Max / POCO F8 Ultra — OS4 `OS4.0.4`–`OS4.0.6` |
+| `6.1.157-android14-11-gb3d4cdadf339-ab16160610` | timer (CVE-2026-98260) | device (hand-finished) | Redmi Note 15 Pro 5G (`lapis`, MT6878) — Global `OS4.0.1.0.XPPEUXM` |
 | `5.4.233-qgki-gbb70cde46897` | DirtyFrag module chain | candidate | Mi 11 Pro |
 | `5.4.274-qgki-g76ac0b265f44` | DirtyFrag module chain | candidate | Mi 11 |
 
