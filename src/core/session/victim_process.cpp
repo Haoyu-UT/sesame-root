@@ -7,6 +7,7 @@
 #include "session/victim_process.hpp"
 
 #include "attack/ops.hpp"
+#include "guard/guard_driver.h"
 #include "kernel/constants.hpp"
 #include "support/native_resource.hpp"
 
@@ -177,6 +178,29 @@ namespace ghostlock::session::victim {
                 uint32_t report =
                         (static_cast<uint32_t>(len) << 8) | static_cast<uint32_t>(static_cast<unsigned char>(comm[0]));
                 write(p.uid_write.get(), &report, sizeof(report));
+            } else if (cmd == 'N' || cmd == 'A') {
+                /* Shared vivo guard driver: N = neutralise on, A = auto
+                 * recheck. The existing cmd/uid pipes carry the driver protocol
+                 * for the duration of the handshake. */
+                struct guard_driver_child_config gc;
+                memset(&gc, 0, sizeof gc);
+                gc.module_name = "hooks_defend";
+                gc.options = HD_OPT_NONE;
+                gc.auto_mode = (cmd == 'A') ? 1 : 0;
+                gc.log = [](void *opaque, const char *line) {
+                    (void) opaque;
+                    pr_info("[guard-child] %s\n", line);
+                };
+                pr_info("[guard-child] run mode=%s\n",
+                        gc.auto_mode ? "auto" : "on");
+                const int grc = guard_driver_child_run(p.uid_write.get(),
+                                                       p.cmd_read.get(), &gc);
+                pr_info("[guard-child] rc=%d\n", grc);
+                if (grc != 0) {
+                    p.cmd_read.reset();
+                    p.uid_write.reset();
+                    _exit(5);
+                }
             } else if (cmd == 'S') {
                 spin_for_release(p);
             } else if (cmd == 'P') {

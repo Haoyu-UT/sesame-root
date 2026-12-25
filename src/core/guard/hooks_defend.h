@@ -7,8 +7,9 @@
  * and return the exact 8-byte words the parent's write primitive must zero.
  *
  * No kernel text is modified.  The caller supplies the zero-write vehicle
- * (timer parent stage_write, or the QEMU test fixture) and may re-verify every
- * target through hd_verify_zero() after the writes land.
+ * through guard_driver.c's kernel_write_primitive (timer stage_write, a
+ * GhostLock attack_write/pipe_rw adapter, or the QEMU test fixture) and may
+ * re-verify every target through hd_verify_zero() after the writes land.
  */
 #ifndef GHOSTLOCK_GUARD_HOOKS_DEFEND_H
 #define GHOSTLOCK_GUARD_HOOKS_DEFEND_H
@@ -65,6 +66,13 @@ struct hd_targets {
     uint32_t module_mem_stride;
     uint32_t off_module_memory_base;
     uint32_t off_module_memory_size;
+    /* Pre-6.2 struct module carries core_layout/init_layout instead of the
+     * module_memory mem[] array; those layouts supply the same guard ranges. */
+    int module_layout_legacy;
+    uint32_t off_module_core_layout;
+    uint32_t off_module_init_layout;
+    uint32_t off_module_layout_base;
+    uint32_t off_module_layout_size;
     uint32_t off_kprobe_hlist;
     uint32_t off_kprobe_list;
     uint32_t off_kprobe_addr;

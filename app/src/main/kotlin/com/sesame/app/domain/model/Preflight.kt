@@ -43,10 +43,10 @@ enum class PreflightFailure {
     TRACEFS_DENIED,
 
     /**
-     * The profile is the timer route, the vivo hooks_defend guard is present,
-     * kptr_restrict is (or may be) 2, and the profile lacks the optional
-     * `kernel.symbols.kptr_restrict` offset needed to clear it before the
-     * BPF/BTF neutraliser's symbol lookup.
+     * The profile uses a route that runs vivo hooks_defend neutralisation
+     * (timer or GhostLock), the guard is present, kptr_restrict is (or may be)
+     * 2, and the profile lacks the optional `kernel.symbols.kptr_restrict`
+     * offset needed to clear it before the BPF/BTF neutraliser's symbol lookup.
      */
     KPTR_RESTRICT_SYMBOL_MISSING,
 }
@@ -95,15 +95,16 @@ fun parseGuardRuntimeProbe(raw: String): GuardRuntimeProbe {
     return GuardRuntimeProbe(guard, kptr)
 }
 
-/** Decide whether the timer route must be refused before starting because
- *  the active profile lacks the optional kptr_restrict symbol and the runtime
- *  is a guard+kptr=2 environment. Unknown probe components do not block. */
+/** Decide whether a route that runs guard neutralisation (timer or GhostLock)
+ *  must be refused before starting because the active profile lacks the
+ *  optional kptr_restrict symbol and the runtime is a guard+kptr=2
+ *  environment. Unknown probe components do not block. */
 fun kptrRestrictPreflightFailure(
-    timerSelected: Boolean,
+    guardRouteSelected: Boolean,
     hasKptrRestrictSymbol: Boolean,
     probe: GuardRuntimeProbe?,
 ): PreflightFailure? {
-    if (!timerSelected || hasKptrRestrictSymbol) return null
+    if (!guardRouteSelected || hasKptrRestrictSymbol) return null
     val p = probe ?: return null
     if (p.guardPresent != true) return null
     val k = p.kptrRestrict

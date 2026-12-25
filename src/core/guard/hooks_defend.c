@@ -777,20 +777,22 @@ static int hd_layout(struct hd_ctx *ctx, char *err, size_t errlen)
 {
     struct hd_btf *b = (struct hd_btf *)ctx->btf;
     struct hd_targets *L = &ctx->layout_cache;
-    uint32_t module, module_memory, hlist, kprobe, kretprobe, notifier, bnh, tp;
+    uint32_t module, module_memory, module_layout, hlist, kprobe, kretprobe;
+    uint32_t notifier, bnh, tp;
     uint32_t ft = 0, elem = 0, n = 0, stride = 0;
 
     memset(L, 0, sizeof *L);
     module = btf_find_struct(b, "module");
     module_memory = btf_find_struct(b, "module_memory");
+    module_layout = btf_find_struct(b, "module_layout");
     hlist = btf_find_struct(b, "hlist_node");
     kprobe = btf_find_struct(b, "kprobe");
     kretprobe = btf_find_struct(b, "kretprobe");
     notifier = btf_find_struct(b, "notifier_block");
     bnh = btf_find_struct(b, "blocking_notifier_head");
     tp = btf_find_struct(b, "tracepoint");
-    if (!module || !module_memory || !hlist || !kprobe || !kretprobe ||
-        !notifier || !bnh || !tp) {
+    if (!module || !hlist || !kprobe || !kretprobe || !notifier || !bnh ||
+        !tp) {
         set_err(err, errlen, "BTF missing structs: module=%u mem=%u hlist=%u "
                 "kprobe=%u kretprobe=%u notifier=%u bnh=%u tracepoint=%u",
                 module, module_memory, hlist, kprobe, kretprobe, notifier, bnh,
@@ -798,24 +800,46 @@ static int hd_layout(struct hd_ctx *ctx, char *err, size_t errlen)
         return -1;
     }
     if (req_field(b, module, "module", "list", &L->off_module_list, &ft) ||
-        req_field(b, module, "module", "name", &L->off_module_name, NULL) ||
-        req_field(b, module, "module", "mem", &L->off_module_mem, &ft) ||
-        btf_array_info(b, ft, &elem, &n) || !n || n > 16) {
-        set_err(err, errlen, "BTF module fields unresolved");
+        req_field(b, module, "module", "name", &L->off_module_name, NULL)) {
+        set_err(err, errlen, "BTF module identity fields unresolved");
         return -1;
     }
-    L->module_mem_elems = n;
-    if (btf_type_size(b, elem, &stride) || !stride) {
-        set_err(err, errlen, "BTF module_memory size unresolved");
-        return -1;
-    }
-    L->module_mem_stride = stride;
-    if (req_field(b, module_memory, "module_memory", "base",
-                  &L->off_module_memory_base, NULL) ||
-        req_field(b, module_memory, "module_memory", "size",
-                  &L->off_module_memory_size, NULL)) {
-        set_err(err, errlen, "BTF module_memory fields unresolved");
-        return -1;
+    if (req_field(b, module, "module", "mem", &L->off_module_mem, &ft) == 0 &&
+        module_memory) {
+        if (btf_array_info(b, ft, &elem, &n) || !n || n > 16) {
+            set_err(err, errlen, "BTF module.mem fields unresolved");
+            return -1;
+        }
+        L->module_mem_elems = n;
+        if (btf_type_size(b, elem, &stride) || !stride) {
+            set_err(err, errlen, "BTF module_memory size unresolved");
+            return -1;
+        }
+        L->module_mem_stride = stride;
+        if (req_field(b, module_memory, "module_memory", "base",
+                      &L->off_module_memory_base, NULL) ||
+            req_field(b, module_memory, "module_memory", "size",
+                      &L->off_module_memory_size, NULL)) {
+            set_err(err, errlen, "BTF module_memory fields unresolved");
+            return -1;
+        }
+    } else {
+        /* Linux <= 6.1: struct module has core_layout/init_layout instead of
+         * mem[]; module_layout.base/size are the guard-owned windows. */
+        L->module_layout_legacy = 1;
+        if (!module_layout ||
+            req_field(b, module_layout, "module_layout", "base",
+                      &L->off_module_layout_base, NULL) ||
+            req_field(b, module_layout, "module_layout", "size",
+                      &L->off_module_layout_size, NULL) ||
+            req_field(b, module, "module", "core_layout",
+                      &L->off_module_core_layout, NULL)) {
+            set_err(err, errlen, "BTF module layout fields unresolved");
+            return -1;
+        }
+        if (req_field(b, module, "module", "init_layout",
+                      &L->off_module_init_layout, NULL) != 0)
+            L->off_module_init_layout = 0;
     }
     if (req_field(b, hlist, "hlist_node", "next", &L->off_hlist_next, NULL) ||
         req_field(b, btf_find_struct(b, "list_head"), "list_head", "next",
@@ -1091,28 +1115,62 @@ static int walk_modules(struct hd_ctx *ctx, const char *guard_name,
                          sizeof name) >= 0 && name[0]) {
             if (!strcmp(name, guard_name)) {
                 found = 1;
-                for (i = 0; i < out->module_mem_elems; i++) {
-                    uint64_t mp = base + out->off_module_mem +
-                                  (uint64_t)i * out->module_mem_stride;
-                    uint64_t mbase = 0;
-                    uint32_t msize = 0;
+                if (out->module_layout_legacy) {
+                    uint32_t loffs[2];
+                    uint32_t li;
 
-                    if (hd_read64(ctx, mp + out->off_module_memory_base,
-                                  &mbase) != 0 ||
-                        hd_read32(ctx, mp + out->off_module_memory_size,
-                                  &msize) != 0) {
-                        set_err(err, errlen, "read %s mem[%u] failed",
-                                guard_name, i);
-                        return -1;
+                    loffs[0] = out->off_module_core_layout;
+                    loffs[1] = out->off_module_init_layout;
+                    for (li = 0; li < 2; li++) {
+                        uint64_t lp, mbase = 0;
+                        uint32_t msize = 0;
+
+                        if (!loffs[li])
+                            continue;
+                        lp = base + loffs[li];
+                        if (hd_read64(ctx,
+                                      lp + out->off_module_layout_base,
+                                      &mbase) != 0 ||
+                            hd_read32(ctx,
+                                      lp + out->off_module_layout_size,
+                                      &msize) != 0) {
+                            set_err(err, errlen,
+                                    "read %s layout[%u] failed",
+                                    guard_name, li);
+                            return -1;
+                        }
+                        if (mbase && msize) {
+                            add_range(out, mbase, msize);
+                            if (li == 0) {
+                                out->guard_text_base = mbase;
+                                out->guard_text_size = msize;
+                            }
+                        }
                     }
-                    if (mbase && msize) {
-                        add_range(out, mbase, msize);
-                        if (i == 0) {
-                            out->guard_text_base = mbase;
-                            out->guard_text_size = msize;
-                        } else if (i == 1) {
-                            out->guard_data_base = mbase;
-                            out->guard_data_size = msize;
+                } else {
+                    for (i = 0; i < out->module_mem_elems; i++) {
+                        uint64_t mp = base + out->off_module_mem +
+                                      (uint64_t)i * out->module_mem_stride;
+                        uint64_t mbase = 0;
+                        uint32_t msize = 0;
+
+                        if (hd_read64(ctx, mp + out->off_module_memory_base,
+                                      &mbase) != 0 ||
+                            hd_read32(ctx, mp + out->off_module_memory_size,
+                                      &msize) != 0) {
+                            set_err(err, errlen, "read %s mem[%u] failed",
+                                    guard_name, i);
+                            return -1;
+                        }
+                        if (mbase && msize) {
+                            add_range(out, mbase, msize);
+                            if (i == 0) {
+                                out->guard_text_base = mbase;
+                                out->guard_text_size = msize;
+                            } else if (i == 1) {
+                                out->guard_data_base = mbase;
+                                out->guard_data_size = msize;
+                            }
                         }
                     }
                 }
@@ -1366,6 +1424,11 @@ int hd_discover(struct hd_ctx *ctx, const char *module_name, unsigned options,
     out->module_mem_stride = L.module_mem_stride;
     out->off_module_memory_base = L.off_module_memory_base;
     out->off_module_memory_size = L.off_module_memory_size;
+    out->module_layout_legacy = L.module_layout_legacy;
+    out->off_module_core_layout = L.off_module_core_layout;
+    out->off_module_init_layout = L.off_module_init_layout;
+    out->off_module_layout_base = L.off_module_layout_base;
+    out->off_module_layout_size = L.off_module_layout_size;
     out->off_kprobe_hlist = L.off_kprobe_hlist;
     out->off_kprobe_list = L.off_kprobe_list;
     out->off_kprobe_addr = L.off_kprobe_addr;

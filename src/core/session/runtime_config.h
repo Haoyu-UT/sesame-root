@@ -19,6 +19,15 @@ namespace ghostlock::config {
         Off = 2,
     };
 
+    /* vivo hooks_defend neutralisation mode for the GhostLock route. Auto
+     * checks the guard in the shell parent and rechecks its arming in the
+     * rooted child; On forces the neutralisation; Off disables it. */
+    enum class GuardNeutraliseMode : uint8_t {
+        Auto = 0,
+        On = 1,
+        Off = 2,
+    };
+
     /* The shared C policy and this enum must agree; vrko_tag_test pins the
      * parser's strings. */
     static_assert(static_cast<int>(VrKoMode::Auto) == VRKO_MODE_AUTO);
@@ -57,6 +66,24 @@ namespace ghostlock::config {
         return static_cast<VrKoMode>(vrko_mode_parse(value));
     }
 
+    inline constexpr const char *guard_neutralise_mode_name(
+        GuardNeutraliseMode mode) noexcept {
+        switch (mode) {
+            case GuardNeutraliseMode::On: return "on";
+            case GuardNeutraliseMode::Off: return "off";
+            case GuardNeutraliseMode::Auto: break;
+        }
+        return "auto";
+    }
+
+    inline GuardNeutraliseMode parse_guard_neutralise_mode(
+        const char *value) noexcept {
+        const std::string_view v = value ? value : "";
+        if (v == "on" || v == "1" || v == "true") return GuardNeutraliseMode::On;
+        if (v == "off" || v == "0" || v == "false") return GuardNeutraliseMode::Off;
+        return GuardNeutraliseMode::Auto;
+    }
+
     /* One runtime snapshot captured once from the environment. Paths own their
  * storage; callers convert to c_str() only at syscall/exec boundaries so no
  * temporary string pointer can outlive the snapshot. */
@@ -92,6 +119,10 @@ namespace ghostlock::config {
         /* GHOSTLOCK_VRKO_SELINUX_BLOCK: block only the /proc/vrp 0/1 enforce
          * write. Auto recommends it only for 5.10.198 + the node. */
         VrKoMode vrko_selinux_block = VrKoMode::Auto;
+
+        /* GHOSTLOCK_GUARD_NEUTRALISE: neutralise vivo hooks_defend before the
+         * GhostLock handoff. Auto skips when the guard is absent/unarmed. */
+        GuardNeutraliseMode guard_neutralise = GuardNeutraliseMode::Auto;
 
         /* GHOSTLOCK_HANDOFF_TARGETS: the resolver's feasible managers in
          * attempt order, one `kind|package|source|kmi` wire entry per line

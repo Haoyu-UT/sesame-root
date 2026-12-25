@@ -961,9 +961,13 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
              * direct mode can never satisfy it, and Shizuku must be READY with
              * a passing tracefs probe. */
             val leakConfig = runCatching { profileController.load(deviceRelease()) }.getOrNull()
-            if (leakConfig?.selectedRoute == Timer98260.BLOCK_KEY &&
-                !leakConfig.hasKptrRestrictSymbol
-            ) {
+            val guardRouteSelected = leakConfig?.let { config ->
+                config.selectedRoute?.let { route ->
+                    route == Timer98260.BLOCK_KEY ||
+                        (route in ProfileConfig.Routes && !config.dirtyFragOn)
+                } == true
+            } == true
+            if (guardRouteSelected && !leakConfig.hasKptrRestrictSymbol) {
                 val shizukuStatus = if (useShizuku) shizukuRunner.status() else ShizukuStatus.NOT_REQUIRED
                 val probeRaw = if (useShizuku && shizukuStatus == ShizukuStatus.READY) {
                     shizukuRunner.probeGuardRuntime()
@@ -972,7 +976,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 }
                 val probe = probeRaw?.let(::parseGuardRuntimeProbe)
                 kptrRestrictPreflightFailure(
-                    timerSelected = true,
+                    guardRouteSelected = true,
                     hasKptrRestrictSymbol = false,
                     probe = probe,
                 )?.let { failure ->

@@ -325,9 +325,9 @@ data class ProfileConfig(
     val slideLeak: Boolean = false,
     /**
      * The resolved profile carries the optional `kernel.symbols.kptr_restrict`
-     * image offset. Older profiles omit it; the timer's pre-flight refuses
-     * such a profile when the vivo hooks_defend guard is armed and
-     * kptr_restrict is 2.
+     * image offset. Older profiles omit it; the run-start pre-flight refuses
+     * such a profile when a guard-neutralising route is selected, the vivo
+     * hooks_defend guard is present and kptr_restrict is 2.
      */
     val hasKptrRestrictSymbol: Boolean = false,
 ) {

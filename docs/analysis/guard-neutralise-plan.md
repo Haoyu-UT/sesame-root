@@ -1,9 +1,13 @@
-# vivo hooks_defend offset-free neutralisation (timer route)
+# vivo hooks_defend offset-free neutralisation (timer + GhostLock)
 
-Status: implemented in `src/core/guard/hooks_defend.{c,h}` and wired into the
-timer fake endgame behind `--guard-neutralise`; QEMU-gated on the exact V2648
+Status: implemented in `src/core/guard/hooks_defend.{c,h}` plus the shared
+route-neutral driver `src/core/guard/guard_driver.{c,h}` and
+`src/core/support/kernel_write.h`, and wired into both the timer fake endgame
+behind `--guard-neutralise` and the GhostLock backend after W3
+(`GHOSTLOCK_GUARD_NEUTRALISE`, default `auto`); QEMU-gated on the exact V2648
 6.6.127 Image with `hooks_defend.ko` armed and the official KernelSU v3.3.0
-`libksud.so` (2026-12-25).
+`libksud.so` (timer), and on GhostLock route primitives against the QEMU-only
+9-target fixture (2026-12-25).
 
 ## Problem
 
@@ -29,7 +33,10 @@ Discovery steps:
 1. Resolve `modules`, `kprobe_table`, `module_notify_list` and
    `pre_handler_kretprobe`.
 2. Walk the `modules` list, read the guard module's `mem[MOD_TEXT/MOD_DATA/...]`
-   windows from BTF (`module.mem` is an array of `module_memory`).
+   windows from BTF (`module.mem` is an array of `module_memory`).  Kernels
+   before the `module_memory` refactor (Linux <= 6.1) carry
+   `core_layout`/`init_layout` (`struct module_layout.base/size`) instead; the
+   planner uses those windows when `module.mem` is absent.
 3. Walk all 64 `kprobe_table` buckets. For every bucket node, also follow the
    embedded `kprobe.list` aggregation chain: multiple kprobes on one address
    (the guard's `load_module` kprobe and kretprobe) live there under an
@@ -49,21 +56,50 @@ On V2648 this yields 9 targets: 2 aggregated `load_module` kprobe children
 
 ## Handshake and write vehicle
 
-The parent is the only process with the timer's `stage_write` UAF primitive;
-the fake-root child is the only process that can load BPF (full caps). After
-the uid=0 verification and before forking the handoff worker:
+`src/core/guard/guard_driver.c` owns the route-neutral closeout: the auto
+recheck, `hd_open`/`hd_discover`, the `PLAN`/`RETRY`/`DONE`/`SKIP`/`NEED_KPTR`
+message protocol and the three-round BPF readback loop. It takes a
+`struct kernel_write_primitive` (`core/support/kernel_write.h`) whose
+`write_zero(ctx, addr, what)` callback is the route's own exploit write. The
+timer passes an adapter over its parent-side `stage_write` (`mode=0`), which
+keeps the route primitive out of the driver.
 
-- child: `hd_open` + `hd_discover`, sends the target list over the existing
-  `st_fd` (fd 4) pipe as a small `PLAN`/`RETRY` message, waits for an `ACK` on
-  `go_fd` (fd 3);
-- parent: reads the message, calls `stage_write(addr, 0, what, raw)` per
-  target, acknowledges;
-- child: reads every target back with `hd_read64`; any nonzero target is sent
-  in a `RETRY` message (up to 3 rounds). A clean verify sends `DONE` and the
-  child continues to the worker; a failure exits 5 so the chain fails closed.
-- `stage_write`'s existing retries apply to every target; the post-write
+- The parent is the only process with the route write primitive; the fake-root
+  child is the only process that can load BPF (full caps). After the uid=0
+  verification and before forking the handoff worker:
+  1. child: auto recheck (`SKIP` when unarmed), `hd_open` + `hd_discover`,
+     sends the target list over the existing `st_fd` (fd 4) pipe as a small
+     `PLAN`/`RETRY` message, waits for an `ACK` on `go_fd` (fd 3);
+  2. parent: reads the message and calls `prim->write_zero` per target
+     (timer: `stage_write(addr, 0, what, raw)`), acknowledges;
+  3. child: reads every target back with `hd_read64`; any nonzero target is
+     sent in a `RETRY` message (up to 3 rounds). A clean verify sends `DONE`
+     and the child continues to the worker; a failure exits 5 so the chain
+     fails closed.
+- The write primitive's own retries apply to every target; the post-write
   BPF read-back is the authoritative check (the plant machinery has known
   false-positive bursts).
+- The host test `core/tests/guard_driver_test.cpp` runs the real driver
+  against scripted `hd_*` stubs over the real pipes (plan/retry, auto skip,
+  NEED_KPTR, missing kptr).  The same driver has also been exercised in QEMU
+  over the timer's `stage_write` (V2648 `hooks_defend`) and over three
+  GhostLock route primitives (`SelectPolicy`, `SigreturnPolicy`,
+  `MulticastPolicy`) against a QEMU-only 9-target guard fixture; see the
+  `guard-driver` test record when filed.
+- The GhostLock backend runs the same parent/child handshake after W3 (the
+  rooted victim child handles the BPF child half over the existing cmd/uid
+  pipes). Its adapter wraps `Cve2026_43499Policy::attack_write<M>()`: guard
+  targets live in module/vmalloc memory, so the guard requests set
+  `WriteRequest.non_direct_map`, which only relaxes that per-request
+  direct-map check. `GHOSTLOCK_GUARD_NEUTRALISE` (`auto` default, `on`, `off`)
+  selects the mode; `auto` checks the guard in the shell parent and rechecks
+  the bsp_security attributes in the rooted child, skipping an unarmed guard.
+  `kernel.symbols.kptr_restrict` is converted to its direct-map alias for the
+  GhostLock write primitive and passed as `kptr_direct`.
+- QEMU coverage: `SelectPolicy`, `SigreturnPolicy` and `MulticastPolicy`
+  passed the 9-target fixture with the 9/9 BPF readback and post-neutralise
+  handoff; `TcpPolicy` remains open because its non-page-free heap path is
+  unstable in the QEMU bench and missed W2 on the ad-hoc device profile.
 
 ## Limits / open work
 
@@ -79,7 +115,8 @@ the uid=0 verification and before forking the handoff worker:
   extra plant lands, the 9-target plan verifies, and KernelSU late-loads;
   a profile without the symbol fails closed with a clear message.
 - **Pre-flight (implemented 2026-12-25).**  `GhostlockRepository.preflight`
-  (timer route, via the shell-UID Shizuku `probeGuardRuntime()` probe) reads
+  (timer and GhostLock routes, via the shell-UID Shizuku `probeGuardRuntime()`
+  probe) reads
   `/proc/modules`/`/sys/module/hooks_defend` and
   `/proc/sys/kernel/kptr_restrict`; when the guard is present and kptr_restrict
   is 2 (or unreadable), a profile without the optional symbol is refused with

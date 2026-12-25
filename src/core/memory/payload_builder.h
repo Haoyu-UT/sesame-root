@@ -28,6 +28,9 @@ namespace ghostlock::memory {
         WriteMode mode = WriteMode::Disabled;
         bool preserve_child = false;
         std::uintptr_t value = 0;
+        /* Explicit module/vmalloc target (vivo hooks_defend neutralisation):
+         * bypass the backend's direct-map target guard for this request only. */
+        bool non_direct_map = false;
 
         [[nodiscard]] static constexpr WriteRequest make(std::uintptr_t target,
                                                          WriteMode mode,

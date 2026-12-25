@@ -9,16 +9,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The timer pre-flight's optional `kernel.symbols.kptr_restrict` gate: only an
+ * The pre-flight's optional `kernel.symbols.kptr_restrict` gate: only an
  * armed/loaded vivo hooks_defend window together with kptr_restrict >= 2 (or
- * an unreadable kptr value) refuses a profile that predates the symbol.
+ * an unreadable kptr value) refuses a guard-neutralising route profile that
+ * predates the symbol.
  */
 class KptrRestrictPreflightTest {
     private fun document(symbols: Map<String, Any?>): Map<String, Any?> =
         valueMapOf("kernel" to valueMapOf("symbols" to symbols))
 
     @Test
-    fun onlyTheTimerRouteWithoutTheSymbolIsAffected() {
+    fun onlyGuardNeutralisingRoutesWithoutTheSymbolAreAffected() {
         assertNull(kptrRestrictPreflightFailure(false, false, GuardRuntimeProbe(true, 2)))
         assertNull(kptrRestrictPreflightFailure(true, true, GuardRuntimeProbe(true, 2)))
         assertNull(kptrRestrictPreflightFailure(true, false, GuardRuntimeProbe(false, 2)))

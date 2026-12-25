@@ -19,7 +19,8 @@ endif
 
 C_SRCS := core/profile/json.c core/vrko/vrko_tag.c \
   core/support/cpu_alloc.c core/support/cpu_facts.c \
-  core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c
+  core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c \
+  core/guard/hooks_defend.c core/guard/guard_driver.c
 
 CXX_SRCS := \
   core/main.cpp \
@@ -141,8 +142,8 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c core/guard/hooks_defend.c
-TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h
+TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c core/guard/hooks_defend.c core/guard/guard_driver.c
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h core/support/kernel_write.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h core/guard/guard_driver.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product
@@ -222,7 +223,7 @@ NATIVE_HOST_TESTS := \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
-  carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test
+  carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test guard_driver_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -242,6 +243,7 @@ HOST_ATTACK_DATAFLOW_SOURCES := \
   core/tests/host/backend_dataflow_test.cpp \
   core/tests/host/host_attack_script.cpp \
   core/tests/host/attack_stub.cpp \
+  core/tests/host/guard_stub.cpp \
   core/tests/host/support_stub.cpp \
   core/tests/host/route_stub.cpp \
   core/tests/host/victim_stub.cpp \
@@ -411,6 +413,11 @@ $(HOST_BUILD_DIR)/pipe_rw_test: core/tests/pipe_rw_test.cpp core/support/pipe_rw
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/pipe_rw.c -o $(HOST_BUILD_DIR)/pipe_rw_test_pipe.o
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/trace_slide.c -o $(HOST_BUILD_DIR)/pipe_rw_test_trace.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/pipe_rw_test.cpp $(HOST_BUILD_DIR)/pipe_rw_test_pipe.o $(HOST_BUILD_DIR)/pipe_rw_test_trace.o -o $@
+
+$(HOST_BUILD_DIR)/guard_driver_test: core/tests/guard_driver_test.cpp core/guard/guard_driver.c core/guard/guard_driver.h core/guard/hooks_defend.h core/support/kernel_write.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/guard/guard_driver.c -o $(HOST_BUILD_DIR)/guard_driver_test_driver.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/guard_driver_test.cpp $(HOST_BUILD_DIR)/guard_driver_test_driver.o -pthread -o $@
 
 $(HOST_BUILD_DIR)/payload_builder_test: core/tests/payload_builder_test.cpp core/memory/payload_builder.cpp core/memory/payload_builder.h
 	@mkdir -p $(HOST_BUILD_DIR)
