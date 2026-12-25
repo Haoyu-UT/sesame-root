@@ -244,6 +244,7 @@ HOST_ATTACK_DATAFLOW_SOURCES := \
   core/tests/host/host_attack_script.cpp \
   core/tests/host/attack_stub.cpp \
   core/tests/host/guard_stub.cpp \
+  core/tests/host/carrier_stub.cpp \
   core/tests/host/support_stub.cpp \
   core/tests/host/route_stub.cpp \
   core/tests/host/victim_stub.cpp \

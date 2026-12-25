@@ -15,6 +15,12 @@ namespace ghostlock::session::victim {
         return VictimSpawn{spawn.pid, spawn.task};
     }
 
+    int32_t run_root_shell_relay(VictimContext &p) {
+        (void) p;
+        host::script().record("root_shell_relay");
+        return 0;
+    }
+
     int32_t verify_selinux_stage(void *context) {
         (void) context;
         host::script().record("verify_selinux");
