@@ -39,6 +39,12 @@ namespace ghostlock::session::victim {
         ghostlock::support::UniqueFd task_write;
         ghostlock::support::UniqueFd cmd_read;
         ghostlock::support::UniqueFd uid_write;
+        /* Root-shell debug arm (GHOSTLOCK_ROOT_SHELL=1): the parent keeps the
+         * pty master and relays it to the caller's terminal; the victim child
+         * inherits the slave and hands it to the root worker as its
+         * controlling terminal. Both stay empty in normal runs. */
+        ghostlock::support::UniqueFd pty_master;
+        ghostlock::support::UniqueFd pty_slave;
 
         [[nodiscard]] pid_t child() const noexcept { return child_; }
         void set_child(pid_t child) noexcept { child_ = child; }

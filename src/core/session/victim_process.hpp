@@ -41,6 +41,11 @@ namespace ghostlock::session::victim {
 
     std::optional<VictimSpawn> spawn_victim(VictimContext &p);
 
+    /* Relay the root-shell debug arm's pty master to the caller's terminal
+     * until the interactive shell exits (or the terminal closes). Returns 0
+     * when the session ended normally. */
+    int32_t run_root_shell_relay(VictimContext &p);
+
     /* Module-signature enforcement knob (`CONFIG_MODULE_SIG_FORCE` or the
      * `module.sig_enforce` cmdline). Returns 1 when `/sys/module/module/parameters/
      * sig_enforce` reads Y/1, 0 when N/0 or the file is absent (CONFIG_MODULE_SIG=n),

