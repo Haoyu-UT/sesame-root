@@ -324,6 +324,50 @@ bool test_kptr_need()
     return ok;
 }
 
+struct ResolveLog {
+    int lines = 0;
+    char last[256] = {};
+};
+
+void resolve_log(void *opaque, const char *line)
+{
+    auto *log = static_cast<ResolveLog *>(opaque);
+    log->lines++;
+    std::snprintf(log->last, sizeof log->last, "%s", line ? line : "");
+}
+
+bool test_stage_parent_resolve()
+{
+    reset();
+    bool ok = true;
+    ResolveLog log;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_auto_enable = 0;
+    }
+    ok &= expect(guard_stage_parent_resolve(GUARD_STAGE_MODE_OFF, "hooks_defend",
+                                            "test", resolve_log, &log) == 0,
+                 "resolve off skips");
+    ok &= expect(guard_stage_parent_resolve(GUARD_STAGE_MODE_ON, "hooks_defend",
+                                            "test", resolve_log, &log) == 1,
+                 "resolve on runs");
+    ok &= expect(guard_stage_parent_resolve(GUARD_STAGE_MODE_AUTO, "hooks_defend",
+                                            "test", resolve_log, &log) == 0,
+                 "resolve auto unarmed skips");
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_auto_enable = 1;
+    }
+    ok &= expect(guard_stage_parent_resolve(GUARD_STAGE_MODE_AUTO, "hooks_defend",
+                                            "test", resolve_log, &log) == 1,
+                 "resolve auto armed runs");
+    ok &= expect(guard_stage_parent_resolve(99, "hooks_defend", "test",
+                                            resolve_log, &log) < 0,
+                 "resolve invalid mode fails");
+    ok &= expect(log.lines >= 5, "resolve logs every decision");
+    return ok;
+}
+
 bool test_kptr_missing()
 {
     reset();
@@ -353,6 +397,7 @@ int main()
     ok &= test_auto_armed();
     ok &= test_kptr_need();
     ok &= test_kptr_missing();
+    ok &= test_stage_parent_resolve();
     if (!ok)
         return 1;
     std::puts("guard_driver_test: ok");

@@ -7385,27 +7385,24 @@ int main(int argc, char **argv)
 
     /* --guard-neutralise=auto resolves once in the parent (the shell-domain
      * process that can read /proc/modules and the guard's sysfs attributes);
-     * the child inherits the resolved on/off flag via argv. */
-    if (g_guard_neutralise_auto)
+     * the child inherits the resolved on/off flag via argv.  The common
+     * parent gate is endgame-neutral; an armed guard requires the fake endgame
+     * (the only one with a rooted guard child) and fails closed elsewhere
+     * below instead of being silently skipped. */
     {
-        char why[160] = "";
-        int en = hd_auto_enable("hooks_defend", why, sizeof why);
+        const int guard_stage_mode =
+                g_guard_neutralise_auto
+                        ? GUARD_STAGE_MODE_AUTO
+                        : (g_guard_neutralise ? GUARD_STAGE_MODE_ON
+                                              : GUARD_STAGE_MODE_OFF);
+        const int guard_en = guard_stage_parent_resolve(
+                guard_stage_mode, "hooks_defend", mode, timer_guard_log, NULL);
 
-        logf("[+] guard neutralise auto: %s enable=%d reason=%s\n",
-             mode, en, why);
-        if (en)
-        {
-            /* Keep auto=1 so the fake-root child re-checks the attributes
-             * with full capabilities/permissive SELinux before doing any
-             * discovery; a shell can often see the module but not its attr
-             * files (DAC/SELinux). */
-            g_guard_neutralise = 1;
-        }
-        else
-        {
-            g_guard_neutralise = 0;
-            g_guard_neutralise_auto = 0;
-        }
+        if (guard_en < 0)
+            return 1;
+        g_guard_neutralise = guard_en > 0;
+        g_guard_neutralise_auto =
+                g_guard_neutralise && guard_stage_mode == GUARD_STAGE_MODE_AUTO;
     }
 
     if (have_profile)
@@ -7467,6 +7464,13 @@ int main(int argc, char **argv)
      * the credential leak entirely. */
     ensure_pool();
     ensure_raw();
+    if (g_guard_neutralise && !g_fake_stage)
+    {
+        logf("[-] guard: active guard requires the fake endgame; %s has no "
+             "rooted guard child\n",
+             mode[0] ? mode : "(default)");
+        return 1;
+    }
     if (g_kdp_stage)
         return kdp_main(&profile, raw);
 

@@ -23,6 +23,23 @@ extern "C" {
 /* Log sink: one line per call, without a trailing newline.  NULL discards. */
 typedef void (*guard_driver_log_fn)(void *opaque, const char *line);
 
+/* Parent-side endgame-neutral gate.  Resolve Auto/On/Off before choosing the
+ * credential endgame, so an armed guard can select a guard-capable endgame or
+ * fail closed instead of being silently skipped by a path without a rooted
+ * child.  Mode values match config::GuardNeutraliseMode. */
+enum guard_stage_mode {
+    GUARD_STAGE_MODE_AUTO = 0,
+    GUARD_STAGE_MODE_ON = 1,
+    GUARD_STAGE_MODE_OFF = 2,
+};
+
+/* Returns 1 when neutralisation must run, 0 when the gate skipped it, -1 on
+ * an invalid mode.  Auto reads /proc/modules and /sys/module/<name> in the
+ * calling (shell-domain) process. */
+int guard_stage_parent_resolve(int mode, const char *module_name,
+                               const char *mode_label,
+                               guard_driver_log_fn log, void *log_opaque);
+
 struct guard_driver_child_config {
     const char *module_name;   /* struct module name, normally "hooks_defend" */
     unsigned options;          /* HD_OPT_* */

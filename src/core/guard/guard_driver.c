@@ -70,6 +70,33 @@ static void gd_hd_log(void *opaque, const char *line)
     gd_say(log, "[guard] %s", line);
 }
 
+int guard_stage_parent_resolve(int mode, const char *module_name,
+                               const char *mode_label,
+                               guard_driver_log_fn log, void *log_opaque)
+{
+    struct gd_log lg = {log, log_opaque};
+    const char *label = mode_label ? mode_label : "";
+
+    if (mode == GUARD_STAGE_MODE_OFF) {
+        gd_say(&lg, "[+] guard neutralise off: %s skipped", label);
+        return 0;
+    }
+    if (mode == GUARD_STAGE_MODE_ON) {
+        gd_say(&lg, "[+] guard neutralise on: %s", label);
+        return 1;
+    }
+    if (mode == GUARD_STAGE_MODE_AUTO) {
+        char why[160] = "";
+        int en = hd_auto_enable(module_name, why, sizeof why);
+
+        gd_say(&lg, "[+] guard neutralise auto: %s enable=%d reason=%s",
+               label, en, why);
+        return en ? 1 : 0;
+    }
+    gd_say(&lg, "[-] guard neutralise: invalid mode %d", mode);
+    return -1;
+}
+
 static int gd_pipe_write_all(int fd, const void *buf, size_t len)
 {
     const unsigned char *p = (const unsigned char *)buf;

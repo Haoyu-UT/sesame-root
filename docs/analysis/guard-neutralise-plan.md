@@ -122,6 +122,25 @@ QEMU gates: V2648 exact Image + armed `hooks_defend` (`timer`) planted 3 and
 the helper cleared 6 (9/9 verified, `handoff=ok`, `CHAIN-VERDICT ok`); the
 GhostLock `select_stack` 9-target fixture behaved identically.
 
+## Endgame-neutral parent gate (2026-12-26)
+
+Guard neutralisation is decided outside the W2+W3/fake-cred endgames:
+`guard_stage_parent_resolve` (`core/guard/guard_driver`) resolves Auto/On/Off once
+in the shell-domain parent before endgame selection. Both the GhostLock backend
+and the timer call it; the guard driver's child/parent halves remain unchanged.
+
+- GhostLock: an active guard selects the W2+W3 endgame even when the profile
+  carries `ghostlock.umh`. The UMH endgame has no rooted victim for the BPF/BTF
+  discovery child, so taking it would silently skip neutralisation. An unarmed
+  guard (Auto) keeps the UMH endgame unchanged (e.g. Samsung KDP).
+- Timer: an active guard requires the `fake` endgame (the only one with a rooted
+  guard child); other modes (`kdp`, default/real-cred, shell) fail closed rather
+  than skipping. Auto-unarmed and `--guard-neutralise=off` are unchanged.
+- Known limit: a guard-present device whose only working endgame is UMH/KDP still
+  has no root agent for guard discovery; GhostLock falls back to W2+W3 (which can
+  fail on a KDP image) and timer refuses. Running a guard child through the UMH
+  root script is the next step if such a profile appears.
+
 ## Limits / open work
 
 - **kptr_restrict window (implemented 2026-12-25).** `bpf_kallsyms_lookup_name`
