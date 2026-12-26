@@ -2,6 +2,7 @@ package com.sesame.app.data.profile
 
 import com.sesame.app.data.ValueMap
 import com.sesame.app.data.asValueMap
+import com.sesame.app.data.copyValue
 import com.sesame.app.data.valueMapOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -489,6 +490,10 @@ class ProfileResolverTest {
         "layout_source" to "btf",
     )
 
+    private fun kdpUmh(): ValueMap = umhBlock(withDelivery = true).apply {
+        put("host", valueMapOf("binder" to valueMapOf("symbol" to 36908480L)))
+    }
+
     @Test
     fun `a KDP document with the safe pipe and UMH facts offers the timer`() {
         val safe = document().apply {
@@ -496,35 +501,46 @@ class ProfileResolverTest {
             kernel["kdp"] = true
             kernel["dirtyfrag"] = "infeasible"
             kernel["pipe"] = pipeBlock()
-            val umh = umhBlock(withDelivery = true).apply {
-                put(
-                    "host",
-                    valueMapOf("binder" to valueMapOf("symbol" to 36908480L)),
-                )
-            }
+            /* One umh copy in each engine block; they must agree. */
+            val umh = kdpUmh()
             (this["ghostlock"] as ValueMap)["umh"] = umh
+            val timer = this["timer"] as ValueMap
+            timer["umh"] = kdpUmh()
+            timer["scratch"] = "0x24ee000"
         }
         assertTrue(ProfileResolver.kdpTimerSupported(safe))
         assertEquals(emptyList<String>(), errorsOf(safe).map { it.toString() })
         assertEquals(listOf("ghostlock"), ProfileResolver.pipelineOrder(safe))
         assertTrue(Timer98260.fakeSupported(safe))
         /* Any missing KDP-safe fact withholds the timer route. */
-        val noScratch = document().apply {
+        val noScratch = safe.copyValue().asValueMap()!!
+        (noScratch["timer"] as ValueMap)["scratch"] = null
+        assertFalse(ProfileResolver.kdpTimerSupported(noScratch))
+        assertFalse(Timer98260.fakeSupported(noScratch))
+        /* Facts in the ghostlock block alone do not make the timer KDP-ready. */
+        val ghostlockOnly = document().apply {
             val kernel = this["kernel"] as ValueMap
             kernel["kdp"] = true
             kernel["pipe"] = pipeBlock()
-            (this["ghostlock"] as ValueMap)["umh"] =
-                umhBlock(withDelivery = true).apply {
-                    put(
-                        "host",
-                        valueMapOf("binder" to valueMapOf("symbol" to 36908480L)),
-                    )
-                }
-            val anchor = (this["ghostlock"] as ValueMap)["anchor"] as ValueMap
-            anchor["scratch"] = null
+            (this["ghostlock"] as ValueMap)["umh"] = kdpUmh()
         }
-        assertFalse(ProfileResolver.kdpTimerSupported(noScratch))
-        assertFalse(Timer98260.fakeSupported(noScratch))
+        assertFalse(ProfileResolver.kdpTimerSupported(ghostlockOnly))
+        /* A timer-only timer-scoped document (ghostlock null) resolves. */
+        val timerOnly = document().apply {
+            val kernel = this["kernel"] as ValueMap
+            kernel["kdp"] = true
+            kernel["dirtyfrag"] = "unknown"
+            kernel["pipe"] = pipeBlock()
+            put("ghostlock", null)
+            val timer = this["timer"] as ValueMap
+            timer["umh"] = kdpUmh()
+            timer["scratch"] = "0x24ee000"
+        }
+        assertTrue(ProfileResolver.kdpTimerSupported(timerOnly))
+        assertEquals(listOf("timer"), ProfileResolver.pipelineOrder(timerOnly))
+        assertFalse(ProfileResolver.requiresW1(ProfileResolver.pipelineOrder(timerOnly)))
+        assertTrue(Timer98260.fakeSupported(timerOnly))
+        assertFalse(errorsOf(timerOnly).any { it.toString().contains("selects no engine") })
     }
 
     @Test

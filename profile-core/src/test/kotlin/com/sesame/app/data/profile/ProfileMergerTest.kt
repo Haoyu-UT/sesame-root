@@ -158,7 +158,13 @@ class ProfileMergerTest {
         kernel["kdp"] = true
         kernel["image_base"] = "0xffffffc008000000"
         kernel["pipe"] = pipeBlock()
-        (this["ghostlock"] as ValueMap)["umh"] = umhBlock()
+        /* The KDP-safe endgame facts belong to the timer block (its own umh
+         * copy and scratch); ghostlock is not read for them. */
+        val timer = (this["timer"] as? ValueMap) ?: timerBlock()
+        timer["umh"] = umhBlock()
+        timer["scratch"] = "0x24ee000"
+        this["timer"] = timer
+        this["ghostlock"] = null
         this["devices"] = valueMapOf(
             "gts10u" to valueMapOf(
                 "phys" to valueMapOf("load" to "0x40000000", "offset" to "0x40000000"),
@@ -198,7 +204,7 @@ class ProfileMergerTest {
 
     @Test
     fun `a KDP document with the safe pipe and UMH facts keeps the timer block`() {
-        val kdp = kdpSafeFacts(document(device)).apply { put("timer", timerBlock()) }
+        val kdp = kdpSafeFacts(document(device).apply { put("timer", timerBlock()) })
         assertTrue(ProfileResolver.kdpTimerSupported(kdp))
         val resolved = ProfileMerger.resolveMerged(
             deviceRelease = device,

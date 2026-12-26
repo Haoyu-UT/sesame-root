@@ -405,6 +405,42 @@ pub struct CandidateInput<'a> {
     pub initialized: Option<u32>,
 }
 
+/// The bytes the KDP-safe timer endgame writes into its scratch page:
+/// `timer.c kdp_main` places the path (0x400), script (0x420), env strings
+/// (0x440..~0x506), argv (0x200), completion (0x300) and envp (0x600..0x630).
+/// 0x800 leaves a margin above the highest offset.
+pub const TIMER_SCRATCH_BYTES: u64 = 0x800;
+
+/// Pick the timer's own scratch page for the KDP-safe endgame: the first
+/// unconditioned named region whose verdict is `Safe` and whose untouched
+/// prefix holds [`TIMER_SCRATCH_BYTES`]. The timer has no lock slots and no
+/// W1 value-byte rule, so this does not reuse the W1 scratch placement; it
+/// needs only a zeroed .bss region no live text touches. Returns
+/// `(image offset, symbol name)`.
+pub fn pick_timer_scratch(
+    rel: &BTreeMap<String, BTreeSet<u64>>,
+    kernel: &[u8],
+) -> Option<(u64, String)> {
+    let bounds = anchor::bounds_from(rel);
+    let refs = anchor::scan_references(kernel, &bounds);
+    for (name, conditioned) in NAMED {
+        if conditioned {
+            continue;
+        }
+        let Some(candidate) = anchor::named_candidate(rel, &bounds, name) else {
+            continue;
+        };
+        let assessment = anchor::assess(&candidate, &refs, rel, &bounds);
+        if assessment.verdict != anchor::Verdict::Safe
+            || assessment.safe_len < TIMER_SCRATCH_BYTES
+        {
+            continue;
+        }
+        return Some((candidate.offset, candidate.name));
+    }
+    None
+}
+
 pub fn scan_candidates(input: &CandidateInput<'_>) -> Vec<CandidateOption> {
     let bounds = anchor::bounds_from(input.rel_symbols);
     let refs = anchor::scan_references(input.kernel, &bounds);

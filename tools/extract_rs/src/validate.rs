@@ -63,6 +63,10 @@ const TIMER_KEYS: &[&str] = &[
     "trigger", "match_bits", "sites", "object_size", "task_alloc_size",
     "node_offset", "cred", "trace",
 ];
+/// The KDP-safe timer endgame's own facts: its `umh` copy and the scratch
+/// page the helper's strings live on. Optional so every non-KDP timer
+/// document keeps its shape.
+const OPTIONAL_TIMER_KEYS: &[&str] = &["umh", "scratch"];
 const TIMER_SITES_KEYS: &[&str] = &["timer", "task_alloc"];
 const TIMER_SITE_KEYS: &[&str] = &["offset"];
 const TASK_ALLOC_SITE_KEYS: &[&str] = &["low_bits"];
@@ -1360,10 +1364,28 @@ fn validate_ghostlock(
 
 fn validate_timer_block(timer: Option<&Node>, errors: &mut Vec<ValidationError>) {
     let Some(timer) = timer else { return };
-    check_keys(timer, TIMER_KEYS, "timer", errors);
+    let mut known = TIMER_KEYS.to_vec();
+    known.extend_from_slice(OPTIONAL_TIMER_KEYS);
+    check_keys(timer, &known, "timer", errors);
     for key in TIMER_KEYS {
         if !contains(timer, key) {
             errors.push(ValidationError::new(format!("timer.{key}"), "missing"));
+        }
+    }
+    if let Some(umh) = member(timer, "umh") {
+        if !is_null(Some(umh)) && !matches!(umh, Node::Obj(_)) {
+            errors.push(ValidationError::new("timer.umh", "not an object"));
+        } else if let Some(leak) = member(umh, "slide_leak") {
+            if !is_null(Some(leak)) {
+                if let Some(problem) = slide_leak_error(leak) {
+                    errors.push(ValidationError::new("timer.umh.slide_leak", problem));
+                }
+            }
+        }
+    }
+    if let Some(scratch) = member(timer, "scratch") {
+        if !is_null(Some(scratch)) && unsigned(Some(scratch)).is_none() {
+            errors.push(ValidationError::new("timer.scratch", "not an address"));
         }
     }
     match member(timer, "trigger") {
@@ -1506,9 +1528,10 @@ pub fn requires_w1(document: &Node) -> bool {
 }
 
 /// The KDP-safe timer endgame's document facts: the timer tool's KDP mode
-/// needs the node-free pipe facts, the KDP-safe UMH host layout, the anchor
-/// scratch, the image base and the device physical load. Mirrors
-/// `timer_profile_parse`'s KDP requirements.
+/// needs the node-free pipe facts, the timer's own `umh` copy and scratch
+/// page, the image base and the device physical load. Mirrors
+/// `timer_profile_parse`'s KDP requirements; nothing is read from
+/// `ghostlock`.
 pub fn timer_kdp_supported(document: &Node) -> bool {
     let Some(kernel) = object_member(document, "kernel") else {
         return false;
@@ -1525,25 +1548,25 @@ pub fn timer_kdp_supported(document: &Node) -> bool {
     let Some(devices) = object_member(document, "devices") else {
         return false;
     };
-    let Some(Node::Obj(entries)) = Some(devices) else {
-        return false;
+    let load = {
+        let Node::Obj(entries) = devices else {
+            return false;
+        };
+        entries
+            .iter()
+            .find_map(|(_, value)| object_member(value, "phys"))
+            .and_then(|phys| unsigned(member(phys, "load")))
     };
-    let load = entries
-        .iter()
-        .find_map(|(_, value)| object_member(value, "phys"))
-        .and_then(|phys| unsigned(member(phys, "load")));
     if load.unwrap_or(0) == 0 {
         return false;
     }
-    let Some(ghostlock) = object_member(document, "ghostlock") else {
+    let Some(timer) = object_member(document, "timer") else {
         return false;
     };
-    let scratch = object_member(ghostlock, "anchor")
-        .and_then(|anchor| unsigned(member(anchor, "scratch")));
-    if scratch.unwrap_or(0) == 0 {
+    if unsigned(member(timer, "scratch")).unwrap_or(0) == 0 {
         return false;
     }
-    let Some(umh) = object_member(ghostlock, "umh") else {
+    let Some(umh) = object_member(timer, "umh") else {
         return false;
     };
     let has = |node: &Node, key: &str| !is_null(member(node, key));
@@ -1827,6 +1850,20 @@ fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> 
         block(document, "timer", "timer", &mut errors)
     };
     validate_timer_block(timer, &mut errors);
+    /* The engines' `umh` copies are one image-derived fact: when both state
+     * it, they must agree. */
+    if let (Some(ghostlock), Some(timer_object)) =
+        (ghostlock, object_member(document, "timer"))
+    {
+        let ghost_umh = member(ghostlock, "umh");
+        let timer_umh = member(timer_object, "umh");
+        if !is_null(ghost_umh) && !is_null(timer_umh) && ghost_umh != timer_umh {
+            errors.push(ValidationError::new(
+                "timer.umh",
+                "differs from ghostlock.umh",
+            ));
+        }
+    }
     if ghostlock.is_none() && timer.is_none() {
         errors.push(ValidationError::new(
             "ghostlock",
@@ -1840,10 +1877,13 @@ fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> 
                 Node::Str(text) => Some(text.as_str()),
                 _ => None,
             });
-        if !matches!(verdict, Some("feasible") | Some("unknown")) && !umh_stage_complete(document) {
+        if !matches!(verdict, Some("feasible") | Some("unknown"))
+            && !umh_stage_complete(document)
+            && !timer_kdp_supported(document)
+        {
             errors.push(ValidationError::new(
                 "kernel.dirtyfrag",
-                "a KDP image requires the DirtyFrag ladder or a complete UMH stage",
+                "a KDP image requires the DirtyFrag ladder, a complete UMH stage, or the KDP-safe timer",
             ));
         }
         /* The runtime-slide leak is mandatory for a KDP GhostLock profile:
@@ -2271,28 +2311,8 @@ mod tests {
         assert!(timer_fake_supported(&document));
     }
 
-    fn kdp_timer_document(timer: Option<Node>) -> Node {
-        let pipe = Node::Obj(vec![
-            ("anon_pipe_buf_ops".to_string(), Node::Str("0x1168c10".into())),
-            ("info_size".to_string(), Node::Int(184)),
-            ("info_alloc".to_string(), Node::Int(192)),
-            ("bufs".to_string(), Node::Int(168)),
-            ("head".to_string(), Node::Int(96)),
-            ("tail".to_string(), Node::Int(100)),
-            ("buffer_size".to_string(), Node::Int(40)),
-            ("ring_bytes".to_string(), Node::Int(640)),
-            ("buffer_page".to_string(), Node::Int(0)),
-            ("buffer_offset".to_string(), Node::Int(8)),
-            ("buffer_len".to_string(), Node::Int(12)),
-            ("buffer_ops".to_string(), Node::Int(16)),
-            ("buffer_flags".to_string(), Node::Int(24)),
-            ("buffer_private".to_string(), Node::Int(32)),
-            ("struct_page_size".to_string(), Node::Int(64)),
-            ("page_offset_base".to_string(), Node::Str("0xffffff8000000000".into())),
-            ("vmemmap_start".to_string(), Node::Str("0xfffffffe00000000".into())),
-            ("layout_source".to_string(), Node::Str("btf".into())),
-        ]);
-        let umh = Node::Obj(vec![
+    fn kdp_umh_node() -> Node {
+        Node::Obj(vec![
             ("text_base_delta".to_string(), Node::Int(0)),
             ("exec_work".to_string(), Node::Int(1)),
             ("work_func".to_string(), Node::Int(24)),
@@ -2320,38 +2340,75 @@ mod tests {
                     Node::Obj(vec![("symbol".to_string(), Node::Int(1))]),
                 )]),
             ),
-        ]);
-        Node::Obj(vec![
-            (
-                "devices".to_string(),
-                Node::Obj(vec![(
-                    "gts10u".to_string(),
-                    Node::Obj(vec![(
-                        "phys".to_string(),
-                        Node::Obj(vec![("load".to_string(), Node::Str("0x40000000".into()))]),
-                    )]),
-                )]),
-            ),
-            (
-                "kernel".to_string(),
-                Node::Obj(vec![
-                    ("kdp".to_string(), Node::Bool(true)),
-                    ("image_base".to_string(), Node::Str("0xffffffc008000000".into())),
-                    ("pipe".to_string(), pipe),
-                ]),
-            ),
-            (
-                "ghostlock".to_string(),
-                Node::Obj(vec![
-                    (
-                        "anchor".to_string(),
-                        Node::Obj(vec![("scratch".to_string(), Node::Int(0x23b5000))]),
-                    ),
-                    ("umh".to_string(), umh),
-                ]),
-            ),
-            ("timer".to_string(), timer.unwrap_or(Node::Null)),
         ])
+    }
+
+    /// A timer block with the KDP-safe endgame facts appended: its own `umh`
+    /// copy and the scratch page.
+    fn kdp_timer_block(umh: Option<Node>, scratch: Option<u64>) -> Node {
+        let mut entries = match timer_block_node() {
+            Node::Obj(entries) => entries,
+            _ => unreachable!(),
+        };
+        if let Some(umh) = umh {
+            entries.push(("umh".to_string(), umh));
+        }
+        if let Some(scratch) = scratch {
+            entries.push(("scratch".to_string(), Node::Str(format!("0x{scratch:x}"))));
+        }
+        Node::Obj(entries)
+    }
+
+    fn pipe_node() -> Node {
+        Node::Obj(vec![
+            ("anon_pipe_buf_ops".to_string(), Node::Str("0x1168c10".into())),
+            ("info_size".to_string(), Node::Int(184)),
+            ("info_alloc".to_string(), Node::Int(192)),
+            ("bufs".to_string(), Node::Int(168)),
+            ("head".to_string(), Node::Int(96)),
+            ("tail".to_string(), Node::Int(100)),
+            ("buffer_size".to_string(), Node::Int(40)),
+            ("ring_bytes".to_string(), Node::Int(640)),
+            ("buffer_page".to_string(), Node::Int(0)),
+            ("buffer_offset".to_string(), Node::Int(8)),
+            ("buffer_len".to_string(), Node::Int(12)),
+            ("buffer_ops".to_string(), Node::Int(16)),
+            ("buffer_flags".to_string(), Node::Int(24)),
+            ("buffer_private".to_string(), Node::Int(32)),
+            ("struct_page_size".to_string(), Node::Int(64)),
+            ("page_offset_base".to_string(), Node::Str("0xffffff8000000000".into())),
+            ("vmemmap_start".to_string(), Node::Str("0xfffffffe00000000".into())),
+            ("layout_source".to_string(), Node::Str("btf".into())),
+        ])
+    }
+
+    /// A complete KDP document (the aristotle fixture) with `kernel.pipe`,
+    /// `kernel.dirtyfrag = "unknown"`, the given timer block and optional
+    /// ghostlock.
+    fn kdp_timer_fixture(timer: Node, ghostlock: Option<Node>) -> Node {
+        let mut document = parse_fixture("aristotle__6.12.38.document.json");
+        if let Node::Obj(entries) = &mut document {
+            if let Some((_, Node::Obj(kernel))) =
+                entries.iter_mut().find(|(key, _)| key == "kernel")
+            {
+                for (key, value) in kernel.iter_mut() {
+                    if key == "kdp" {
+                        *value = Node::Bool(true);
+                    }
+                    if key == "dirtyfrag" {
+                        *value = Node::Str("unknown".into());
+                    }
+                }
+                kernel.push(("pipe".to_string(), pipe_node()));
+            }
+            if let Some((_, slot)) = entries.iter_mut().find(|(key, _)| key == "ghostlock") {
+                *slot = ghostlock.unwrap_or(Node::Null);
+            }
+            if let Some((_, slot)) = entries.iter_mut().find(|(key, _)| key == "timer") {
+                *slot = timer;
+            }
+        }
+        document
     }
 
     fn timer_block_node() -> Node {
@@ -2402,11 +2459,39 @@ mod tests {
 
     #[test]
     fn kdp_timer_support_needs_the_timer_block() {
-        assert!(timer_kdp_supported(&kdp_timer_document(None)));
-        assert!(!timer_fake_supported(&kdp_timer_document(None)));
-        let with_timer = kdp_timer_document(Some(timer_block_node()));
-        assert!(timer_fake_supported(&with_timer));
-        let mut no_pipe = with_timer.clone();
+        /* Timer-only KDP: ghostlock is null; the timer block carries its own
+         * umh copy and scratch, and validates as a runnable document. */
+        let valid = kdp_timer_fixture(
+            kdp_timer_block(Some(kdp_umh_node()), Some(0x24ee000)),
+            None,
+        );
+        assert!(timer_kdp_supported(&valid));
+        assert!(timer_fake_supported(&valid));
+        assert_eq!(pipeline_order(&valid), vec!["timer".to_string()]);
+        let errors = errors_for(&valid, true, "mtk", Some("aristotle"));
+        assert!(errors.is_empty(), "{errors:?}");
+        /* The timer block alone is not enough: the KDP endgame facts live in
+         * the timer block, never borrowed from ghostlock. */
+        assert!(!timer_kdp_supported(&kdp_timer_fixture(timer_block_node(), None)));
+        assert!(!timer_kdp_supported(&kdp_timer_fixture(Node::Null, None)));
+        let no_umh = kdp_timer_fixture(kdp_timer_block(None, Some(0x24ee000)), None);
+        assert!(!timer_kdp_supported(&no_umh));
+        let no_scratch = kdp_timer_fixture(kdp_timer_block(Some(kdp_umh_node()), None), None);
+        assert!(!timer_kdp_supported(&no_scratch));
+        assert!(!timer_fake_supported(&no_scratch));
+        /* A ghostlock object with its own umh/scratch does not make the timer
+         * KDP-capable. */
+        let ghostlock = Node::Obj(vec![
+            (
+                "anchor".to_string(),
+                Node::Obj(vec![("scratch".to_string(), Node::Int(0x23b5000))]),
+            ),
+            ("umh".to_string(), kdp_umh_node()),
+        ]);
+        let borrowed = kdp_timer_fixture(timer_block_node(), Some(ghostlock));
+        assert!(!timer_kdp_supported(&borrowed));
+        assert!(!timer_fake_supported(&borrowed));
+        let mut no_pipe = valid.clone();
         if let Node::Obj(entries) = &mut no_pipe {
             if let Some((_, Node::Obj(kernel))) = entries.iter_mut().find(|(key, _)| key == "kernel")
             {
@@ -2415,5 +2500,43 @@ mod tests {
         }
         assert!(!timer_kdp_supported(&no_pipe));
         assert!(!timer_fake_supported(&no_pipe));
+    }
+
+    #[test]
+    fn kdp_both_umh_copies_must_agree() {
+        let base = parse_fixture("aristotle__6.12.38.document.json");
+        let mut ghostlock = member(&base, "ghostlock")
+            .cloned()
+            .expect("fixture ghostlock");
+        if let Node::Obj(entries) = &mut ghostlock {
+            entries.push(("umh".to_string(), kdp_umh_node()));
+        }
+        let both = kdp_timer_fixture(
+            kdp_timer_block(Some(kdp_umh_node()), Some(0x24ee000)),
+            Some(ghostlock),
+        );
+        let errors = errors_for(&both, true, "mtk", Some("aristotle"));
+        assert!(
+            !errors.iter().any(|error| error.path == "timer.umh"),
+            "{errors:?}"
+        );
+        /* Diverge the timer copy: the validator rejects it. */
+        let mut differing = both.clone();
+        if let Node::Obj(entries) = &mut differing {
+            if let Some((_, Node::Obj(timer))) =
+                entries.iter_mut().find(|(key, _)| key == "timer")
+            {
+                if let Some((_, Node::Obj(umh))) =
+                    timer.iter_mut().find(|(key, _)| key == "umh")
+                {
+                    umh.retain(|(key, _)| key != "exec_work");
+                }
+            }
+        }
+        let errors = errors_for(&differing, true, "mtk", Some("aristotle"));
+        assert!(
+            errors.iter().any(|error| error.path == "timer.umh"),
+            "{errors:?}"
+        );
     }
 }

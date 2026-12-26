@@ -1268,7 +1268,7 @@ fn collect_kernel_facts(
         } else {
             Some(
                 "KDP is enabled and the KDP-safe timer endgame facts \
-                 (kernel.pipe, ghostlock.umh, slide_leak) are incomplete"
+                 (kernel.pipe, timer.umh, slide_leak) are incomplete"
                     .to_string(),
             )
         }
@@ -1473,6 +1473,53 @@ fn collect_kernel_facts(
             "info: pipe carrier facts incomplete; the legacy carrier stays in \
              effect on the KDP-safe stage"
         );
+    }
+    /* KDP-safe timer endgame: the timer block owns its own facts — an `umh`
+     * copy (the same image-derived helper facts as `ghostlock.umh`) and the
+     * scratch page its UMH strings are written to. With both inside `timer`,
+     * the timer engine is complete without a GhostLock block. */
+    let timer_scratch = if kdp_source.is_some() && timer_fragment.is_some() {
+        match options::pick_timer_scratch(&rel_symbols, &boot.kernel) {
+            Some((image, name)) => {
+                eprintln!("info: timer scratch +0x{image:x} ({name}, safe)");
+                Some(image)
+            }
+            None => {
+                eprintln!(
+                    "warning: KDP timer scratch: no safe named .bss region holds the \
+                     {} bytes; the timer route is unavailable",
+                    options::TIMER_SCRATCH_BYTES
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut timer_fragment = timer_fragment;
+    let mut timer_evidence = timer_evidence;
+    if kdp_source.is_some() {
+        if let (Some(fragment), Some(umh)) = (timer_fragment.as_mut(), umh_facts.as_ref()) {
+            let mut timer_entries = vec![("umh".to_string(), document::umh_node(umh))];
+            if let Some(scratch) = timer_scratch {
+                timer_entries.push((
+                    "scratch".to_string(),
+                    document::Node::Str(format!("0x{scratch:x}")),
+                ));
+            }
+            /* The fragment is document-shaped (`kernel` + `timer`): the KDP
+             * endgame facts go inside its `timer` block. */
+            let patch = document::Node::Obj(vec![(
+                "timer".to_string(),
+                document::Node::Obj(timer_entries),
+            )]);
+            document::merge(fragment, &patch);
+            if let Some(evidence) = timer_evidence.as_mut() {
+                if let Ok(value) = serde_json::to_value(&*fragment) {
+                    evidence["document"] = value;
+                }
+            }
+        }
     }
     if release.as_deref().is_some_and(family::is_5_10) {
         match &series {
@@ -2265,7 +2312,7 @@ fn build_timer_only_profile(
         if facts.kdp_enabled {
             eprintln!(
                 "error: no engine can run: the native route is patched and KDP is \
-                 enabled; a KDP-safe timer run needs the full ghostlock.umh document"
+                 enabled; a KDP-safe timer run needs the full timer.umh document"
             );
         } else if let Some(reason) = &facts.proxy_guard {
             eprintln!(
@@ -2287,7 +2334,7 @@ fn build_timer_only_profile(
     }
     eprintln!(
         "info: the native route is patched; emitting ghostlock = null \
-         (devices = null; not runnable natively)"
+         (not runnable natively)"
     );
 
     let mut pipeline_verdicts = pipeline::verdicts_with_primitive(

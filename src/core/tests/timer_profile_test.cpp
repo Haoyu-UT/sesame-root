@@ -308,10 +308,11 @@ int32_t main(void) {
             "\"buffer_flags\": 24, \"buffer_private\": 32,"
             "\"struct_page_size\": 64, \"page_offset_base\": \"0xffffff8000000000\","
             "\"vmemmap_start\": \"0xfffffffe00000000\", \"layout_source\": \"btf\" }");
-        replace_all(&kdp, "\"ghostlock\": null",
-            "\"ghostlock\": {"
-            "\"anchor\": { \"image\": \"0x240b068\", \"bytes\": 4096, \"stride\": 32, \"scratch\": \"0x23b5000\" },"
-            "\"umh\": {"
+        replace_all(&kdp,
+            "    \"trace\": { \"gfp\": { \"offset\": 24, \"size\": 8 } }",
+            "    \"trace\": { \"gfp\": { \"offset\": 24, \"size\": 8 } },"
+            "    \"scratch\": \"0x24ee000\","
+            "    \"umh\": {"
             "\"text_base_delta\": -2013265920, \"exec_work\": \"0xd3950\", \"work_func\": 24,"
             "\"subprocess_info\": { \"work\": 0, \"complete\": 48, \"path\": 56, \"argv\": 64,"
             "\"envp\": 72, \"wait\": 80, \"init\": 88, \"cleanup\": 96, \"data\": 104 },"
@@ -319,7 +320,7 @@ int32_t main(void) {
             "\"slide\": null, \"carrier\": null, \"delivery\": null,"
             "\"host\": { \"binder\": { \"symbol\": 36908480, \"restorable\": false,"
             "\"original\": { \"func\": 13970200, \"envp\": 0, \"wait\": 0, \"init\": 0 } },"
-            "\"key_gc\": null, \"netstamp\": null, \"bio_dirty\": null } } }");
+            "\"key_gc\": null, \"netstamp\": null, \"bio_dirty\": null } }");
         struct timer_profile kp;
         {
             char kerr[256] = {};
@@ -331,7 +332,7 @@ int32_t main(void) {
             }
         }
         if (!kp.kdp || !kp.has_pipe || !kp.umh.present || kp.umh.host_kind != 1 ||
-            kp.umh.host_symbol != 36908480ULL || kp.scratch_image != 0x23b5000ULL ||
+            kp.umh.host_symbol != 36908480ULL || kp.scratch_image != 0x24ee000ULL ||
             kp.phys_load != 0x40000000ULL ||
             kp.pipe.anon_pipe_buf_ops != 0x1168c10ULL ||
             kp.pipe.bufs != 168 || !kp.umh.host_has[0] ||
@@ -344,6 +345,38 @@ int32_t main(void) {
         struct timer_profile kp2;
         if (parse(no_pipe, &kp2) == 0) {
             std::fputs("a KDP document without pipe must be refused\n", stderr);
+            return 1;
+        }
+        /* The KDP endgame facts belong to the timer block: a document whose
+         * ghostlock block carries them instead must be refused. */
+        std::string ghostlock_only(kDocument);
+        replace_all(&ghostlock_only, "  \"kernel\": {",
+            "  \"devices\": { \"gts10u\": { \"phys\": { \"load\": \"0x40000000\", \"offset\": \"0x40000000\" } } },\n  \"kernel\": {");
+        replace_all(&ghostlock_only, "\"kdp\": false",
+            "\"kdp\": true, \"pipe\": {"
+            "\"anon_pipe_buf_ops\": \"0x1168c10\", \"info_size\": 184,"
+            "\"info_alloc\": 192, \"bufs\": 168, \"head\": 96, \"tail\": 100,"
+            "\"buffer_size\": 40, \"ring_bytes\": 640, \"buffer_page\": 0,"
+            "\"buffer_offset\": 8, \"buffer_len\": 12, \"buffer_ops\": 16,"
+            "\"buffer_flags\": 24, \"buffer_private\": 32,"
+            "\"struct_page_size\": 64, \"page_offset_base\": \"0xffffff8000000000\","
+            "\"vmemmap_start\": \"0xfffffffe00000000\", \"layout_source\": \"btf\" }");
+        replace_all(&ghostlock_only, "\"ghostlock\": null",
+            "\"ghostlock\": {"
+            "\"anchor\": { \"image\": \"0x240b068\", \"bytes\": 4096, \"stride\": 32, \"scratch\": \"0x23b5000\" },"
+            "\"umh\": {"
+            "\"text_base_delta\": -2013265920, \"exec_work\": \"0xd3950\", \"work_func\": 24,"
+            "\"subprocess_info\": { \"work\": 0, \"complete\": 48, \"path\": 56, \"argv\": 64,"
+            "\"envp\": 72, \"wait\": 80, \"init\": 88, \"cleanup\": 96, \"data\": 104 },"
+            "\"completion\": { \"done\": 0, \"wait\": 8, \"task_list\": 16 },"
+            "\"slide\": null, \"carrier\": null, \"delivery\": null,"
+            "\"host\": { \"binder\": { \"symbol\": 36908480, \"restorable\": false,"
+            "\"original\": { \"func\": 13970200, \"envp\": 0, \"wait\": 0, \"init\": 0 } },"
+            "\"key_gc\": null, \"netstamp\": null, \"bio_dirty\": null } } }");
+        struct timer_profile kp3;
+        if (parse(ghostlock_only, &kp3) == 0) {
+            std::fputs("a KDP document with ghostlock.umh only must be refused\n",
+                       stderr);
             return 1;
         }
     }

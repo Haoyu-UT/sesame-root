@@ -193,11 +193,12 @@ object ProfileResolver {
 
     /**
      * The extractor validator's `timer_kdp_supported` mirror: on a KDP image
-     * the timer route runs only when the KDP-safe pipe + UMH facts are all
-     * present (`kernel.pipe`, `ghostlock.umh` with a host symbol, anchor
-     * scratch, `kernel.image_base`, the device physical load). Whether the
-     * timer block itself is complete and valid stays the unified verifier's
-     * decision.
+     * the timer route runs only when the KDP-safe facts are all present
+     * (`kernel.pipe`, the timer's own `umh` copy with a host symbol and its
+     * `scratch` page, `kernel.image_base`, the device physical load). The
+     * KDP endgame facts live in the `timer` block; nothing is read from
+     * `ghostlock`. Whether the timer block itself is complete and valid stays
+     * the unified verifier's decision.
      */
     fun kdpTimerSupported(document: Map<String, Any?>): Boolean {
         val kernel = document[KernelKey] as? Map<*, *> ?: return false
@@ -210,11 +211,10 @@ object ProfileResolver {
             ?: return false
         val load = unsigned(phys["load"])
         if (load == null || load == 0uL) return false
-        val ghostlock = document[GhostlockKey] as? Map<*, *> ?: return false
-        val anchor = ghostlock["anchor"] as? Map<*, *> ?: return false
-        val scratch = unsigned(anchor["scratch"])
+        val timer = document[TimerKey] as? Map<*, *> ?: return false
+        val scratch = unsigned(timer["scratch"])
         if (scratch == null || scratch == 0uL) return false
-        val umh = ghostlock["umh"] as? Map<*, *> ?: return false
+        val umh = timer["umh"] as? Map<*, *> ?: return false
         fun has(map: Map<*, *>, key: String) = map[key] != null
         val sub = umh["subprocess_info"] as? Map<*, *> ?: return false
         val comp = umh["completion"] as? Map<*, *> ?: return false

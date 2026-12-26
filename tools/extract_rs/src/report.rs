@@ -551,9 +551,12 @@ pub fn conf_document(
                 .map(|scratch| scratch.image),
         })
     };
+    /* The KDP-safe timer endgame needs the device's physical load, so its
+     * document states the pair even when the native engine is absent. */
+    let kdp_timer_document = facts_only && input.kdp == Some(true) && timer.is_some();
     let mut built = document::build(&document::DocumentInput {
         facts: input,
-        devices: if facts_only {
+        devices: if facts_only && !kdp_timer_document {
             None
         } else {
             match (device, input.phys) {
@@ -609,7 +612,8 @@ fn render_conf_mode_edit<F: FnOnce(&mut document::Node)>(
 ) -> String {
     let release = input.release;
     let device_label = device.unwrap_or("<device>");
-    let mut fact_sources = if facts_only {
+    let kdp_timer_document = facts_only && input.kdp == Some(true) && timer.is_some();
+    let mut fact_sources = if facts_only && !kdp_timer_document {
         Vec::new()
     } else {
         vec![

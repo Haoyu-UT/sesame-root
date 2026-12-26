@@ -99,6 +99,11 @@ class TimerDocumentTest {
             "vmemmap_start" to "0xfffffffe00000000",
             "layout_source" to "btf",
         )
+        /* The KDP-safe timer endgame facts belong to the timer block: its
+         * own umh copy (the same image-derived object as ghostlock.umh) and
+         * the scratch page. */
+        val ghostlock = checkNotNull(document["ghostlock"].asValueMap())
+        val umh = checkNotNull(ghostlock["umh"].asValueMap())
         document["timer"] = valueMapOf(
             "trigger" to "killable",
             "match_bits" to 21L,
@@ -111,6 +116,8 @@ class TimerDocumentTest {
             "node_offset" to 120L,
             "cred" to valueMapOf("request_size" to 176L, "alloc_size" to 192L),
             "trace" to valueMapOf("gfp" to valueMapOf("offset" to 24L, "size" to 8L)),
+            "umh" to umh.copyValue(),
+            "scratch" to "0x2779000",
         )
         return document
     }

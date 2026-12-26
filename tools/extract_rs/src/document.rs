@@ -185,7 +185,9 @@ pub struct DocumentInput<'a> {
     /// The selected route's geometry, used for the waiter-layout fallbacks.
     pub geometry: Geometry<'a>,
     /// A facts-only document: the native route is patched, so emit
-    /// `ghostlock = null` and `devices = null`. The kernel block is unchanged.
+    /// `ghostlock = null`. The kernel block is unchanged; `devices` is stated
+    /// only when the caller provides it (the KDP-safe timer endgame needs the
+    /// physical load, so its document carries the pair).
     pub facts_only: bool,
 }
 
@@ -196,22 +198,18 @@ pub fn build(input: &DocumentInput<'_>) -> Node {
         ("release", Node::Str(input.facts.release.to_string())),
         (
             "devices",
-            if input.facts_only {
-                Node::Null
-            } else {
-                match input.devices {
-                    Some((name, load, offset)) => obj(vec![(
-                        name,
-                        obj(vec![(
-                            "phys",
-                            obj(vec![
-                                ("load", hex_or_null(load)),
-                                ("offset", hex_or_null(offset)),
-                            ]),
-                        )]),
+            match input.devices {
+                Some((name, load, offset)) => obj(vec![(
+                    name,
+                    obj(vec![(
+                        "phys",
+                        obj(vec![
+                            ("load", hex_or_null(load)),
+                            ("offset", hex_or_null(offset)),
+                        ]),
                     )]),
-                    None => Node::Null,
-                }
+                )]),
+                None => Node::Null,
             },
         ),
         ("kernel", kernel(input)),
@@ -232,7 +230,9 @@ pub fn build(input: &DocumentInput<'_>) -> Node {
 /// The `umh` block: the kernel helper's pointer form, the object layouts and
 /// the static work-item hosts the KDP-safe stage hijacks. Offsets are image
 /// offsets in the image's own pointer form; the native adds the slide.
-fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
+/// Written into `ghostlock.umh` and, for the timer's KDP endgame, into
+/// `timer.umh` — one derivation, one copy per engine block.
+pub fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
     fn number(value: u64) -> Node {
         Node::Int(value as i64)
     }
