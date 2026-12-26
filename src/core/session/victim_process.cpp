@@ -9,6 +9,7 @@
 #include "attack/ops.hpp"
 #include "guard/guard_driver.h"
 #include "kernel/constants.hpp"
+#include "vrko/vrko_tag.h"
 #include "support/native_resource.hpp"
 
 #include <array>
@@ -154,6 +155,13 @@ namespace ghostlock::session::victim {
     }
 
     static void child_main(VictimContext &p) {
+        /* W2b (vr.ko clear) and W3 (seccomp clear) each zero this task's
+         * thread_info.flags word, which on arm64 also clears TIF_TAGGED_ADDR
+         * (bit 26).  With Scudo-tagged heap pointers every later syscall
+         * carrying a heap pointer fails access_ok() with EFAULT; save the
+         * tagged-address ABI before those writes and re-apply it on every
+         * command (idempotent; bit 26 only). */
+        const long tagged_addr = vrko_tagged_addr_save();
         p.task_read.reset();
         p.cmd_write.reset();
         p.uid_read.reset();
@@ -180,6 +188,7 @@ namespace ghostlock::session::victim {
         if (!my_task) _exit(1);
         char cmd;
         while (read(p.cmd_read.get(), &cmd, 1) == 1) {
+            vrko_tagged_addr_restore(tagged_addr);
             if (cmd == 'C') {
                 uint32_t uid = getuid();
                 write(p.uid_write.get(), &uid, sizeof(uid));

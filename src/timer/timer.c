@@ -6650,6 +6650,13 @@ static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
     struct child_hello hello;
     int exec_cpu = start_cpu;
     volatile unsigned *wake = NULL;
+    /* The parent's vr.ko clear zeroes this task's thread_info.flags word,
+     * which on arm64 also clears TIF_TAGGED_ADDR (bit 26).  This process's
+     * heap carries Scudo-tagged pointers on a tagged-address/MTE device, so
+     * every later syscall with a heap buffer fails access_ok() with EFAULT
+     * unless the ABI is restored after the release (measured: guard child
+     * reading /sys/kernel/btf/vmlinux).  Save it while it is still set. */
+    const long tagged_addr = vrko_tagged_addr_save();
 
     /* The leak child was pinned to the victim CPU for the exec's cred
      * allocation; with the spin wake it is re-pinned off the trigger's CPUs
@@ -6702,6 +6709,10 @@ static int wait_child_main(const char *mode, int wake_fd, int start_cpu)
     }
     else if (read(3, &ch, 1) != 1)
         _exit(131);
+    /* The parent's vr.ko clear has landed by now; re-enable the tagged-address
+     * ABI before any buffer-bearing syscall.  Only bit 26 is set: tag A and
+     * the syscall-tracepoint bit stay clear. */
+    vrko_tagged_addr_restore(tagged_addr);
     /*
      * The fake path verifies the parent's
      * uid repair before it commits to the worker.  The repair is an

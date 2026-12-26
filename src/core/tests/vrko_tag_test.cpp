@@ -10,6 +10,7 @@
 #include "../vrko/vrko_tag.h"
 
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 
@@ -169,6 +170,21 @@ int32_t main(void) {
     /* Guards. */
     assert(vrko_clear(nullptr, record_write, &log) == VRKO_CLEAR_FLAGS_FAILED);
     assert(vrko_clear(&t, nullptr, &log) == VRKO_CLEAR_FLAGS_FAILED);
+
+    /* --- tagged-address ABI guard ----------------------------------------- */
+    /* The flags-word zero also clears TIF_TAGGED_ADDR; the task saves its
+     * tagged-address control before the write and restores it after.  On an
+     * x86 host the arm64 prctls are unsupported: save reports 0 (disabled),
+     * restore is a no-op, and neither leaks errno.  The enabled path is gated
+     * in QEMU by the tagprobe record (external/port/vivo-vr-tagged-addr-2026-12-26). */
+    errno = 0;
+    long tagged = vrko_tagged_addr_save();
+    assert(tagged >= 0);
+    assert(errno == 0);
+    vrko_tagged_addr_restore(tagged);
+    assert(errno == 0);
+    vrko_tagged_addr_restore(0);
+    vrko_tagged_addr_restore(-1);
 
     std::puts("vrko_tag_test: ok");
     return 0;

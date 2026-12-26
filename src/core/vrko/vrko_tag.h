@@ -102,6 +102,19 @@ int vrko_clear(const struct vrko_targets *t,
                int (*write_zero)(void *ctx, unsigned long long addr, const char *what),
                void *ctx);
 
+/* The 8-byte zero also clears TIF_TAGGED_ADDR (thread_info.flags bit 26 on
+ * arm64). A process whose allocator hands out top-byte-tagged heap pointers
+ * (bionic Scudo with the tagged-address ABI / MTE) then fails access_ok() on
+ * every heap pointer carried into a syscall (read/fstat buffers, paths) with
+ * EFAULT, while stack and literal pointers keep working. The cleared task must
+ * save its tagged-address control before the write lands and restore it with
+ * prctl afterwards, before its next buffer-bearing syscall: the restore sets
+ * only bit 26, leaving tag A and the syscall-tracepoint bit clear. Both
+ * return/preserve errno; save returns 0 when the ABI was not enabled (or the
+ * kernel lacks it), in which case restore is a no-op. */
+long vrko_tagged_addr_save(void);
+void vrko_tagged_addr_restore(long saved);
+
 #ifdef __cplusplus
 }
 #endif

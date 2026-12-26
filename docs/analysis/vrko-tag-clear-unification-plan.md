@@ -296,3 +296,23 @@ Landed as designed, with one plumbing addition the plan did not name.
   passes four arguments to the three-argument `Pipeline::run`. Proven pre-existing in a clean HEAD
   worktree. The module was added to that target's sources so the harness links once its call site is
   updated; fixing the harness is its own change.
+
+## Addendum (2026-12-26): tagged-address ABI restore after the flags-word zero
+
+The 8-byte zero at `task+0x0` (W2b `vrko_clear`, and GhostLock W3's seccomp clear) also clears
+arm64 `thread_info.flags` bit 26, `TIF_TAGGED_ADDR`. `access_ok()` untags user pointers only when
+that bit is set, and bionic/Scudo hands the native tool heap pointers with a non-zero top byte
+(`0xb400007f…`), so the cleared child fails every syscall whose buffer is a heap pointer with
+`EFAULT` — the timer guard child's `read(/sys/kernel/btf/vmlinux)` into a `malloc`'d buffer hit it
+first (issue #60 rc6), and the earlier GhostLock `execl()` heap-path EFAULT was the same effect.
+
+Fix: `vrko_tagged_addr_save()` / `vrko_tagged_addr_restore(saved)` in `vrko_tag.{c,h}`
+(errno-preserving `PR_GET/SET_TAGGED_ADDR_CTRL`; no-op when the ABI was not enabled). The timer's
+`wait_child_main` saves before the hello/spin and restores immediately after the release handle;
+the GhostLock victim child saves at `child_main` entry and restores on every command before
+dispatch. The restore issues `PR_SET_TAGGED_ADDR_CTRL` with the saved mask, setting bit 26 only —
+tag A and `TIF_SYSCALL_TRACEPOINT` stay zero, and tag B stays untouched.
+
+Evidence: `external/port/vivo-vr-tagged-addr-2026-12-26/` — mechanism probe (`tagprobe/`), QEMU
+exact V2648 Image + armed `hooks_defend` + `vklp`/`vr.ko` before (device EFAULT line reproduced)
+and after (`CHAIN-VERDICT ok`), hooks_defend-only control unchanged. Device gate open.
