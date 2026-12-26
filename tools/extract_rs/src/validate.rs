@@ -1580,7 +1580,7 @@ pub fn timer_fake_supported(document: &Node) -> bool {
         return false;
     };
     if member(kernel, "kdp") == Some(&Node::Bool(true)) {
-        return timer_kdp_supported(document);
+        return timer_kdp_supported(document) && timer_block_supported(document);
     }
     if unsigned(member(kernel, "image_base")).is_none() {
         return false;
@@ -1634,6 +1634,14 @@ pub fn timer_fake_supported(document: &Node) -> bool {
             return false;
         }
     }
+    timer_block_supported(document)
+}
+
+/// A usable `timer` block: the sites and sizes the 98260 tool reads. Shared by
+/// the credential endgame rule and the KDP-safe (pipe + UMH) rule, so a KDP
+/// image that derived the endgame facts but not the timer block does not
+/// advertise a timer route.
+fn timer_block_supported(document: &Node) -> bool {
     let Some(timer) = object_member(document, "timer") else {
         return false;
     };
@@ -2261,5 +2269,151 @@ mod tests {
         }
         // The fixture's kernel facts are complete enough for the fake group.
         assert!(timer_fake_supported(&document));
+    }
+
+    fn kdp_timer_document(timer: Option<Node>) -> Node {
+        let pipe = Node::Obj(vec![
+            ("anon_pipe_buf_ops".to_string(), Node::Str("0x1168c10".into())),
+            ("info_size".to_string(), Node::Int(184)),
+            ("info_alloc".to_string(), Node::Int(192)),
+            ("bufs".to_string(), Node::Int(168)),
+            ("head".to_string(), Node::Int(96)),
+            ("tail".to_string(), Node::Int(100)),
+            ("buffer_size".to_string(), Node::Int(40)),
+            ("ring_bytes".to_string(), Node::Int(640)),
+            ("buffer_page".to_string(), Node::Int(0)),
+            ("buffer_offset".to_string(), Node::Int(8)),
+            ("buffer_len".to_string(), Node::Int(12)),
+            ("buffer_ops".to_string(), Node::Int(16)),
+            ("buffer_flags".to_string(), Node::Int(24)),
+            ("buffer_private".to_string(), Node::Int(32)),
+            ("struct_page_size".to_string(), Node::Int(64)),
+            ("page_offset_base".to_string(), Node::Str("0xffffff8000000000".into())),
+            ("vmemmap_start".to_string(), Node::Str("0xfffffffe00000000".into())),
+            ("layout_source".to_string(), Node::Str("btf".into())),
+        ]);
+        let umh = Node::Obj(vec![
+            ("text_base_delta".to_string(), Node::Int(0)),
+            ("exec_work".to_string(), Node::Int(1)),
+            ("work_func".to_string(), Node::Int(24)),
+            (
+                "subprocess_info".to_string(),
+                Node::Obj(
+                    ["complete", "path", "argv", "envp", "wait", "init", "cleanup"]
+                        .iter()
+                        .map(|key| (key.to_string(), Node::Int(8)))
+                        .collect(),
+                ),
+            ),
+            (
+                "completion".to_string(),
+                Node::Obj(vec![
+                    ("done".to_string(), Node::Int(0)),
+                    ("wait".to_string(), Node::Int(8)),
+                    ("task_list".to_string(), Node::Int(16)),
+                ]),
+            ),
+            (
+                "host".to_string(),
+                Node::Obj(vec![(
+                    "binder".to_string(),
+                    Node::Obj(vec![("symbol".to_string(), Node::Int(1))]),
+                )]),
+            ),
+        ]);
+        Node::Obj(vec![
+            (
+                "devices".to_string(),
+                Node::Obj(vec![(
+                    "gts10u".to_string(),
+                    Node::Obj(vec![(
+                        "phys".to_string(),
+                        Node::Obj(vec![("load".to_string(), Node::Str("0x40000000".into()))]),
+                    )]),
+                )]),
+            ),
+            (
+                "kernel".to_string(),
+                Node::Obj(vec![
+                    ("kdp".to_string(), Node::Bool(true)),
+                    ("image_base".to_string(), Node::Str("0xffffffc008000000".into())),
+                    ("pipe".to_string(), pipe),
+                ]),
+            ),
+            (
+                "ghostlock".to_string(),
+                Node::Obj(vec![
+                    (
+                        "anchor".to_string(),
+                        Node::Obj(vec![("scratch".to_string(), Node::Int(0x23b5000))]),
+                    ),
+                    ("umh".to_string(), umh),
+                ]),
+            ),
+            ("timer".to_string(), timer.unwrap_or(Node::Null)),
+        ])
+    }
+
+    fn timer_block_node() -> Node {
+        Node::Obj(vec![
+            ("trigger".to_string(), Node::Str("killable".into())),
+            ("match_bits".to_string(), Node::Int(21)),
+            (
+                "sites".to_string(),
+                Node::Obj(vec![
+                    (
+                        "timer".to_string(),
+                        Node::Obj(vec![(
+                            "offset".to_string(),
+                            Node::Str("0x1931e0".into()),
+                        )]),
+                    ),
+                    (
+                        "task_alloc".to_string(),
+                        Node::Obj(vec![(
+                            "low_bits".to_string(),
+                            Node::Str("0xac0bc".into()),
+                        )]),
+                    ),
+                ]),
+            ),
+            ("object_size".to_string(), Node::Int(264)),
+            ("task_alloc_size".to_string(), Node::Int(4800)),
+            ("node_offset".to_string(), Node::Int(120)),
+            (
+                "cred".to_string(),
+                Node::Obj(vec![
+                    ("request_size".to_string(), Node::Int(176)),
+                    ("alloc_size".to_string(), Node::Int(192)),
+                ]),
+            ),
+            (
+                "trace".to_string(),
+                Node::Obj(vec![(
+                    "gfp".to_string(),
+                    Node::Obj(vec![
+                        ("offset".to_string(), Node::Int(24)),
+                        ("size".to_string(), Node::Int(8)),
+                    ]),
+                )]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn kdp_timer_support_needs_the_timer_block() {
+        assert!(timer_kdp_supported(&kdp_timer_document(None)));
+        assert!(!timer_fake_supported(&kdp_timer_document(None)));
+        let with_timer = kdp_timer_document(Some(timer_block_node()));
+        assert!(timer_fake_supported(&with_timer));
+        let mut no_pipe = with_timer.clone();
+        if let Node::Obj(entries) = &mut no_pipe {
+            if let Some((_, Node::Obj(kernel))) = entries.iter_mut().find(|(key, _)| key == "kernel")
+            {
+                kernel.retain(|(key, _)| key != "pipe");
+            }
+        }
+        assert!(!timer_kdp_supported(&no_pipe));
+        assert!(!timer_fake_supported(&no_pipe));
     }
 }

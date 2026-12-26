@@ -87,9 +87,14 @@ object ProfileResolver {
         val ghostlock = document[GhostlockKey] as? Map<*, *>
         val kernel = document[KernelKey] as? Map<*, *>
         val kdp = kernel?.get("kdp") == true
-        /* KDP treats the timer block as null: no timer-only pipeline, and the
-         * timer never participates in a KDP image's ladder. */
-        val timer = if (kdp) null else document[TimerKey] as? Map<*, *>
+        /* On KDP the timer block is effective only when the KDP-safe pipe +
+         * UMH facts are complete (plain KDP has no credential endgame); the
+         * mirror of the extractor's timer_kdp_supported. */
+        val timer = if (kdp) {
+            if (kdpTimerSupported(document)) document[TimerKey] as? Map<*, *> else null
+        } else {
+            document[TimerKey] as? Map<*, *>
+        }
         if (ghostlock == null) return if (timer != null) listOf("timer") else emptyList()
         if (ghostlock["module"] is Map<*, *>) return listOf("module")
         /* On a KDP image the full chain is the KDP-safe UMH stage: it runs the
@@ -184,6 +189,45 @@ object ProfileResolver {
             "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
             "fops_write",
         ).all { has(carrier, it) }
+    }
+
+    /**
+     * The extractor validator's `timer_kdp_supported` mirror: on a KDP image
+     * the timer route runs only when the KDP-safe pipe + UMH facts are all
+     * present (`kernel.pipe`, `ghostlock.umh` with a host symbol, anchor
+     * scratch, `kernel.image_base`, the device physical load). Whether the
+     * timer block itself is complete and valid stays the unified verifier's
+     * decision.
+     */
+    fun kdpTimerSupported(document: Map<String, Any?>): Boolean {
+        val kernel = document[KernelKey] as? Map<*, *> ?: return false
+        if (kernel["kdp"] != true) return false
+        if (unsigned(kernel["image_base"]) == null) return false
+        if (!pipeFactsComplete(document)) return false
+        val devices = document["devices"] as? Map<*, *> ?: return false
+        val phys = devices.values
+            .firstNotNullOfOrNull { (it as? Map<*, *>)?.get("phys") as? Map<*, *> }
+            ?: return false
+        val load = unsigned(phys["load"])
+        if (load == null || load == 0uL) return false
+        val ghostlock = document[GhostlockKey] as? Map<*, *> ?: return false
+        val anchor = ghostlock["anchor"] as? Map<*, *> ?: return false
+        val scratch = unsigned(anchor["scratch"])
+        if (scratch == null || scratch == 0uL) return false
+        val umh = ghostlock["umh"] as? Map<*, *> ?: return false
+        fun has(map: Map<*, *>, key: String) = map[key] != null
+        val sub = umh["subprocess_info"] as? Map<*, *> ?: return false
+        val comp = umh["completion"] as? Map<*, *> ?: return false
+        val core = listOf("text_base_delta", "exec_work", "work_func").all { has(umh, it) } &&
+            listOf("complete", "path", "argv", "envp", "wait", "init", "cleanup")
+                .all { has(sub, it) } &&
+            listOf("done", "wait", "task_list").all { has(comp, it) }
+        if (!core) return false
+        val hosts = umh["host"] as? Map<*, *> ?: return false
+        return listOf("binder", "key_gc").any { name ->
+            val symbol = unsigned((hosts[name] as? Map<*, *>)?.get("symbol"))
+            symbol != null && symbol != 0uL
+        }
     }
 
     /**

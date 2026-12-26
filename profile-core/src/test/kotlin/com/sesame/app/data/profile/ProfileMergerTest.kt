@@ -117,24 +117,60 @@ class ProfileMergerTest {
         assertEquals(21L, ((resolved["timer"] as ValueMap)["match_bits"] as Number).toLong())
     }
 
+    private fun timerBlock(): ValueMap = valueMapOf(
+        "trigger" to "killable",
+        "match_bits" to 21L,
+        "sites" to valueMapOf(
+            "timer" to valueMapOf("offset" to "0x191af8"),
+            "task_alloc" to valueMapOf("low_bits" to "0xab680"),
+        ),
+        "object_size" to 264L,
+        "task_alloc_size" to 4800L,
+        "node_offset" to 120L,
+        "cred" to valueMapOf("request_size" to 176L, "alloc_size" to 192L),
+        "trace" to valueMapOf("gfp" to valueMapOf("offset" to 24L, "size" to 8L)),
+    )
+
+    private fun pipeBlock(): ValueMap = valueMapOf(
+        "anon_pipe_buf_ops" to "0x1168c10",
+        "info_size" to 184L, "info_alloc" to 192L, "bufs" to 168L,
+        "head" to 96L, "tail" to 100L, "buffer_size" to 40L,
+        "ring_bytes" to 640L, "buffer_page" to 0L, "buffer_offset" to 8L,
+        "buffer_len" to 12L, "buffer_ops" to 16L, "buffer_flags" to 24L,
+        "buffer_private" to 32L, "struct_page_size" to 64L,
+        "page_offset_base" to "0xffffff8000000000",
+        "vmemmap_start" to "0xfffffffe00000000",
+        "layout_source" to "btf",
+    )
+
+    private fun umhBlock(): ValueMap = valueMapOf(
+        "text_base_delta" to 0L, "exec_work" to 1L, "work_func" to 24L,
+        "subprocess_info" to valueMapOf(
+            "complete" to 48L, "path" to 56L, "argv" to 64L, "envp" to 72L,
+            "wait" to 80L, "init" to 88L, "cleanup" to 96L,
+        ),
+        "completion" to valueMapOf("done" to 0L, "wait" to 8L, "task_list" to 16L),
+        "host" to valueMapOf("binder" to valueMapOf("symbol" to 36908480L)),
+    )
+
+    private fun kdpSafeFacts(document: ValueMap): ValueMap = document.apply {
+        val kernel = this["kernel"] as ValueMap
+        kernel["kdp"] = true
+        kernel["image_base"] = "0xffffffc008000000"
+        kernel["pipe"] = pipeBlock()
+        (this["ghostlock"] as ValueMap)["umh"] = umhBlock()
+        this["devices"] = valueMapOf(
+            "gts10u" to valueMapOf(
+                "phys" to valueMapOf("load" to "0x40000000", "offset" to "0x40000000"),
+            ),
+        )
+    }
+
     @Test
     fun `a KDP document resolves with the timer block nulled`() {
-        val timerBlock = valueMapOf(
-            "trigger" to "killable",
-            "match_bits" to 21L,
-            "sites" to valueMapOf(
-                "timer" to valueMapOf("offset" to "0x191af8"),
-                "task_alloc" to valueMapOf("low_bits" to "0xab680"),
-            ),
-            "object_size" to 264L,
-            "task_alloc_size" to 4800L,
-            "node_offset" to 120L,
-            "cred" to valueMapOf("request_size" to 176L, "alloc_size" to 192L),
-            "trace" to valueMapOf("gfp" to valueMapOf("offset" to 24L, "size" to 8L)),
-        )
         val kdp = document(device).apply {
             (this["kernel"] as ValueMap)["kdp"] = true
-            put("timer", timerBlock)
+            put("timer", timerBlock())
         }
         val resolved = ProfileMerger.resolveMerged(
             deviceRelease = device,
@@ -147,7 +183,7 @@ class ProfileMergerTest {
         val timerOnly = document(device).apply {
             (this["kernel"] as ValueMap)["kdp"] = true
             put("ghostlock", null)
-            put("timer", timerBlock)
+            put("timer", timerBlock())
         }
         assertThrows(IllegalArgumentException::class.java) {
             ProfileMerger.resolveMerged(
@@ -158,6 +194,21 @@ class ProfileMergerTest {
                 routePresets = emptyMap(),
             )
         }
+    }
+
+    @Test
+    fun `a KDP document with the safe pipe and UMH facts keeps the timer block`() {
+        val kdp = kdpSafeFacts(document(device)).apply { put("timer", timerBlock()) }
+        assertTrue(ProfileResolver.kdpTimerSupported(kdp))
+        val resolved = ProfileMerger.resolveMerged(
+            deviceRelease = device,
+            builtin = kdp,
+            imported = null,
+            tuningExecution = null,
+            routePresets = emptyMap(),
+        )
+        assertEquals(21L, ((resolved["timer"] as ValueMap)["match_bits"] as Number).toLong())
+        assertTrue(ProfileResolver.kdpTimerSupported(resolved))
     }
 
     @Test

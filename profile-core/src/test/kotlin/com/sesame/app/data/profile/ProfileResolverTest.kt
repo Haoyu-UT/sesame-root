@@ -458,6 +458,7 @@ class ProfileResolverTest {
             (this["kernel"] as ValueMap)["kdp"] = true
         }
         assertTrue(ProfileResolver.kdpEnabled(kdp))
+        assertFalse(ProfileResolver.kdpTimerSupported(kdp))
         assertFalse(Timer98260.fakeSupported(kdp))
         /* A malformed timer block is ignored (treated as null) on KDP. */
         val junkTimer = document().apply {
@@ -474,6 +475,56 @@ class ProfileResolverTest {
         }
         assertEquals(emptyList<String>(), ProfileResolver.pipelineOrder(timerOnlyKdp))
         assertTrue(errorsOf(timerOnlyKdp).any { it.toString().contains("selects no engine") })
+    }
+
+    private fun pipeBlock(): ValueMap = valueMapOf(
+        "anon_pipe_buf_ops" to "0x1168c10",
+        "info_size" to 184L, "info_alloc" to 192L, "bufs" to 168L,
+        "head" to 96L, "tail" to 100L, "buffer_size" to 40L,
+        "ring_bytes" to 640L, "buffer_page" to 0L, "buffer_offset" to 8L,
+        "buffer_len" to 12L, "buffer_ops" to 16L, "buffer_flags" to 24L,
+        "buffer_private" to 32L, "struct_page_size" to 64L,
+        "page_offset_base" to "0xffffff8000000000",
+        "vmemmap_start" to "0xfffffffe00000000",
+        "layout_source" to "btf",
+    )
+
+    @Test
+    fun `a KDP document with the safe pipe and UMH facts offers the timer`() {
+        val safe = document().apply {
+            val kernel = this["kernel"] as ValueMap
+            kernel["kdp"] = true
+            kernel["dirtyfrag"] = "infeasible"
+            kernel["pipe"] = pipeBlock()
+            val umh = umhBlock(withDelivery = true).apply {
+                put(
+                    "host",
+                    valueMapOf("binder" to valueMapOf("symbol" to 36908480L)),
+                )
+            }
+            (this["ghostlock"] as ValueMap)["umh"] = umh
+        }
+        assertTrue(ProfileResolver.kdpTimerSupported(safe))
+        assertEquals(emptyList<String>(), errorsOf(safe).map { it.toString() })
+        assertEquals(listOf("ghostlock"), ProfileResolver.pipelineOrder(safe))
+        assertTrue(Timer98260.fakeSupported(safe))
+        /* Any missing KDP-safe fact withholds the timer route. */
+        val noScratch = document().apply {
+            val kernel = this["kernel"] as ValueMap
+            kernel["kdp"] = true
+            kernel["pipe"] = pipeBlock()
+            (this["ghostlock"] as ValueMap)["umh"] =
+                umhBlock(withDelivery = true).apply {
+                    put(
+                        "host",
+                        valueMapOf("binder" to valueMapOf("symbol" to 36908480L)),
+                    )
+                }
+            val anchor = (this["ghostlock"] as ValueMap)["anchor"] as ValueMap
+            anchor["scratch"] = null
+        }
+        assertFalse(ProfileResolver.kdpTimerSupported(noScratch))
+        assertFalse(Timer98260.fakeSupported(noScratch))
     }
 
     @Test

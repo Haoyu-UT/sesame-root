@@ -37,10 +37,11 @@ object ProfileMerger {
         merged["release"] = deviceRelease
         fillExecutionDefaults(merged, tuningExecution, routePresets)
         require(merged["release"] == deviceRelease) { "profile release mismatch" }
-        /* KDP has no timer endgame: the block is treated as null in the
-         * resolved document so validation, the route picker, the timer render
-         * and every export see one effective shape. */
-        if (ProfileResolver.kdpEnabled(merged)) {
+        /* KDP has no timer route unless the KDP-safe pipe + UMH facts are
+         * complete; otherwise the block is treated as null in the resolved
+         * document so validation, the route picker, the timer render and every
+         * export see one effective shape. */
+        if (ProfileResolver.kdpEnabled(merged) && !ProfileResolver.kdpTimerSupported(merged)) {
             merged[ProfileResolver.TimerKey] = null
         }
         val ghostlock = merged[ProfileResolver.GhostlockKey].asValueMap()
