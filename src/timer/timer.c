@@ -1055,6 +1055,17 @@ static unsigned long long u64(const unsigned char *b, size_t o)
     return v;
 }
 
+/* tracefs ownership for the whole tool: the timer's events and the KDP pipe
+ * carrier share this scope by reference count, and the atexit hook restores
+ * the ring/tracing state on every normal return (a parked process keeps its
+ * events, as before; _exit paths in children never run the hook). */
+static struct trace_slide_scope g_trace_scope;
+
+static void trace_scope_teardown(void)
+{
+    (void) trace_slide_scope_end(&g_trace_scope);
+}
+
 static void enable_events(void)
 {
     /* The write result was ignored before: a rejected enable line (the
@@ -1065,14 +1076,14 @@ static void enable_events(void)
     static const struct
     {
         const char *name;
-        const char *write;
+        enum trace_slide_kmem_event ev;
     } evs[] = {
-        {"kmem_cache_alloc", "enable_event:kmem:kmem_cache_alloc\n"},
-        {"mm_page_free", "enable_event:kmem:mm_page_free\n"},
-        {"mm_page_alloc", "enable_event:kmem:mm_page_alloc\n"},
+        {"kmem_cache_alloc", TRACE_KMEM_CACHE_ALLOC},
+        {"mm_page_free", TRACE_KMEM_MM_PAGE_FREE},
+        {"mm_page_alloc", TRACE_KMEM_MM_PAGE_ALLOC},
     };
     for (unsigned i = 0; i < sizeof(evs) / sizeof(evs[0]); i++)
-        if (trace_slide_enable_event(evs[i].write) != 0)
+        if (trace_slide_scope_enable(&g_trace_scope, evs[i].ev) != 0)
             logf("[trace] enable_event %s write failed errno=%d\n",
                  evs[i].name, errno);
 }
@@ -1137,7 +1148,7 @@ static void trace_buffer_prepare(void)
             snprintf(want, sizeof want, "%d", v);
     }
 
-    kb = trace_slide_prepare_buffer(atoi(want), &write_rc);
+    kb = trace_slide_scope_buffer(&g_trace_scope, atoi(want), &write_rc);
     if (kb >= 1024)
     {
         logf("[trace] buffer_size_kb=%lu%s\n", kb,
@@ -6147,12 +6158,15 @@ static int kdp_main(struct timer_profile *profile, unsigned char *raw)
      * can deny the shell read of the tracefs event `id` files; the page
      * event id discovered by pairing is the same type the trace records
      * carry. */
+    prw->trace_scope = &g_trace_scope;
     if (pipe_rw_prepare_hinted(prw, &f, g_t_page_alloc, 0, err,
                                sizeof err) != 0)
     {
+        pipe_rw_trace_off(prw);
         logf("[-] kdp: pipe prepare failed: %s\n", err);
         return 1;
     }
+    pipe_rw_trace_off(prw);
     g_kdp.facts = f;
     g_kdp.active = 1;
     logf("[+] kdp: pipe_info=%#llx ring=%#llx marker=%#llx cands=%d "
@@ -7441,6 +7455,8 @@ int main(int argc, char **argv)
         return 4;
     }
     logf("[+] pid=%d cpu=%d (victim)\n", getpid(), g_cpus.victim);
+    trace_slide_scope_begin(&g_trace_scope);
+    (void) atexit(trace_scope_teardown);
     trace_buffer_prepare();
     enable_events();
     kick_rss();

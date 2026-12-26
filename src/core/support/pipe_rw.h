@@ -17,6 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "support/trace_slide.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -74,6 +76,14 @@ struct pipe_rw {
     int event_kmalloc;
     int event_page_alloc;
     int ready;
+    /* tracefs ownership: a caller that already runs its own tracefs scope
+     * (the timer) sets trace_scope before pipe_rw_prepare_hinted; otherwise
+     * trace_prepare begins own_scope and pipe_rw_trace_off ends it. */
+    struct trace_slide_scope own_scope;
+    struct trace_slide_scope *trace_scope;
+    int trace_own_active;
+    int trace_kmalloc_on;
+    int trace_page_alloc_on;
 };
 
 /* Create the pipe + marker page and trace-locate the pipe objects and the
@@ -137,7 +147,10 @@ int pipe_rw_probe(const struct pipe_rw *p);
  * pipe is an ordinary pipe again. */
 int pipe_rw_restore(struct pipe_rw *p);
 
-/* Best-effort: turn the trace events this module enabled back off. */
+/* Best-effort: release the trace events this module enabled (the last owner
+ * removes the trigger with "!enable_event:kmem:<event>"). When the module owns
+ * its scope (no caller-provided trace_scope), it also restores the ring size,
+ * tracing_on and clears the trace ring. */
 void pipe_rw_trace_off(struct pipe_rw *p);
 
 #ifdef __cplusplus

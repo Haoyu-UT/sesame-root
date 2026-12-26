@@ -54,6 +54,15 @@ int main()
         check(trace_slide_parse_kb("1 (expanded: 1408)", &v) != 0,
               "parse_kb unexpanded text rejected");
         check(trace_slide_parse_kb("X", &v) != 0, "parse_kb heterogeneous rejected");
+        check(trace_slide_parse_buffer_prior("2048\n", &v) == 0 && v == 2048,
+              "buffer_prior bare integer");
+        check(trace_slide_parse_buffer_prior("7 (expanded: 1408)\n", &v) == 0 &&
+              v == 7,
+              "buffer_prior cold unexpanded takes current size");
+        check(trace_slide_parse_buffer_prior("X\n", &v) != 0,
+              "buffer_prior heterogeneous rejected");
+        check(trace_slide_parse_buffer_prior("", &v) != 0,
+              "buffer_prior empty rejected");
     }
 
     /* --- compute: the F956B shape ---------------------------------------- */

@@ -26,20 +26,74 @@ extern "C" {
  * non-negative write), -1 with errno preserved otherwise. */
 int trace_slide_write_file(const char *path, const char *text);
 
-/* Enable/disable an event through the kmem rss_stat trigger file, the only
- * path that works from the shell domain (the per-event enable files are
- * root:readtracefs). `event_write` is the full trigger line. Returns 0/-1. */
-int trace_slide_enable_event(const char *event_write);
-int trace_slide_disable_event(const char *event_write);
+/* The kmem events this code arms through events/kmem/rss_stat/trigger. */
+enum trace_slide_kmem_event {
+    TRACE_KMEM_CACHE_ALLOC = 0,
+    TRACE_KMEM_KMALLOC,
+    TRACE_KMEM_MM_PAGE_ALLOC,
+    TRACE_KMEM_MM_PAGE_FREE,
+    TRACE_KMEM_EVENT_COUNT
+};
+
+/*
+ * Stage-scoped tracefs state.
+ * One scope owns the events it arms (reference-counted per event so two
+ * in-process users can share one trigger), the ring expansion and the prior
+ * tracing_on/buffer_size_kb values, and restores all of it in scope_end.
+ *
+ * Event enable/removal goes through the rss_stat trigger file, the only path
+ * that works from the shell domain:
+ *   enable : "enable_event:kmem:<event>"   (an already-present trigger is
+ *            EEXIST -> success; the scope claims it and removes it at end)
+ *   remove : "!enable_event:kmem:<event>"  (disable_event is NOT removal: the
+ *            kernel parses it as a second ETT_EVENT_ENABLE trigger and
+ *            rejects it EEXIST)
+ */
+struct trace_slide_scope {
+    int saved_tracing_on;                            /* -1 when unreadable */
+    int saved_buffer_kb;                             /* -1 when unreadable */
+    int buffer_owned;                                /* scope_buffer resized */
+    int buffer_applied_kb;                           /* last size requested */
+    unsigned char event_refs[TRACE_KMEM_EVENT_COUNT]; /* per-event owners */
+    int active;
+};
+
+/* Record the prior tracing_on / buffer_size_kb state. */
+void trace_slide_scope_begin(struct trace_slide_scope *s);
+
+/* Size the per-CPU ring buffers to at least want_kb (never shrinks a larger
+ * prior; a no-op once the scope already applied at least want_kb). Returns the
+ * parsed readback in kB (0 when unreadable) and stores the write result in
+ * *write_rc when non-NULL. */
+unsigned long trace_slide_scope_buffer(struct trace_slide_scope *s, int want_kb,
+                                       int *write_rc);
+
+/* Arm `ev` through the rss_stat trigger file. 0 on success (including EEXIST:
+ * the same trigger is already present and is claimed by this scope); -1 with
+ * errno otherwise. The first owner writes the trigger; nested enables only
+ * increment the reference count. */
+int trace_slide_scope_enable(struct trace_slide_scope *s,
+                             enum trace_slide_kmem_event ev);
+
+/* Drop one owner of `ev`; the last owner removes the trigger with
+ * "!enable_event:kmem:<event>". Best effort. */
+void trace_slide_scope_release(struct trace_slide_scope *s,
+                               enum trace_slide_kmem_event ev);
+
+/* Best-effort teardown, idempotent: tracing_on=0, remove every still-owned
+ * trigger with "!enable_event:kmem:<event>", restore buffer_size_kb when this
+ * scope resized it, clear the trace ring, restore the saved tracing_on.
+ * Returns 0 when every step succeeded, -1 with errno of the first failure. */
+int trace_slide_scope_end(struct trace_slide_scope *s);
 
 /* Strict parser for the buffer_size_kb readback: a single decimal integer
  * with optional surrounding whitespace. Returns 0 and fills *out on success. */
 int trace_slide_parse_kb(const char *s, unsigned long *out);
 
-/* Size the per-CPU ring buffers: write buffer_size_kb and read it back.
- * Returns the parsed readback in kB (0 when unreadable) and stores the write
- * result in *write_rc when non-NULL. */
-unsigned long trace_slide_prepare_buffer(int kb, int *write_rc);
+/* Lenient parser for the pre-existing buffer_size_kb readback: `N` or the
+ * cold-boot `N (expanded: M)` form both yield N (the current per-CPU size);
+ * "X" (heterogeneous) and other text are rejected. Returns 0/-1. */
+int trace_slide_parse_buffer_prior(const char *s, unsigned long *out);
 
 /* Reset the trace buffers through the only path that performs a reset (an
  * O_TRUNC open of the trace file; writes to it are a no-op stub). */

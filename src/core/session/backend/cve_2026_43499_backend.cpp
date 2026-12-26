@@ -3013,13 +3013,21 @@ namespace ghostlock::session::backend {
             const uintptr_t static_site =
                     link_base + static_cast<uintptr_t>(leak->offset);
 
+            struct trace_slide_scope ts;
+            trace_slide_scope_begin(&ts);
+            auto tracefs_restore = support::make_scope_exit([&ts]() noexcept {
+                if (trace_slide_scope_end(&ts) != 0) {
+                    pr_warning("trace slide: tracefs restore failed errno=%d\n",
+                               errno);
+                }
+            });
             if (trace_slide_tracing_on(0) != 0) {
                 pr_warning("trace slide: tracing_on=0 failed errno=%d\n", errno);
                 return StageResult::Failed;
             }
             int buffer_rc = 0;
-            const unsigned long kb =
-                    trace_slide_prepare_buffer(TRACE_SLIDE_DEFAULT_KB, &buffer_rc);
+            const unsigned long kb = trace_slide_scope_buffer(
+                    &ts, TRACE_SLIDE_DEFAULT_KB, &buffer_rc);
             if (kb < 1024) {
                 pr_warning("trace slide: buffer_size_kb not expanded (write=%s "
                            "readback=%lu)\n",
@@ -3028,11 +3036,7 @@ namespace ghostlock::session::backend {
             if (trace_slide_clear() != 0) {
                 pr_warning("trace slide: trace clear failed errno=%d\n", errno);
             }
-            constexpr const char *kEnableEvent =
-                    "enable_event:kmem:kmem_cache_alloc\n";
-            constexpr const char *kDisableEvent =
-                    "disable_event:kmem:kmem_cache_alloc\n";
-            if (trace_slide_enable_event(kEnableEvent) != 0) {
+            if (trace_slide_scope_enable(&ts, TRACE_KMEM_CACHE_ALLOC) != 0) {
                 pr_warning("trace slide: kmem event enable failed errno=%d\n",
                            errno);
                 return StageResult::Failed;
@@ -3045,19 +3049,17 @@ namespace ghostlock::session::backend {
             if (trace_slide_tracing_on(1) != 0) {
                 pr_warning("trace slide: tracing_on=1 (prime) failed errno=%d\n",
                            errno);
-                (void) trace_slide_disable_event(kDisableEvent);
                 return StageResult::Failed;
             }
             if (trace_slide_prime_event() != 0) {
                 pr_warning("trace slide: rss_stat prime failed errno=%d\n",
                            errno);
-                (void) trace_slide_tracing_on(0);
-                (void) trace_slide_disable_event(kDisableEvent);
                 return StageResult::Failed;
             }
             if (trace_slide_tracing_on(0) != 0) {
                 pr_warning("trace slide: tracing_on=0 (prime) failed errno=%d\n",
                            errno);
+                return StageResult::Failed;
             }
             if (trace_slide_clear() != 0) {
                 pr_warning("trace slide: trace clear after prime failed errno=%d\n",
@@ -3067,7 +3069,6 @@ namespace ghostlock::session::backend {
             trace_slide_drain_cpu(d0);
             if (trace_slide_tracing_on(1) != 0) {
                 pr_warning("trace slide: tracing_on=1 failed errno=%d\n", errno);
-                (void) trace_slide_disable_event(kDisableEvent);
                 return StageResult::Failed;
             }
             constexpr int kBurst = 512;
@@ -3077,6 +3078,7 @@ namespace ghostlock::session::backend {
             if (trace_slide_tracing_on(0) != 0) {
                 pr_warning("trace slide: tracing_on=0 (stop) failed errno=%d\n",
                            errno);
+                return StageResult::Failed;
             }
             constexpr size_t kRawCap = 32u << 20;
             constexpr size_t kFirstCap = 24u << 20;
@@ -3089,7 +3091,7 @@ namespace ghostlock::session::backend {
                         kRawCap - static_cast<size_t>(n));
                 if (n2 > 0) n += n2;
             }
-            (void) trace_slide_disable_event(kDisableEvent);
+            (void) trace_slide_scope_release(&ts, TRACE_KMEM_CACHE_ALLOC);
             if (n <= 0) {
                 pr_warning("trace slide: trace empty (made=%d d0=%d d1=%d)\n",
                            made, d0, d1);

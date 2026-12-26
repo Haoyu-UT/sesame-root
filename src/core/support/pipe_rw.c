@@ -325,12 +325,27 @@ int pipe_rw_select_candidate(struct pipe_rw *p, int index)
 
 void pipe_rw_trace_off(struct pipe_rw *p)
 {
-    (void)trace_slide_write_file(
-        TR "/events/kmem/rss_stat/trigger",
-        "disable_event:kmem:kmalloc\n");
-    (void)trace_slide_write_file(
-        TR "/events/kmem/rss_stat/trigger",
-        "disable_event:kmem:mm_page_alloc\n");
+    struct trace_slide_scope *sc = p->trace_scope;
+
+    if (sc != NULL)
+    {
+        if (p->trace_kmalloc_on)
+        {
+            trace_slide_scope_release(sc, TRACE_KMEM_KMALLOC);
+            p->trace_kmalloc_on = 0;
+        }
+        if (p->trace_page_alloc_on)
+        {
+            trace_slide_scope_release(sc, TRACE_KMEM_MM_PAGE_ALLOC);
+            p->trace_page_alloc_on = 0;
+        }
+        if (p->trace_own_active)
+        {
+            (void)trace_slide_scope_end(sc);
+            p->trace_own_active = 0;
+        }
+        p->trace_scope = NULL;
+    }
     p->event_kmalloc = 0;
     p->event_page_alloc = 0;
 }
@@ -355,18 +370,28 @@ static int read_event_id(const char *name, unsigned *out)
     return *out ? 0 : -1;
 }
 
-static int trace_prepare(char *err, size_t errlen)
+static int trace_prepare(struct pipe_rw *p, char *err, size_t errlen)
 {
     int rc = 0;
+    struct trace_slide_scope *sc = p->trace_scope;
 
+    if (sc == NULL)
+    {
+        sc = &p->own_scope;
+        trace_slide_scope_begin(sc);
+        p->trace_own_active = 1;
+    }
+    p->trace_scope = sc;
     (void)trace_slide_tracing_on(0);
-    (void)trace_slide_prepare_buffer(2048, &rc);
+    (void)trace_slide_scope_buffer(sc, TRACE_SLIDE_DEFAULT_KB, &rc);
     (void)trace_slide_clear();
     /* The trigger path is the only one the shell domain can enable an event
-     * through; an already-enabled event may refuse a second enable, which the
-     * record scan below tolerates (absent records fail closed instead). */
-    (void)trace_slide_enable_event("enable_event:kmem:kmalloc\n");
-    (void)trace_slide_enable_event("enable_event:kmem:mm_page_alloc\n");
+     * through. The scope tolerates an already-armed trigger (EEXIST) and
+     * shares it by reference count with a caller-provided scope. */
+    if (trace_slide_scope_enable(sc, TRACE_KMEM_KMALLOC) == 0)
+        p->trace_kmalloc_on = 1;
+    if (trace_slide_scope_enable(sc, TRACE_KMEM_MM_PAGE_ALLOC) == 0)
+        p->trace_page_alloc_on = 1;
     (void)trace_slide_tracing_on(1);
     if (trace_slide_prime_event() != 0)
     {
@@ -600,7 +625,12 @@ int pipe_rw_prepare_hinted(struct pipe_rw *p, const struct pipe_rw_facts *facts,
         err = local_err;
         errlen = sizeof(local_err);
     }
-    memset(p, 0, sizeof(*p));
+    {
+        struct trace_slide_scope *external_scope = p->trace_scope;
+
+        memset(p, 0, sizeof(*p));
+        p->trace_scope = external_scope;
+    }
     if (!facts || !pipe_rw_facts_complete(facts))
     {
         snprintf(err, errlen, "pipe_rw: profile pipe facts incomplete");
@@ -630,7 +660,7 @@ int pipe_rw_prepare_hinted(struct pipe_rw *p, const struct pipe_rw_facts *facts,
         snprintf(err, errlen, "pipe_rw: trace buffer allocation failed");
         return -1;
     }
-    if (trace_prepare(err, errlen) != 0)
+    if (trace_prepare(p, err, errlen) != 0)
     {
         free(raw);
         return -1;

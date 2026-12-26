@@ -29,16 +29,6 @@ int trace_slide_write_file(const char *path, const char *text)
     return 0;
 }
 
-int trace_slide_enable_event(const char *event_write)
-{
-    return trace_slide_write_file(TRACE_SLIDE_TRIGGER, event_write);
-}
-
-int trace_slide_disable_event(const char *event_write)
-{
-    return trace_slide_write_file(TRACE_SLIDE_TRIGGER, event_write);
-}
-
 int trace_slide_parse_kb(const char *s, unsigned long *out)
 {
     unsigned long v = 0;
@@ -62,18 +52,120 @@ int trace_slide_parse_kb(const char *s, unsigned long *out)
     return 0;
 }
 
-unsigned long trace_slide_prepare_buffer(int kb, int *write_rc)
+int trace_slide_parse_buffer_prior(const char *s, unsigned long *out)
+{
+    unsigned long v = 0;
+    int any = 0;
+
+    while (*s == ' ' || *s == '\t')
+        s++;
+    while (*s >= '0' && *s <= '9')
+    {
+        if (v > 100000000UL)
+            return -1;
+        v = v * 10 + (unsigned long)(*s - '0');
+        any = 1;
+        s++;
+    }
+    if (!any)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static const char *const kKmemEvents[TRACE_KMEM_EVENT_COUNT] = {
+    "kmem_cache_alloc",
+    "kmalloc",
+    "mm_page_alloc",
+    "mm_page_free",
+};
+
+static int read_text_file(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t r;
+
+    if (fd < 0)
+        return -1;
+    r = read(fd, buf, cap - 1);
+    close(fd);
+    if (r < 0)
+        return -1;
+    buf[r] = 0;
+    return (int) r;
+}
+
+static int read_tracing_on(void)
+{
+    char buf[16];
+
+    if (read_text_file(TR "/tracing_on", buf, sizeof buf) <= 0)
+        return -1;
+    if (buf[0] != '0' && buf[0] != '1')
+        return -1;
+    return buf[0] == '1' ? 1 : 0;
+}
+
+static int read_buffer_prior(void)
+{
+    char buf[64];
+    unsigned long v = 0;
+
+    if (read_text_file(TR "/buffer_size_kb", buf, sizeof buf) <= 0)
+        return -1;
+    if (trace_slide_parse_buffer_prior(buf, &v) != 0)
+        return -1;
+    return (int) v;
+}
+
+static int write_kmem_trigger(const char *prefix, const char *event)
+{
+    char line[64];
+
+    snprintf(line, sizeof line, "%s:kmem:%s\n", prefix, event);
+    return trace_slide_write_file(TRACE_SLIDE_TRIGGER, line);
+}
+
+void trace_slide_scope_begin(struct trace_slide_scope *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->saved_tracing_on = read_tracing_on();
+    s->saved_buffer_kb = read_buffer_prior();
+    s->active = 1;
+}
+
+unsigned long trace_slide_scope_buffer(struct trace_slide_scope *s, int want_kb,
+                                       int *write_rc)
 {
     char want[32];
     char buf[64];
-    int fd, rc, parsed = 0;
+    int rc = 0;
+    int fd;
     ssize_t r = -1;
     unsigned long value = 0;
 
-    snprintf(want, sizeof want, "%d", kb > 0 ? kb : TRACE_SLIDE_DEFAULT_KB);
-    rc = trace_slide_write_file(TR "/buffer_size_kb", want);
     if (write_rc)
-        *write_rc = rc;
+        *write_rc = 0;
+    if (want_kb <= 0)
+        want_kb = TRACE_SLIDE_DEFAULT_KB;
+    if (s->active && !s->buffer_owned && s->saved_buffer_kb >= want_kb)
+        return (unsigned long) (s->saved_buffer_kb > 0 ? s->saved_buffer_kb : 0);
+    if (s->active && s->buffer_owned && s->buffer_applied_kb >= want_kb)
+    {
+        /* The scope already resized the ring at least this large. */
+    }
+    else
+    {
+        snprintf(want, sizeof want, "%d", want_kb);
+        rc = trace_slide_write_file(TR "/buffer_size_kb", want);
+        if (write_rc)
+            *write_rc = rc;
+        if (s->active && rc == 0)
+        {
+            s->buffer_owned = 1;
+            s->buffer_applied_kb = want_kb;
+        }
+    }
     fd = open(TR "/buffer_size_kb", O_RDONLY | O_CLOEXEC);
     if (fd >= 0)
     {
@@ -83,9 +175,86 @@ unsigned long trace_slide_prepare_buffer(int kb, int *write_rc)
     if (r > 0)
     {
         buf[r] = 0;
-        parsed = trace_slide_parse_kb(buf, &value) == 0;
+        if (trace_slide_parse_kb(buf, &value) == 0)
+            return value;
     }
-    return parsed ? value : 0;
+    return 0;
+}
+
+int trace_slide_scope_enable(struct trace_slide_scope *s,
+                             enum trace_slide_kmem_event ev)
+{
+    if ((unsigned) ev >= (unsigned) TRACE_KMEM_EVENT_COUNT)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    if (s->event_refs[ev] > 0)
+    {
+        s->event_refs[ev]++;
+        return 0;
+    }
+    if (write_kmem_trigger("enable_event", kKmemEvents[ev]) != 0 &&
+        errno != EEXIST)
+        return -1;
+    s->event_refs[ev] = 1;
+    return 0;
+}
+
+void trace_slide_scope_release(struct trace_slide_scope *s,
+                               enum trace_slide_kmem_event ev)
+{
+    if ((unsigned) ev >= (unsigned) TRACE_KMEM_EVENT_COUNT)
+        return;
+    if (s->event_refs[ev] == 0)
+        return;
+    s->event_refs[ev]--;
+    if (s->event_refs[ev] != 0)
+        return;
+    (void) write_kmem_trigger("!enable_event", kKmemEvents[ev]);
+}
+
+int trace_slide_scope_end(struct trace_slide_scope *s)
+{
+    int first_errno = 0;
+    int i;
+
+    if (!s->active)
+        return 0;
+    if (trace_slide_tracing_on(0) != 0 && first_errno == 0)
+        first_errno = errno;
+    for (i = 0; i < (int) TRACE_KMEM_EVENT_COUNT; i++)
+    {
+        if (s->event_refs[i] == 0)
+            continue;
+        s->event_refs[i] = 0;
+        if (write_kmem_trigger("!enable_event", kKmemEvents[i]) != 0 &&
+            first_errno == 0)
+            first_errno = errno;
+    }
+    if (s->buffer_owned && s->saved_buffer_kb > 0)
+    {
+        char prev[32];
+
+        snprintf(prev, sizeof prev, "%d", s->saved_buffer_kb);
+        if (trace_slide_write_file(TR "/buffer_size_kb", prev) != 0 &&
+            first_errno == 0)
+            first_errno = errno;
+    }
+    if (trace_slide_clear() != 0 && first_errno == 0)
+        first_errno = errno;
+    if (s->saved_tracing_on >= 0 &&
+        trace_slide_tracing_on(s->saved_tracing_on) != 0 && first_errno == 0)
+        first_errno = errno;
+    s->buffer_owned = 0;
+    s->buffer_applied_kb = 0;
+    s->active = 0;
+    if (first_errno != 0)
+    {
+        errno = first_errno;
+        return -1;
+    }
+    return 0;
 }
 
 int trace_slide_clear(void)
