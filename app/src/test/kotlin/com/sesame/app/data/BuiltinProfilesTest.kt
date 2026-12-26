@@ -144,16 +144,17 @@ class BuiltinProfilesTest {
             }
             /* The bundle check, app-side: a module asset is referenced by a
              * bundled module profile, and no module asset is unreferenced.
-             * The sgpatch assets are the exception by design: the root script
-             * picks one by KMI (secureguard-patch-plan.md §17), so they are
-             * pinned by name instead of by a profile reference — a missing
-             * KMI still fails here. */
+             * The sgpatch and vivo guard-helper assets are the exception by
+             * design: the root script / Shizuku service picks one by KMI, so
+             * they are pinned by name instead of by a profile reference — a
+             * missing KMI still fails here. */
             val onDisk = context.assets.list("modules").orEmpty()
                 .map { "modules/$it" }
                 .toSet()
             val sgpatch = SgpatchAssets.KMIS.map { "modules/sgpatch-$it.ko" }.toSet()
+            val guardHelper = GuardHelperAssets.KMIS.map { "modules/vgo-helper-$it.ko" }.toSet()
             assertEquals("bundled module assets must be referenced exactly once",
-                onDisk, moduleAssets + sgpatch)
+                onDisk, moduleAssets + sgpatch + guardHelper)
         } finally {
             root.deleteRecursively()
         }
