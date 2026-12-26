@@ -207,6 +207,8 @@ pub fn parse_meta(dir: &Path) -> Option<Meta> {
             "google"
         } else if lower.contains("qualcomm") || lower.contains("qcom") || lower == "qc" {
             "qcom"
+        } else if lower.contains("exynos") || lower.contains("s5e") {
+            "exynos"
         } else if glob_matches(&dir, "xbl_config.*") || glob_matches(&dir, "uefi.img") {
             "qcom"
         } else {

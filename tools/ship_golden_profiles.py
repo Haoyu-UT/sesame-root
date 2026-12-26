@@ -266,7 +266,7 @@ def _cleaned_asset(path):
 
 
 DEFAULT_EXTRACTOR = os.path.join(APP, "build", "extract", "release", "ghostlock-extract")
-SOC_FAMILIES = ("qcom", "mtk", "google", "xring", "unknown")
+SOC_FAMILIES = ("qcom", "mtk", "google", "xring", "exynos", "unknown")
 
 
 def resolve_extractor(explicit=None):
@@ -423,6 +423,8 @@ def soc_family_of(meta, directory):
         return "xring"
     if any(token in text for token in ("qualcomm", "qcom", "snapdragon")) or text.startswith("qc"):
         return "qcom"
+    if any(token in text for token in ("exynos", "s5e")):
+        return "exynos"
     for pattern in ("xbl_config.*", "uefi*"):
         if (glob.glob(os.path.join(directory, pattern))
                 or glob.glob(os.path.join(directory, "devices", "*", pattern))):
