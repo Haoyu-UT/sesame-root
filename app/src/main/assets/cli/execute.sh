@@ -72,10 +72,8 @@ fi
 
 RUN="$WORK/run.json"
 LOG="$WORK/execute.log"
-ERRLOG="$WORK/execute-verdict.log"
-rm -f "$RUN" "$LOG" "$ERRLOG"
+rm -f "$RUN" "$LOG"
 : > "$LOG"
-: > "$ERRLOG"
 
 # The bundled vendor-guard helpers: staged once, passed as work.guard_assets.
 GUARD_DIR="$WORK/guard-assets"
@@ -232,58 +230,44 @@ if [ "$BACKEND" = "libghostlock.so" ]; then
 fi
 
 # libtimer.so: the tool parks on a hit and on several failures, so it never
-# exits on those paths. Watch its verdict record on stderr and return without
-# killing the parked holder.
+# exits on those paths. Stream its log to the terminal, watch the verdict
+# record and return without killing the parked holder.
 printf 'Running timer (mode=%s, log: %s)\n' "$(sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RUN" | head -n 1)" "$LOG"
+set +e
+tail -n +1 -f "$LOG" &
+TAIL_PID=$!
 if [ "$MODE_SHELL" = 1 ]; then
     printf 'Root shell arm (timer): no handoff; SELinux will stay permissive until reboot.\n'
     printf 'Type exit to end the session; the timer stays parked until reboot.\n'
     exec 3<&0
-    set +e
-    FIFO="$WORK/stdout.fifo"
-    rm -f "$FIFO"
-    mkfifo "$FIFO"
-    tee -a "$LOG" < "$FIFO" &
-    TEE_PID=$!
     # The subshell execs the timer, so $! is the timer's own process (left
     # parked after its verdict; never killed).
-    ( exec "$RUNNER" --run "$RUN" 0<&3 > "$FIFO" 2>> "$ERRLOG" ) &
-    PIPE_PID=$!
+    ( exec "$RUNNER" --run "$RUN" 0<&3 >> "$LOG" 2>&1 ) &
 else
-    set +e
-    tail -n +1 -f "$LOG" &
-    TAIL_PID=$!
-    "$RUNNER" --run "$RUN" >> "$LOG" 2>> "$ERRLOG" &
-    PIPE_PID=$!
+    "$RUNNER" --run "$RUN" >> "$LOG" 2>&1 &
 fi
+PIPE_PID=$!
 CODE=""
 waited=0
 while [ "$waited" -lt 6000 ]; do
-    CODE=$(read_verdict "$ERRLOG")
+    CODE=$(read_verdict "$LOG")
     [ -n "$CODE" ] && break
     if ! kill -0 "$PIPE_PID" 2>/dev/null; then
         sleep 0.2
-        CODE=$(read_verdict "$ERRLOG")
+        CODE=$(read_verdict "$LOG")
         break
     fi
     sleep 0.1
     waited=$((waited + 1))
 done
-if [ "$MODE_SHELL" = 0 ]; then
-    sleep 0.2
-    kill "$TAIL_PID" 2>/dev/null || true
-    wait "$TAIL_PID" 2>/dev/null || true
-else
-    kill "$TEE_PID" 2>/dev/null || true
-    wait "$TEE_PID" 2>/dev/null || true
-    rm -f "$FIFO"
-fi
+sleep 0.2
+kill "$TAIL_PID" 2>/dev/null || true
+wait "$TAIL_PID" 2>/dev/null || true
 set -e
 if [ -z "$CODE" ]; then
     printf 'error: timer produced no verdict record within 600s (log: %s)\n' "$LOG" >&2
     exit 1
 fi
-command grep -v '^GLKVERDICT' "$ERRLOG" 2>/dev/null >> "$LOG" || true
 if [ "$MODE_SHELL" = 0 ] && command grep -q 'HANDOFF-SUMMARY handoff=ok' "$LOG" 2>/dev/null; then
     printf 'handoff: ok\n'
 fi
