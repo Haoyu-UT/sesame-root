@@ -5,12 +5,28 @@
 #include <string_view>
 
 namespace ghostlock::session {
-    /* Post-exploit handoff probe results. The field semantics stay the
- * legacy booleans so the caller keeps the exact log lines and their order; the
- * handoff summary adds the manager-agnostic verdict (a Magisk handoff has no
- * kernelsu module line to find). */
+    /* State of the kernelsu entry in /proc/modules. A COMING module is listed
+     * as Loading while kernelsu_init() is still running, so only Live counts
+     * as loaded. */
+    enum class KsuModuleState : uint8_t {
+        Absent = 0,
+        Loading = 1,
+        Live = 2,
+        Other = 3,
+    };
+
+    /* Parse one /proc/modules line (Absent when it is not the kernelsu entry)
+     * or a whole /proc/modules text. Field 5 (index 4) is the state; later
+     * fields can hold a taint marker like `(O)`. */
+    KsuModuleState parse_kernelsu_modules_line(std::string_view line) noexcept;
+    KsuModuleState parse_kernelsu_modules_text(std::string_view content) noexcept;
+
+    /* Post-exploit handoff probe results. `module_visible` means Live (never
+     * Loading); `module_loading` is informational. `ready()` stays true on the
+     * log/handoff markers, which the root script now emits only after Live. */
     struct HandoffProbeResult {
         bool module_visible = false;
+        bool module_loading = false;
         bool ksu_log_loaded = false;
         bool ksu_log_failed = false;
         bool enforce_ok = false;
@@ -32,7 +48,8 @@ namespace ghostlock::session {
         uint32_t log_poll_interval_ms = 500;
     };
 
-    /* /proc/modules scan for the kernelsu entry. */
+    /* /proc/modules state of the kernelsu entry, and true when it is Live. */
+    KsuModuleState kernelsu_module_state() noexcept;
     bool kernelsu_module_visible() noexcept;
 
     /* Re-scan the root-side log; markers accumulate into loaded/failed. */

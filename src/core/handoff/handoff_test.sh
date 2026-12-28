@@ -1,8 +1,9 @@
 #!/bin/sh
 # Host harness for the shared handoff core: the attempt order, the readiness
 # contract, the fallback, the single restore and the report. The manager
-# bodies themselves are device-gated; here `handoff_magisk`, `ksu_ready` and
-# `pidof` are stubs, while `handoff_ksu` runs for real against a stub ksud so
+# bodies themselves are device-gated; here `handoff_magisk`, `restore_enforce`
+# and `pidof` are stubs, while `ksu_state`/`ksu_wait` run on a fixture
+# $KSU_PROC_MODULES file and `handoff_ksu` runs for real against a stub ksud so
 # the `late-load --kmi … --allow-shell` invocation and the already-loaded
 # short-circuit are exercised.
 set -u
@@ -37,7 +38,9 @@ run_case() {
     cat >>"$script" <<'EOF'
 # --- host overrides -------------------------------------------------------
 pidof() { [ -n "${HARNESS_MAGISKD:-}" ] && echo 4242; }
-ksu_ready() { [ -f "${HARNESS_KSU_FLAG}" ]; }
+restore_enforce() {
+    echo "restore_enforce $1 state=$(ksu_state)" >>"${HARNESS_RESTORE_LOG}"
+}
 handoff_magisk() { [ -n "${HARNESS_MAGISK_OK:-}" ]; }
 handoff_run
 EOF
@@ -48,6 +51,9 @@ EOF
         echo "MODULE_PATH=''"
         echo "MODULE_KO=''"
         echo "HANDOFF_EXEC_DIR='$WORK/exec'"
+        echo "KSU_PROC_MODULES='${HARNESS_KSU_MODFILE}'"
+        echo "KSU_POST_LIVE_SETTLE_SEC='${HARNESS_KSU_SETTLE_SEC:-0}'"
+        echo "KSU_LOAD_WAIT_TENTHS='${HARNESS_KSU_LOAD_WAIT_TENTHS:-150}'"
         printf "TARGETS='"
         for entry in "$@"; do
             printf '%s\n' "$entry"
@@ -84,7 +90,22 @@ late-load)
         exit 0
         ;;
     esac
-    : >"$HARNESS_KSU_FLAG"
+    case "${HARNESS_KSU_LOAD_MODE:-immediate}" in
+    immediate)
+        echo "kernelsu 400000 0 - Live 0xffffff8000000000 (O)" >"$HARNESS_KSU_MODFILE"
+        ;;
+    delayed)
+        echo "kernelsu 400000 0 - Loading 0xffffff8000000000 (O)" >"$HARNESS_KSU_MODFILE"
+        (
+            sleep 1
+            echo "kernelsu 400000 0 - Live 0xffffff8000000000 (O)" >"$HARNESS_KSU_MODFILE.tmp"
+            mv "$HARNESS_KSU_MODFILE.tmp" "$HARNESS_KSU_MODFILE"
+        ) >/dev/null 2>&1 &
+        ;;
+    never)
+        :
+        ;;
+    esac
     ;;
 boot-info)
     [ "${HARNESS_KSU_NO_INTERFACE:-}" = 1 ] && exit 1
@@ -109,9 +130,21 @@ export HARNESS_MAGISK_OK=""
 export HARNESS_KSU_KMI="android12-5.10"
 export HARNESS_KSU_NO_INTERFACE=""
 export HARNESS_KSU_PKG=""
+export HARNESS_KSU_MODFILE="$WORK/proc-modules"
+export HARNESS_RESTORE_LOG="$WORK/restore.log"
+export HARNESS_KSU_LOAD_MODE="immediate"
+export HARNESS_KSU_SETTLE_SEC="0"
+
+ksu_live_fixture() {
+    echo "kernelsu 400000 1 - Live 0xffffff8000000000 (O)" >"$HARNESS_KSU_MODFILE"
+}
+ksu_loading_fixture() {
+    echo "kernelsu 400000 0 - Loading 0xffffff8000000000 (O)" >"$HARNESS_KSU_MODFILE"
+}
+rm -f "$HARNESS_KSU_MODFILE"
 
 # 1. Magisk first and ready: one attempt, no ksud invocation.
-rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
 HARNESS_MAGISKD=1 HARNESS_MAGISK_OK=1
 run_case magisk_ready 1 \
     "magisk|com.topjohnwu.magisk|$WORK/magiskbin|"
@@ -121,7 +154,7 @@ check_contains "$OUTPUT" "HANDOFF-SUMMARY handoff=ok target=magisk idx=1"
 [ -f "$HARNESS_KSU_ARGS" ] && fail "magisk_ready: ksud was invoked"
 
 # 2. KSU first with its KMI and staged source.
-rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
 HARNESS_MAGISKD= HARNESS_MAGISK_OK=
 run_case ksu_ready 1 \
     "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
@@ -136,7 +169,7 @@ check_contains "$WORK/ksu_ready/core.log" "late-load interface confirmed (rc=0 -
 check_contains "$WORK/ksu_ready/core.log" "ksu env: modules_disabled="
 
 # 3. Magisk attempted and not ready, then the KSU fallback carries it.
-rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
 HARNESS_MAGISKD= HARNESS_MAGISK_OK=
 run_case fallback_to_ksu 2 \
     "magisk|com.topjohnwu.magisk|$WORK/magiskbin|" \
@@ -147,7 +180,7 @@ check_contains "$OUTPUT" "handoff-attempt idx=2 kind=ksu"
 check_contains "$OUTPUT" "handoff-target=ksu idx=2"
 
 # 4. Nothing ready: every target attempted, exit 1, the failure report.
-rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
 HARNESS_MAGISKD= HARNESS_MAGISK_OK=
 run_case none_ready 2 \
     "magisk|com.topjohnwu.magisk|$WORK/magiskbin|" \
@@ -155,16 +188,16 @@ run_case none_ready 2 \
 [ "$RC" -eq 1 ] || fail "none_ready: exit $RC"
 check_contains "$OUTPUT" "HANDOFF-SUMMARY handoff=manager-not-ready targets=2"
 
-# 5. KSU already loaded: no late-load invocation at all.
+# 5. KSU already loaded (Live): no late-load invocation at all.
 rm -f "$HARNESS_KSU_ARGS"
-: >"$HARNESS_KSU_FLAG"
+ksu_live_fixture
 HARNESS_MAGISKD= HARNESS_MAGISK_OK=
 run_case ksu_already 1 \
     "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
 [ "$RC" -eq 0 ] || fail "ksu_already: exit $RC"
 check_contains "$OUTPUT" "[+] KernelSU already loaded"
 [ -f "$HARNESS_KSU_ARGS" ] && fail "ksu_already: late-load was invoked"
-rm -f "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_MODFILE"
 
 # 6. An empty list fails closed.
 HARNESS_MAGISKD= HARNESS_MAGISK_OK=
@@ -179,7 +212,7 @@ run_case bad_kind 1 "bogus|pkg|$WORK/x|"
 check_contains "$WORK/bad_kind/core.log" "unknown target kind 'bogus'"
 
 # 8. The post-root probe takes the manager's own KMI over the resolver's.
-rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
 HARNESS_MAGISKD= HARNESS_MAGISK_OK= HARNESS_KSU_KMI="android13-5.15"
 run_case kmi_override 1 \
     "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
@@ -192,7 +225,7 @@ HARNESS_KSU_KMI="android12-5.10"
 
 # 9. A token-only candidate is refused by the post-root probe before any
 #    late-load: the static verdict was the preflight's, not this binary's.
-rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
 HARNESS_MAGISKD= HARNESS_MAGISK_OK= HARNESS_KSU_NO_INTERFACE=1
 run_case no_interface 1 \
     "ksu|com.bogus.manager|$WORK/ksud|android12-5.10"
@@ -205,7 +238,7 @@ HARNESS_KSU_NO_INTERFACE=""
 # 10. ksud supports --package-name: the manager restart is redirected away
 #     from the caller's foreground (non-existent package) and the real
 #     manager is stopped directly without launching its activity.
-rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG"
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_FLAG" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
 HARNESS_MAGISKD= HARNESS_MAGISK_OK= HARNESS_KSU_PKG=1
 run_case ksu_no_manager 1 \
     "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
@@ -215,6 +248,62 @@ check_contains "$HARNESS_KSU_ARGS" \
 check_contains "$WORK/ksu_no_manager/core.log" \
     "manager stop: pkg=com.resukisu.resukisu"
 HARNESS_KSU_PKG=""
+
+
+# 11. delayed Live after ksud returns 0: must wait through Loading, must NOT
+#     run the lmkd retry, must call restore_enforce only after Live.
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
+HARNESS_KSU_LOAD_MODE=delayed
+HARNESS_KSU_SETTLE_SEC=1
+export HARNESS_KSU_LOAD_WAIT_TENTHS=80
+run_case ksu_delayed_live 1 \
+    "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+HARNESS_KSU_LOAD_MODE=immediate
+[ "$RC" -eq 0 ] || fail "ksu_delayed_live: exit $RC"
+check_contains "$WORK/ksu_delayed_live/core.log" "kernelsu state=loading"
+check_contains "$WORK/ksu_delayed_live/core.log" "kernelsu state=live"
+check_contains "$HARNESS_KSU_ARGS" "late-load --kmi android12-5.10 --allow-shell"
+[ "$(grep -c '^late-load --kmi' "$HARNESS_KSU_ARGS")" -eq 1 ] || \
+    fail "ksu_delayed_live: late-load was invoked more than once"
+check_contains "$HARNESS_RESTORE_LOG" "restore_enforce handoff state=live"
+check_contains "$WORK/ksu_delayed_live/core.log" "post-handoff settle"
+
+# 12. module already Loading before handoff: never run ksud late-load.
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
+ksu_loading_fixture
+(
+    sleep 1
+    ksu_live_fixture
+) >/dev/null 2>&1 &
+export HARNESS_KSU_LOAD_WAIT_TENTHS=80
+run_case ksu_already_loading 1 \
+    "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+[ "$RC" -eq 0 ] || fail "ksu_already_loading: exit $RC"
+[ -f "$HARNESS_KSU_ARGS" ] && fail "ksu_already_loading: ksud was invoked"
+check_contains "$WORK/ksu_already_loading/core.log" "kernelsu already Loading; waiting for Live"
+check_contains "$HARNESS_RESTORE_LOG" "restore_enforce handoff state=live"
+rm -f "$HARNESS_KSU_MODFILE"
+
+# 13. module stays Loading past the first wait: must NOT lmkd-retry and must NOT
+#     write restore_enforce handoff on a non-ready handoff? (failure path still
+#     restores permissive device, which is desired -- check it is after summary).
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG"
+HARNESS_KSU_LOAD_MODE=never
+(
+    sleep 0.3
+    ksu_loading_fixture
+) >/dev/null 2>&1 &
+HARNESS_KSU_SETTLE_SEC=0
+export HARNESS_KSU_LOAD_WAIT_TENTHS=5
+run_case ksu_stuck_loading 1 \
+    "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+wait
+rm -f "$HARNESS_KSU_MODFILE"
+[ "$RC" -eq 1 ] || fail "ksu_stuck_loading: exit $RC"
+check_contains "$OUTPUT" "HANDOFF-SUMMARY handoff=manager-not-ready"
+grep -q 'lmkd' "$HARNESS_KSU_ARGS" && fail "ksu_stuck_loading: lmkd fallback ran"
+grep -q 'state=live' "$HARNESS_RESTORE_LOG" 2>/dev/null && \
+    fail "ksu_stuck_loading: restore_enforce saw live unexpectedly"
 
 if [ "$FAILED" -eq 0 ]; then
     echo "handoff_test: all cases passed"

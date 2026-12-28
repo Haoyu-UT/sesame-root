@@ -42,6 +42,39 @@ namespace {
 } // namespace
 
 int32_t main(void) {
+    /* /proc/modules state parsing: field 5 is the state; taint flags follow
+     * the address and must never be mistaken for it. Loading is not ready. */
+    using ghostlock::session::KsuModuleState;
+    assert(ghostlock::session::parse_kernelsu_modules_line(
+               "kernelsu 217088 1 - Live 0xffffffedc85fb000 (OE)") ==
+           KsuModuleState::Live);
+    assert(ghostlock::session::parse_kernelsu_modules_line(
+               "kernelsu 217088 0 - Loading 0xffffffedc85fb000") ==
+           KsuModuleState::Loading);
+    assert(ghostlock::session::parse_kernelsu_modules_line(
+               "kernelsu 217088 0 - Unloading 0xffffffedc85fb000 (O)") ==
+           KsuModuleState::Other);
+    assert(ghostlock::session::parse_kernelsu_modules_line(
+               "kernelsu_extra 217088 0 - Live 0x1") == KsuModuleState::Absent);
+    assert(ghostlock::session::parse_kernelsu_modules_line("kernelsu") ==
+           KsuModuleState::Absent);
+    const char *proc_modules_loading =
+        "goodix_core 303104 0 - Live 0x0000000000000000 (O)\n"
+        "kernelsu 217088 0 - Loading 0xffffffedc85fb000 (O)\n";
+    assert(ghostlock::session::parse_kernelsu_modules_text(proc_modules_loading) ==
+           KsuModuleState::Loading);
+    const char *proc_modules_live =
+        "kernelsu 217088 1 - Live 0xffffffedc85fb000\n";
+    assert(ghostlock::session::parse_kernelsu_modules_text(proc_modules_live) ==
+           KsuModuleState::Live);
+    assert(ghostlock::session::parse_kernelsu_modules_text(
+               "goodix_core 303104 0 - Live 0x0 (O)\n") == KsuModuleState::Absent);
+
+    /* A probe result whose module is merely Loading is not module_visible. */
+    ghostlock::session::HandoffProbeResult loading_only;
+    loading_only.module_loading = true;
+    assert(!loading_only.module_visible && !loading_only.ready());
+
     bool loaded = false;
     bool failed = false;
     assert(!ghostlock::session::scan_ksu_log("/nonexistent/.ghostlock_ksu.log",

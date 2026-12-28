@@ -748,6 +748,13 @@ namespace ghostlock::attack {
             "handoff_before_restore() {\n"
             "  unload_switch_module\n"
             "}\n"
+            /* Runs after the kernelsu Live wait and settle window, still before
+             * restore_enforce: refresh kernel-info and the full dmesg snapshot so
+             * the debug dir carries the completed KSU init lines, not just the
+             * pre-handoff snapshot. */
+            "handoff_post_handoff() {\n"
+            "  dump_debug\n"
+            "}\n"
             "if [ \"$FIXUP_RC\" -eq 0 ]; then\n"
             /* Root-shell debug arm (execute.sh --shell): the worker's stdio is
              * a pty slave, so after the SELinux repair drop to an interactive

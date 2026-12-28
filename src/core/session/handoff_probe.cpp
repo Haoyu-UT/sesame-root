@@ -55,13 +55,52 @@ namespace ghostlock::session {
         }
     } // namespace
 
-    bool kernelsu_module_visible() noexcept {
-        bool loaded = false;
-        for_each_line("/proc/modules", [&loaded](std::string_view line) {
-            const size_t end = line.find_first_of(" \t");
-            if (line.substr(0, end) == "kernelsu") loaded = true;
+    KsuModuleState parse_kernelsu_modules_line(std::string_view line) noexcept {
+        size_t pos = 0;
+        size_t field = 0;
+        while (pos < line.size()) {
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+            const size_t start = pos;
+            while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') ++pos;
+            if (start == pos) break;
+            if (field == 0 && line.substr(start, pos - start) != "kernelsu") {
+                return KsuModuleState::Absent;
+            }
+            if (field == 4) {
+                const std::string_view state = line.substr(start, pos - start);
+                if (state == "Live") return KsuModuleState::Live;
+                if (state == "Loading") return KsuModuleState::Loading;
+                return KsuModuleState::Other;
+            }
+            ++field;
+        }
+        return KsuModuleState::Absent;
+    }
+
+    KsuModuleState parse_kernelsu_modules_text(std::string_view content) noexcept {
+        size_t start = 0;
+        while (start <= content.size()) {
+            const size_t nl = content.find('\n', start);
+            const size_t end = nl == std::string_view::npos ? content.size() : nl;
+            const KsuModuleState st = parse_kernelsu_modules_line(content.substr(start, end - start));
+            if (st != KsuModuleState::Absent) return st;
+            if (nl == std::string_view::npos) break;
+            start = nl + 1;
+        }
+        return KsuModuleState::Absent;
+    }
+
+    KsuModuleState kernelsu_module_state() noexcept {
+        KsuModuleState state = KsuModuleState::Absent;
+        for_each_line("/proc/modules", [&state](std::string_view line) {
+            const KsuModuleState line_state = parse_kernelsu_modules_line(line);
+            if (line_state != KsuModuleState::Absent) state = line_state;
         });
-        return loaded;
+        return state;
+    }
+
+    bool kernelsu_module_visible() noexcept {
+        return kernelsu_module_state() == KsuModuleState::Live;
     }
 
     bool scan_ksu_log(std::string_view path, bool &loaded, bool &failed) noexcept {
@@ -95,9 +134,14 @@ namespace ghostlock::session {
                                          std::string_view ksu_log_path) noexcept {
         HandoffProbeResult result;
 
-        for (uint32_t i = 0;
-             i < policy.module_poll_attempts &&
-             !(result.module_visible = kernelsu_module_visible()); i++) {
+        for (uint32_t i = 0; i < policy.module_poll_attempts; i++) {
+            const KsuModuleState state = kernelsu_module_state();
+            result.module_loading = (state == KsuModuleState::Loading);
+            if (state == KsuModuleState::Live) {
+                result.module_visible = true;
+                result.module_loading = false;
+                break;
+            }
             usleep(policy.module_poll_interval_ms * 1000U);
         }
 

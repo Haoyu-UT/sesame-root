@@ -41,6 +41,7 @@ HANDOFF_EXEC_DIR="${HANDOFF_EXEC_DIR:-/data/local/tmp}"
 
 handoff_pre_attempt() { :; }
 handoff_before_restore() { :; }
+handoff_post_handoff() { :; }
 
 handoff_log() {
   echo "$*" >>"${LOG:-/dev/null}"
@@ -102,19 +103,50 @@ handoff_safe_mode() {
   handoff_log "[*] safe mode: $n module(s) disabled"
 }
 
-ksu_ready() {
-  grep -q '^kernelsu' /proc/modules 2>/dev/null
+# Module state from /proc/modules: none | loading | live | other. ksud late-load
+# daemonizes before finit_module, so `late-load` exiting 0 says nothing about
+# the module; and a module in MODULE_STATE_COMING is listed as `Loading` while
+# kernelsu_init() is still rebuilding sepolicy, hooking and calling setenforce.
+# Ready means Live (kernelsu_init has returned). Field 5 is the state (field 7
+# can be a taint suffix like `(O)`); KSU_PROC_MODULES overrides the path in tests.
+ksu_state() {
+  ks_st=""
+  while read -r ks_name ks_sz ks_ref ks_deps ks_st_word _ks_rest; do
+    if [ "$ks_name" = "kernelsu" ]; then
+      case "$ks_st_word" in
+        Live) ks_st="live" ;;
+        Loading) ks_st="loading" ;;
+        *) ks_st="other" ;;
+      esac
+      break
+    fi
+  done 2>/dev/null < "${KSU_PROC_MODULES:-/proc/modules}"
+  printf '%s\n' "${ks_st:-none}"
 }
 
-# Polls for the module line; $1 = tenths of a second, $2 = the counter name.
+ksu_ready() {
+  [ "$(ksu_state)" = "live" ]
+}
+
+# Polls until the module is Live; $1 = tenths of a second. Logs each state
+# change once and leaves the last state in KSU_LAST_STATE for the caller (a
+# module still `loading` must never be late-loaded a second time).
+KSU_LAST_STATE="none"
 ksu_wait() {
   kw_i=0
-  while [ "$kw_i" -lt "$1" ]; do
-    ksu_ready && return 0
+  kw_prev=""
+  while :; do
+    kw_st=$(ksu_state)
+    KSU_LAST_STATE="$kw_st"
+    if [ "$kw_st" != "$kw_prev" ]; then
+      handoff_log "[*] kernelsu state=$kw_st"
+      kw_prev="$kw_st"
+    fi
+    [ "$kw_st" = "live" ] && return 0
+    [ "$kw_i" -ge "$1" ] && return 1
     kw_i=$((kw_i+1))
     sleep 0.1
   done
-  ksu_ready
 }
 
 # SecureGuard neutralisation (secureguard-patch-plan.md §17). Loads the per-KMI
@@ -218,6 +250,16 @@ handoff_ksu() {
     handoff_say "[+] KernelSU already loaded"
     return 0
   fi
+  if [ "$(ksu_state)" = "loading" ]; then
+    # A previous attempt left the module mid-init: never late-load again.
+    handoff_log "[*] kernelsu already Loading; waiting for Live instead of late-load"
+    if ksu_wait "${KSU_LOAD_WAIT_TENTHS:-150}"; then
+      handoff_say "[+] KernelSU module loaded"
+      return 0
+    fi
+    handoff_say "[!] KernelSU module not loaded"
+    return 1
+  fi
   if [ ! -x "$hk_src" ]; then
     handoff_log "[!] ksud missing: $hk_src"
     handoff_say "[!] KernelSU module not loaded"
@@ -281,25 +323,33 @@ handoff_ksu() {
   fi
   hk_rc=$?
   handoff_log "[*] late-load exit=$hk_rc"
-  if ! ksu_wait 20; then
-    # Samsung DEFEX kills a root exec of a /data binary; the same exec under a
-    # whitelisted system path is what gets through. The mount is detached
-    # immediately and lmkd never re-execs.
-    handoff_log '[*] late-load did not load; retrying via the /system/bin/lmkd bind mount'
-    umount -l /system/bin/lmkd 2>/dev/null
-    if [ -e /system/bin/lmkd ] && mount --bind "$hk_run" /system/bin/lmkd 2>>"${LOG:-/dev/null}"; then
-      if [ "$hk_if_pkg" -eq 1 ]; then
-        /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
-      else
-        /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
-      fi
-      handoff_log "[*] mounted late-load exit=$?"
-      umount -l /system/bin/lmkd 2>/dev/null
+  # First wait for Live. Only a completely absent module may take the lmkd
+  # fallback; a Loading module is still inside kernelsu_init (policydb rebuild
+  # plus tp_marker takes seconds on HONOR) and a second insmod would collide.
+  if ! ksu_wait "${KSU_LOAD_WAIT_TENTHS:-150}"; then
+    if [ "$KSU_LAST_STATE" = "loading" ] || [ "$KSU_LAST_STATE" = "other" ]; then
+      handoff_log "[*] kernelsu still state=$KSU_LAST_STATE after first wait; not retrying late-load"
     else
-      handoff_log '[!] /system/bin/lmkd bind mount unavailable'
+      # Samsung DEFEX kills a root exec of a /data binary; the same exec under a
+      # whitelisted system path is what gets through. The mount is detached
+      # immediately and lmkd never re-execs.
+      handoff_log '[*] late-load did not load; retrying via the /system/bin/lmkd bind mount'
+      umount -l /system/bin/lmkd 2>/dev/null
+      if [ -e /system/bin/lmkd ] && mount --bind "$hk_run" /system/bin/lmkd 2>>"${LOG:-/dev/null}"; then
+        if [ "$hk_if_pkg" -eq 1 ]; then
+          /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
+        else
+          /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
+        fi
+        handoff_log "[*] mounted late-load exit=$?"
+        umount -l /system/bin/lmkd 2>/dev/null
+      else
+        handoff_log '[!] /system/bin/lmkd bind mount unavailable'
+      fi
+      ksu_wait "${KSU_LOAD_WAIT_TENTHS:-150}"
     fi
   fi
-  if ksu_wait 50; then
+  if ksu_ready; then
     if [ "$hk_if_pkg" -eq 1 ] && [ -n "${hp_pkg:-}" ]; then
       case "$hp_pkg" in
         *[!A-Za-z0-9_.]*) ;;
@@ -323,7 +373,7 @@ handoff_ksu() {
     hk_out=0
   else
     handoff_log "[!] late-load did not load kernelsu (exit=$hk_rc)"
-    handoff_log "[*] /proc/modules kernelsu: $(command grep '^kernelsu ' /proc/modules 2>/dev/null | head -n 1)"
+    handoff_log "[*] /proc/modules kernelsu: $(command grep '^kernelsu ' "${KSU_PROC_MODULES:-/proc/modules}" 2>/dev/null | head -n 1)"
     handoff_diag_dmesg
     handoff_diag_logcat
     handoff_say "[!] KernelSU module not loaded"
@@ -406,8 +456,8 @@ handoff_parse() {
 }
 
 # The ordered attempt loop. One readiness contract: Magisk is ready when
-# magiskd is alive, KSU when `kernelsu` is in /proc/modules; anything less
-# is a failure of that target, and the next target is attempted.
+# magiskd is alive, KSU when the kernelsu module is Live in /proc/modules;
+# anything less is a failure of that target, and the next target is attempted.
 handoff_run() {
   handoff_safe_mode
   sgpatch_load
@@ -454,6 +504,20 @@ handoff_run() {
 ${TARGETS}
 HANDOFF_TARGETS
   handoff_before_restore
+  # On a KSU handoff the module is already Live, so kernelsu_init() (including
+  # its own setenforce(true) and escape_to_root_for_init) has finished; only
+  # now is writing enforce=1 safe and useful. Keep a short settle window before
+  # restoring/reporting so the caller's kernel-log drain captures the tail of
+  # KSU init and the first post-load events rather than stopping mid-init.
+  if [ "$hr_target" = "ksu" ]; then
+    ks_settle="${KSU_POST_LIVE_SETTLE_SEC:-3}"
+    case "$ks_settle" in ''|*[!0-9]*) ks_settle=3 ;; esac
+    if [ "$ks_settle" -gt 0 ]; then
+      handoff_log "[*] post-handoff settle ${ks_settle}s (kernelsu Live; log drain active)"
+      sleep "$ks_settle"
+    fi
+    handoff_post_handoff
+  fi
   # The result line is printed before enforcing returns.  A root script that
   # carries the timer's fake-cred SID is checked as u:r:kernel:s0, which may
   # not write the log's file type; once restore_enforce flips the state, every

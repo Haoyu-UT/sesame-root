@@ -1,21 +1,22 @@
 # HONOR post-late-load investigation and hardening — plan
 
-**Status:** proposed 2026-12-28 — awaiting operator approval; no code changes yet.
+**Status:** Phase 1 implemented and gated 2026-12-28 (host build/lint/host tests, cmp_disasm
+unchanged route counts, diting normal-handoff and shell-arm regressions). Operator direction:
+no HONOR device at hand; Phase 1 observability and the Phase 2 QEMU test bench first, and Phase 4
+(product fixes gated on QEMU / host / diting evidence) **before** Phase 3 rather than after it.
+Phase 3 is reporter-side confirmation of the candidate changes, not a prerequisite.
+Note: `--shell` relay compatibility under the `--run` CLI contract (backgrounded `/dev/null`
+stdin, route fd range, parked-victim socket retention) is fixed in a **separate commit outside
+this plan's scope** per operator instruction.
 **Level:** M for Phase 1 (handoff readiness + observation; no profile/wire change) and the QEMU
 gates; L for any Phase 4 change that alters handoff semantics, adds profile fields, or ships an
 HONOR-specific policy/module path.
 
-**Related:**
-[`HONOR-ANTIROOT.md`](../../../../HONOR-ANTIROOT.md) (HONOR anti-root modules),
-[`MODULE-SIGNING.md`](../../../../MODULE-SIGNING.md) (`sig_enforce` / LKM gate),
-[`external/port/honor-amg-sigforce-qemu-2026-12-17/`](../../../../external/port/honor-amg-sigforce-qemu-2026-12-17/README.md)
-and
-[`external/port/honor-amg-lateload-qemu-2026-12-22/`](../../../../external/port/honor-amg-lateload-qemu-2026-12-22/README.md)
-(existing AMG QEMU gates),
-[`external/github_error_reports/6.1.157-android14-11-g2646292297b1/README.md`](../../../../external/github_error_reports/6.1.157-android14-11-g2646292297b1/README.md)
-(issue #40 evidence),
-[`handoff-resolution-plan.md`](handoff-resolution-plan.md),
-[`module-sig-enforce-plan.md`](module-sig-enforce-plan.md).
+**Related:** `handoff-resolution-plan.md`, `module-sig-enforce-plan.md` (in this directory).
+Evidence referenced below comes from the private root repository (not linked because fork
+readers cannot open it): `HONOR-ANTIROOT.md`, `MODULE-SIGNING.md`, the 2026-12-17 AMG
+sig_enforce QEMU gate, the 2026-12-22 AMG late-load QEMU gate, and the issue #40 report archive
+under `6.1.157-android14-11-g2646292297b1`.
 
 ## 1. Problem and evidence
 
@@ -185,7 +186,7 @@ and writes no enforce before `Live`.
 
 ### Phase 2 — Extend the AMG QEMU gate
 
-New session directory: `external/port/honor-amg-postload-qemu-2026-12-28/`, reusing the
+New session directory under the private repo's `external/port/` (name: `honor-amg-postload-observability`), reusing the
 2026-12-22 harness (exact AMG Image, signed anti-root suite, ROM `precompiled_sepolicy`,
 KernelSU-Next v3.4.2 late-loaded, control boot).
 
@@ -201,16 +202,17 @@ KernelSU-Next v3.4.2 late-loaded, control boot).
 | **T8 `−7` vs pointer write** | Confirm bucket-255 adjacency on AMG 6.1.157. | gdbstub/module zero write at `selinux_state−7`; static `bind(255)` probe → expect `__list_add_valid`; control with our pointer write + policy reload → binds pass. |
 | **T9 `handoff.sh` literal run** (optional) | Validate the Phase-1 `Live` wait/ordering with the real script. | Stage the script + loader/ksud in the guest; confirm `Loading` → `Live` wait and no early enforce. |
 
-Deliverables: tracked marker excerpts + README verdict per test, controlling artifacts, hashes;
-link from `external/github_error_reports/6.1.157-android14-11-g2646292297b1/README.md`.
+Deliverables: tracked marker excerpts + README verdict per test and controlling artifacts in
+the private repo's archive; summarize the conclusions on issue #40 and in
+`HONOR-ANTIROOT.md`.
 Decision value: T3 decides whether the HONOR policy-rebuild label loss also affects AMG or is
 5.15-only; T1/T2 close two paths the previous gate explicitly skipped; T4 tests whether the
 readiness race itself produces the broken post-load state. Exit: each hypothesis recorded as
 confirmed / refuted / not testable in QEMU.
 
-### Phase 3 — HONOR device diagnostics (authoritative for HISEC/TEE/userspace)
+### Phase 3 — HONOR device diagnostics (reporter-side confirmation; runs after Phase 4 candidates)
 
-Needs a HONOR unit or the AMG reporter (diting is Xiaomi). The CLI `--shell` arm (commit
+No HONOR unit is at hand (confirmed 2026-12-28); this runs through the AMG reporter. The CLI `--shell` arm (commit
 `7cc20d5f`) is the vehicle for a no-handoff permissive root shell.
 
 1. **D0 passive capture** (no behavior change): `/data/log/log.db`,
@@ -249,23 +251,35 @@ tests, `cmp_disasm` for attack-path edits, diting gate, HONOR device gate).
 
 ## 3. Order, inputs, risks
 
-1. **Now:** Phase 1 + QEMU T1/T3/T4/T8 (cheap, deterministic, answer the biggest kernel
-   questions).
-2. **Next:** QEMU T2/T5/T6/T7 + diagnostic CLI build and instructions for the HONOR device.
-3. **Then:** Phase 3 evidence → choose P2–P5 → implement with gates.
-4. **Close:** record the quirk list and verdicts in `HONOR-ANTIROOT.md` / a post-load note; update
-   the issue #40 report README; decide the release.
+Operator-set order (2026-12-28): Phase 3 is **not** a gate for Phase 4. QEMU, host tests and
+diting regressions gate our fixes; the reporter validates the resulting build on a real HONOR
+unit afterwards.
 
-Open inputs:
-- Is a HONOR unit available, or is the AMG reporter the only channel for Phase 3?
-- Approval to begin Phase 1 and the Phase-2 QEMU tests.
+1. **Phase 1:** handoff readiness + post-handoff observation window, host/unit tests, diting
+   regression (both normal handoff and the shell arm).
+2. **Phase 2:** QEMU test bench on the exact AMG Image — start with T1/T3/T4/T8, then T2/T5/T6/T7
+   (and T9 once Phase 1 lands).
+3. **Phase 4 (no Phase-3 wait):** land the QEMU/host/diting-verifiable product fixes:
+   P2 (hung-task disarm), P3 (late-load userspace bootstrap that does not depend on unknown
+   policy facts, e.g. `restorecon`/permissions on our own files and mark refresh where safe),
+   P4 (policy-rebuild allow/fallback rules if T3 shows AMG label loss), P6 loose ends; P5
+   (hisecd freeze window) only if QEMU-side/static evidence of HONOR daemon behavior plus
+   existing ROL-W60 precedent justify a bounded, self-resuming window.
+4. **Phase 3 (reporter-side validation):** package a diagnostic/rc APK (pushed to the NAS build
+   share with `BUILD.txt` per repo convention) plus a short instruction script for the reporter
+   to run the normal handoff and, if still failing, the A/B arms (safe mode, keep-permissive,
+   hisecd window); collect `log.db`, `event.db`, tombstones and the extended kmsg window.
+5. **Close:** record verdicts and the HONOR quirk table in `HONOR-ANTIROOT.md`; update issue #40
+   notes; decide the release.
 
 Risks:
-- No HONOR device access stalls Phase 3; mitigated by the diagnostic CLI arm and reporter
-  instructions.
+- Reporter turnaround is uncontrolled; all local progress (Phases 1, 2, 4) proceeds without it.
 - Phase-1 changes affect handoff timing/retry behavior; keep the fallback paths and cover with
   unit tests + diting regression + QEMU T4/T9.
 - TCG timing is not device timing; T4 uses deterministic delay points and interprets results
   qualitatively.
 - QEMU-only artifacts (static bionic SIGSEGV, blocked driver kthreads, missing `/data/system` and
   `status_page`) must be controlled in every new test.
+- Phase-4 items P3/P5 carry behavioral risk without a HONOR unit: ship them behind explicit,
+  reversible settings or conservative defaults and state clearly which were device-verified
+  (diting) vs QEMU-verified only.
