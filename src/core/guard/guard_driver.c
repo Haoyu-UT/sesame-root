@@ -560,7 +560,7 @@ int guard_driver_parent_run(int st_fd, int go_fd,
                        "[-] guard: child needs kptr_restrict cleared but the "
                        "profile lacks kernel.symbols.kptr_restrict");
                 ack.count = 1;
-            } else if (!cfg->kptr_direct && !cfg->slide) {
+            } else if (!cfg->kptr_direct && !cfg->slide_known) {
                 gd_say(&log,
                        "[-] guard: no KASLR slide for the kptr_restrict target");
                 ack.count = 2;

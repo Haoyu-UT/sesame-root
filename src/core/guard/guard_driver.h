@@ -58,6 +58,10 @@ struct guard_driver_parent_config {
      * writes (kptr_restrict + slide) zero when the child reports NEED_KPTR. */
     uint64_t kptr_restrict;
     uint64_t slide;
+    /* 1 when slide was derived for this boot.  A legitimate slide can be 0
+     * (KASLR offset 0 on a 2 MiB-aligned load, e.g. issue #86), so the value
+     * alone cannot say whether it is known. */
+    int slide_known;
     /* 1 when kptr_restrict is already the exact runtime target (a direct-map
      * alias, as GhostLock's attack_write needs); 0 adds slide to a link-time VA
      * (the timer's stage_write path). */

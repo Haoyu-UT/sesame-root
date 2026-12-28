@@ -170,7 +170,8 @@ struct PairResult {
     int parent_rc;
 };
 
-PairResult run_pair(int auto_mode, uint64_t kptr_restrict, uint64_t slide)
+PairResult run_pair(int auto_mode, uint64_t kptr_restrict, uint64_t slide,
+                    int slide_known = 1)
 {
     int c2p[2];
     int p2c[2];
@@ -190,6 +191,7 @@ PairResult run_pair(int auto_mode, uint64_t kptr_restrict, uint64_t slide)
     std::memset(&pc, 0, sizeof pc);
     pc.kptr_restrict = kptr_restrict;
     pc.slide = slide;
+    pc.slide_known = slide_known;
     prim.ctx = nullptr;
     prim.write_zero = fake_write_zero;
 
@@ -368,6 +370,53 @@ bool test_stage_parent_resolve()
     return ok;
 }
 
+bool test_kptr_zero_slide()
+{
+    /* A derived slide of 0 is a valid boot (KASLR offset 0 on an aligned
+     * load, issue #86): the parent must still write kptr_restrict + 0. */
+    reset();
+    add_target(0);
+    add_target(1);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_requires_kptr = 1;
+        g_kptr_addr = 0x12346000ULL;
+    }
+    PairResult r = run_pair(0, 0x12346000ULL, 0ULL, 1);
+    std::lock_guard<std::mutex> lk(g_mu);
+    bool ok = true;
+
+    ok &= expect(r.child_rc == 0, "zero_slide child_rc");
+    ok &= expect(r.parent_rc == 0, "zero_slide parent_rc");
+    ok &= expect(g_kptr_cleared == 1, "zero_slide kptr cleared");
+    ok &= expect(g_discover_calls == 1, "zero_slide discovery");
+    ok &= expect(g_writes.size() == 3, "zero_slide kptr+2 target writes");
+    ok &= expect(!g_writes.empty() && g_writes[0] == g_kptr_addr,
+                 "zero_slide kptr write first");
+    return ok;
+}
+
+bool test_kptr_unknown_slide()
+{
+    /* An underived slide (known=0) must still fail closed. */
+    reset();
+    add_target(0);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_requires_kptr = 1;
+    }
+    PairResult r = run_pair(0, 0x12346000ULL, 0ULL, 0);
+    std::lock_guard<std::mutex> lk(g_mu);
+    bool ok = true;
+
+    ok &= expect(r.child_rc != 0, "unknown_slide child fails");
+    ok &= expect(r.parent_rc != 0, "unknown_slide parent fails");
+    ok &= expect(g_kptr_cleared == 0, "unknown_slide no kptr write");
+    ok &= expect(g_discover_calls == 0, "unknown_slide no discovery");
+    ok &= expect(g_writes.empty(), "unknown_slide no writes");
+    return ok;
+}
+
 bool test_kptr_missing()
 {
     reset();
@@ -396,6 +445,8 @@ int main()
     ok &= test_auto_skip();
     ok &= test_auto_armed();
     ok &= test_kptr_need();
+    ok &= test_kptr_zero_slide();
+    ok &= test_kptr_unknown_slide();
     ok &= test_kptr_missing();
     ok &= test_stage_parent_resolve();
     if (!ok)
