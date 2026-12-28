@@ -97,7 +97,8 @@ Decisions aligned with the operator (2026-12-28):
   no CLI flag and no UI control for them.
 - **vr.ko is not a user option either** (2026-12-28): the GUI's vr.ko anti-root countermeasures
   screen and its two stored preferences (`vr_ko_tag_clear`, `vrko_selinux_block`) are removed in
-  this change; the app and the CLI always pass `auto`, and the native keeps its Auto resolution.
+  this change; the run contract carries no vr.ko field and both backends keep their built-in
+  Auto resolution.
 - **Same shape as the two earlier refactors** (one extractor/one document; one verifier): one
   owner, thin callers, no mirrors; one document for every engine.
 
@@ -127,7 +128,7 @@ flowchart TD
     EG{"endgame"} -- handoff --> HO
     EG -- shell --> RUN
     HO["3. resolve handoff<br/>ghostlock-extract --resolve-handoff<br/>KSU scan + KMI rule + Magisk · prompt on >1<br/>→ stage targets"] --> RUN
-    RUN["run.json<br/>mode · endgame · handoff.targets · work/vrko ·<br/>resolved profile blocks · backend"] --> DIS
+    RUN["run.json<br/>mode · endgame · handoff.targets · work ·<br/>resolved profile blocks · backend"] --> DIS
     DIS["4. dispatch<br/>exec the run.json backend"] -- libghostlock.so --> G["--run run.json<br/>mode: ghostlock | dirtyfrag | dirtyfrag_stage"]
     DIS -- libtimer.so --> T["--run run.json<br/>mode: timer | timer_kdp"]
     G --> RES["GLKVERDICT 1 code (stderr)<br/>human log (stdout)"]
@@ -247,7 +248,7 @@ so both stage the same payload.
 ### 3.4 Backend run contract
 
 **Invocation.** Every backend is called as `<backend> --run <run.json>`; `run.json` names the
-backend it needs. No engine flags on argv, no handoff/work/VRKO env. stdin is free for the
+backend it needs. No engine flags on argv, no handoff/work env. stdin is free for the
 existing ghostlock carrier-pick protocol; stdout is the line-buffered human log (and the carrier
 protocol); stderr carries the verdict record.
 
@@ -262,7 +263,6 @@ with the new keys):
 | `endgame` | `handoff` (default when absent) \| `shell` | `GHOSTLOCK_ROOT_SHELL`, positional `shell` |
 | `handoff` | `{ "targets": [ { "kind": "ksu"\|"magisk", "package": "...", "source": "<staged path>", "kmi": "<kmi>"\|null } ] }` | `GHOSTLOCK_HANDOFF_TARGETS`/sidecar, `--handoff-targets <file>` |
 | `work` | `{ "dir", "debug", "ksu_log", "run_dir", "tuning", "guard_assets" }` (nullable leaves; `guard_assets` is the runner-staged vendor-guard helper dir) | `GHOSTLOCK_HOME/TMPDIR/HOME/RUN_DIR/KSU_LOG`, `--dump-kernel-log`, `--tuning`, `GHOSTLOCK_GUARD_HELPER_DIR`, `GHOSTLOCK_SGPATCH_DIR` |
-| `vrko` | `{ "tag_clear": "auto", "selinux_block": "auto" }` (runner-filled; fixed to `auto` — no CLI flag and no GUI option) | `GHOSTLOCK_VRKO_*`, `--vr-tag-clear` |
 | `stage` | `{ "plan": "<path>", "variant": "full"\|"noshell"\|"noscript" }` | `--dirtyfrag <plan> --dirtyfrag-mode` (mode `dirtyfrag_stage`) |
 | `status_record` | bool (runner-filled) | `--enable-status-record` |
 | `backend` | `libghostlock.so` \| `libtimer.so` — written by the cut from its one operation table | the dispatcher's if-chains |
@@ -399,8 +399,9 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
 5. **Switch callers, delete old paths.** App: `ProcessBuilder` → `backend --run run.json`
    (`--ghostlock-app-call` stdin frame, `--w1-only`, `--dirtyfrag` flags, env handoff,
    `GHOSTLOCK_ROOT_SHELL`, `renderTimerDocument`, `runTimerBlocking` whitelist removed); the GUI
-   vr.ko options screen and its preferences are removed and the app passes `auto` (done ahead of
-   this batch, 2026-12-28). CLI:
+   vr.ko options screen and its preferences are removed (done ahead of this batch, 2026-12-28),
+   and the old `GHOSTLOCK_VRKO_*`/`--vr-tag-clear` inputs go with the old flags (Auto default).
+   CLI:
    `execute.sh` → cut → resolver → `backend --run` (`detect_ksud`, `--resolve-profile` removed).
    `ProfileTransport` remains only where export still needs it, with a parity test.
 6. **Docs.** `execute.sh` usage, `AGENTS.md` entrypoint section, README/CLI notes.
@@ -440,7 +441,7 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
 8. Vendor-guard options are not exposed (operator decision, 2026-12-28): no CLI flags or UI for
    `hooks_defend`/`sgpatch`; the contract carries only the runner-filled defaults and asset dirs.
    vr.ko follows the same rule: its GUI options screen and preferences are removed in this
-   change and both front ends pass `auto`.
+   change, the contract carries no vr.ko field, and both backends use their Auto default.
 
 ## 9. Non-goals
 
