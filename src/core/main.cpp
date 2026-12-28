@@ -57,7 +57,6 @@ int main(int argc, char **argv) {
         std::array<char, 256> release_buf{};
         profile_entry::component_ids ids{};
 
-        bool app_call = false;
         bool status_record = false;
         bool probe_stride = false;
         bool w1_only = false;
@@ -67,18 +66,8 @@ int main(int argc, char **argv) {
         const char *dump_dir = nullptr;
         const char *run_path = nullptr;
         for (int32_t i = 1; i < argc; i++) {
-            if (std::string_view(argv[i]) == "--ghostlock-app-call") {
-                app_call = true;
-            } else if (std::string_view(argv[i]) == "--enable-status-record") {
-                status_record = true;
-            } else if (std::string_view(argv[i]) == "--probe-stride") {
+            if (std::string_view(argv[i]) == "--probe-stride") {
                 probe_stride = true;
-            } else if (std::string_view(argv[i]) == "--w1-only") {
-                w1_only = true;
-            } else if (std::string_view(argv[i]) == "--dirtyfrag" && i + 1 < argc) {
-                dirtyfrag_plan = argv[++i];
-            } else if (std::string_view(argv[i]) == "--dirtyfrag-mode" && i + 1 < argc) {
-                dirtyfrag_mode = argv[++i];
             } else if (std::string_view(argv[i]) == "--load-prebuilt-profile" && i + 1 < argc) {
                 prebuilt_path = argv[++i];
             } else if (std::string_view(argv[i]) == "--run" && i + 1 < argc) {
@@ -86,14 +75,13 @@ int main(int argc, char **argv) {
             } else if (std::string_view(argv[i]) == "--dump-kernel-log" && i + 1 < argc) {
                 dump_dir = argv[++i];
             } else {
-                pr_error("usage: %s [--ghostlock-app-call | --load-prebuilt-profile <json> | --run <run.json>]"
-                " [--dump-kernel-log <dir>] [--force-attack] [--enable-status-record]"
-                " [--probe-stride] [--w1-only] [--dirtyfrag <plan> [--dirtyfrag-mode full|noshell|noscript]]\n", argv[0]);
+                pr_error("usage: %s [--load-prebuilt-profile <json> | --run <run.json>]"
+                " [--dump-kernel-log <dir>] [--force-attack] [--probe-stride]\n", argv[0]);
                 return 1;
             }
         }
         run_requested = run_path != nullptr;
-        if (run_path && (app_call || prebuilt_path || dirtyfrag_plan)) {
+        if (run_path && prebuilt_path) {
             pr_error("choose one entrypoint\n");
             emit_verdict(1);
             return 1;
@@ -175,14 +163,6 @@ int main(int argc, char **argv) {
                 w1_only = run_document.mode == "dirtyfrag";
             }
         }
-        if (app_call && prebuilt_path) {
-            pr_error("choose one entrypoint\n");
-            return 1;
-        }
-        if (status_record && !app_call && !run_requested) {
-            pr_error("--enable-status-record requires --ghostlock-app-call\n");
-            return 1;
-        }
         support::run_state::configure(status_record);
         /* Second way, native half: the app has already applied W1 and written
          * the control file; run the page-cache stage and the root script. No
@@ -211,14 +191,8 @@ int main(int argc, char **argv) {
             loaded = profile_entry::read_profile_file(prebuilt_path, &decoded,
                                                       release_buf.data(),
                                                       release_buf.size(), &ids);
-        } else if (app_call) {
-            loaded = status_record
-                         ? profile_entry::read_profile_frame_stdin(
-                               &decoded, release_buf.data(), release_buf.size(), &ids)
-                         : profile_entry::read_profile_stdin(
-                               &decoded, release_buf.data(), release_buf.size(), &ids);
         } else {
-            pr_error("no entrypoint: pass --ghostlock-app-call or --load-prebuilt-profile <bin>\n");
+            pr_error("no entrypoint: pass --run <run.json> or --load-prebuilt-profile <json>\n");
             return 1;
         }
         if (loaded != 0) {
@@ -246,7 +220,7 @@ int main(int argc, char **argv) {
                          decoded.meta.pipeline == profile::kPipelineDirtyfrag
                              ? "dirtyfrag"
                              : "ghostlock",
-                         w1_only ? "with --w1-only" : "as the full chain");
+                         w1_only ? "as dirtyfrag (W1 only)" : "as the full chain");
                 throw FatalError{};
             case profile::PipelineCheck::Match:
                 pr_info("pipeline=%s verified against the invocation\n",

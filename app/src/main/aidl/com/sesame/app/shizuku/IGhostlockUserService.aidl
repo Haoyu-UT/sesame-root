@@ -9,7 +9,7 @@ interface IGhostlockUserService {
     /* `targets` is the app's handoff plan: the feasible managers in attempt
      * order, one `HandoffWire` line each (kind|package|origin|kmi). The
      * service stages from each origin — it never re-decides. */
-    void runExploit(boolean safeMode, boolean anchorTrusted, in byte[] profileBlob, @nullable String debugDir, in String[] targets, IGhostlockCallback callback, IGhostlockStatusCallback statusCallback) = 2;
+    void runExploit(boolean safeMode, boolean anchorTrusted, in byte[] documentJson, @nullable String debugDir, in String[] targets, in String mode, @nullable String route, @nullable String carrier, @nullable String lockSource, @nullable String runDir, IGhostlockCallback callback, IGhostlockStatusCallback statusCallback) = 2;
 
     /* Crash evidence: the shell can read the boot-reason properties and the
      * pstore nodes that an app cannot. The pstore names are a fixed allowlist
@@ -38,8 +38,8 @@ interface IGhostlockUserService {
      * user's vr.ko tag-clear choice (auto/on/off), passed to the tool as
      * --vr-tag-clear; it applies the same preference the native backend
      * reads from GHOSTLOCK_VRKO_TAG_CLEAR. */
-    void runTimer(in String profileJson, in String mode, in String[] targets,
-                  in String vrTagClear, IGhostlockCallback callback) = 7;
+    void runTimer(in String runJson, in String mode, in String[] targets,
+                  IGhostlockCallback callback) = 7;
 
     /* The post-W1 carrier-node selection answer; the service writes the
      * protocol line into the running native process's stdin. */

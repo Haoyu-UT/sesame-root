@@ -14,9 +14,6 @@ import java.io.File
  * every target.
  */
 object GuardHelperAssets {
-    /** The variable the native reads into RuntimeConfig::guard_helper_dir. */
-    const val ENV_DIR = "GHOSTLOCK_GUARD_HELPER_DIR"
-
     /** The KMIs for which a helper asset is bundled (same set as sgpatch). */
     val KMIS = listOf(
         "android12-5.10", "android13-5.15", "android14-6.1", "android15-6.6",

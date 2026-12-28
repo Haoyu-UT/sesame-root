@@ -16,6 +16,9 @@ internal object TimerVerdict {
     /** A hit: the fake cred page is held by the parked process. */
     const val Success = 0
 
+    /** A clean failure: the tool exited without parking anything. */
+    const val CleanFailure = 1
+
     /** A parked failure: reboot is the only cleanup. */
     const val ParkedFailure = 2
 
@@ -61,6 +64,7 @@ internal object TimerVerdict {
         }
         return when (parts[2].toIntOrNull()) {
             Success -> Success
+            CleanFailure -> CleanFailure
             ParkedFailure -> ParkedFailure
             LayoutLost -> LayoutLost
             TimingMiss -> TimingMiss

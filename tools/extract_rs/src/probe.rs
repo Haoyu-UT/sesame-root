@@ -2,7 +2,7 @@
 //! --probe-stride`) driven by the interactive CLI: spawn, parse the `[stride]`
 //! evidence lines, and turn them into the app's recommendation shape.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -300,47 +300,61 @@ pub struct ProbeRun {
     pub timed_out: bool,
 }
 
-/// Run `libghostlock.so --ghostlock-app-call --enable-status-record
-/// --probe-stride` with the length-prefixed transport document on stdin.
-/// Output lines are streamed to [log] as they arrive.
+/// Run `libghostlock.so --run <run.json> --probe-stride` with the transport
+/// document wrapped in a minimal run envelope (endgame shell: the probe
+/// returns before W1 and needs no handoff targets). Output lines are streamed
+/// to [log] as they arrive.
 pub fn run_native_probe(
     binary: &Path,
     document: &str,
     timeout: Duration,
     log: &mut dyn FnMut(&str),
 ) -> Result<ProbeRun> {
-    let bytes = document.as_bytes();
-    if bytes.len() > 1 << 20 {
+    if document.len() > 1 << 20 {
         return Err(ExtractError::new(format!(
-            "profile document is {} bytes; the native frame limit is 1 MiB",
-            bytes.len()
+            "profile document is {} bytes; the native document limit is 1 MiB",
+            document.len()
         )));
     }
-    let mut child = Command::new(binary)
-        .args([
-            "--ghostlock-app-call",
-            "--enable-status-record",
-            "--probe-stride",
-        ])
-        .stdin(Stdio::piped())
+    let mut value: serde_json::Value = serde_json::from_str(document).map_err(|err| {
+        ExtractError::new(format!("the probe document is not JSON: {err}"))
+    })?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| ExtractError::new("the probe document is not an object"))?;
+    object.insert("mode".to_string(), serde_json::json!("ghostlock"));
+    object.insert("backend".to_string(), serde_json::json!("libghostlock.so"));
+    object.insert("endgame".to_string(), serde_json::json!("shell"));
+    object.insert("status_record".to_string(), serde_json::json!(false));
+    let run_path = std::env::temp_dir().join(format!(
+        "ghostlock-probe-run-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let encoded = serde_json::to_vec_pretty(&value)
+        .map_err(|err| ExtractError::new(format!("cannot encode the probe document: {err}")))?;
+    std::fs::write(&run_path, encoded).map_err(|err| {
+        ExtractError::new(format!("cannot write {}: {err}", run_path.display()))
+    })?;
+    let mut child = match Command::new(binary)
+        .args(["--run", &run_path.to_string_lossy(), "--probe-stride"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| {
-            ExtractError::new(format!(
+    {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = std::fs::remove_file(&run_path);
+            return Err(ExtractError::new(format!(
                 "cannot start native probe {}: {err}",
                 binary.display()
-            ))
-        })?;
-    {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ExtractError::new("native probe stdin unavailable"))?;
-        let length = bytes.len() as u32;
-        stdin.write_all(&length.to_be_bytes())?;
-        stdin.write_all(bytes)?;
-    }
+            )));
+        }
+    };
     let stdout = child
         .stdout
         .take()
@@ -400,6 +414,7 @@ pub fn run_native_probe(
         log(&line);
         lines.push(line);
     }
+    let _ = std::fs::remove_file(&run_path);
     Ok(ProbeRun {
         exit: status.and_then(|done| done.code()),
         lines,

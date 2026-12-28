@@ -160,13 +160,6 @@ interface GhostlockRepository {
     fun mergedProfileDocument(): String?
 
     /**
-     * The canonical backend document for the timer tool (CVE-2026-98260), or
-     * null when the resolved profile carries no `timer` block. That null
-     * is the timer entry's applicability fact.
-     */
-    fun timerProfileDocument(): String?
-
-    /**
      * Delivers the timer tool over Shizuku and runs its safe `probe` mode
      * (release/document validation, no root, no reboot risk). Returns the
      * tool's exit code.

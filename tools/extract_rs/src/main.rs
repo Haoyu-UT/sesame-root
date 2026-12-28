@@ -57,7 +57,7 @@ use ghostlock_extract::vendor_boot::{
 #[command(
     name = "ghostlock-extract",
     about = "Extract GhostLock kernel offsets from boot.img / arm64 Image / payload.bin / OTA URL",
-    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract --resolve-profile profile.conf --out transport.json\n  ghostlock-extract --cut-run profile.conf --allow-pipeline ghostlock --out run.json\n  ghostlock-extract --resolve-handoff manifest.json --out handoff.json\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
+    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract --cut-run profile.conf --allow-pipeline ghostlock --out run.json\n  ghostlock-extract --resolve-handoff manifest.json --out handoff.json\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
 )]
 struct Cli {
     /// boot.img, raw arm64 Image, gzip Image, payload.bin, OTA ZIP, or http(s) OTA URL
@@ -250,12 +250,6 @@ struct Cli {
     /// ask for missing sidecar images, the lock plan/source and the stride
     #[arg(long)]
     interactive: bool,
-    /// resolve a v4 HOCON profile into the native transport JSON
-    /// (--load-prebuilt-profile input): reduce devices, fill execution defaults,
-    /// validate, prompt for the run choices (route, carrier, lock source) and
-    /// write the canonical JSON to --out (or stdout)
-    #[arg(long, value_name = "PROFILE")]
-    resolve_profile: Option<PathBuf>,
     /// verify a v4 profile document (HOCON or JSON; '-' reads stdin) with the
     /// app's run-time rules; exit 0 when valid, 1 when it has errors. --format
     /// json prints the report as JSON (`errors`, `pipeline_order`,
@@ -271,7 +265,7 @@ struct Cli {
     /// (the generation flow's probe frame)
     #[arg(long)]
     allow_null_stride: bool,
-    /// directory searched for `include` targets of --resolve-profile
+    /// directory searched for `include` targets of --cut-run
     /// (default: the profile's own directory)
     #[arg(long, value_name = "DIR")]
     include_dir: Option<PathBuf>,
@@ -344,6 +338,21 @@ struct Cli {
     /// --cut-run: enable the status-record channel
     #[arg(long)]
     status_record: bool,
+    /// --cut-run: a file of staged handoff targets (`kind|package|source|kmi`
+    /// lines, attempt order) embedded as `handoff.targets`
+    #[arg(long, value_name = "FILE")]
+    handoff_targets_file: Option<PathBuf>,
+    /// with --resolve-handoff: stage the feasible targets into --stage-dir and
+    /// write them into this run document's `handoff.targets`
+    #[arg(long, value_name = "RUN_JSON")]
+    apply_run: Option<PathBuf>,
+    /// stamp the runner context (work, status_record, handoff targets) into an
+    /// existing run-contract document (the app/service and CLI staging path)
+    #[arg(long, value_name = "RUN_JSON")]
+    stamp_run: Option<PathBuf>,
+    /// with --resolve-handoff --apply-run: the staging directory
+    #[arg(long, value_name = "DIR")]
+    stage_dir: Option<PathBuf>,
     /// interactive prompt protocol: text (terminal menus on stderr, answers on
     /// stdin) or json (one JSON object per line on stdout, answers on stdin)
     #[arg(long, value_parser = ["text", "json"], default_value = "text")]
@@ -4575,64 +4584,6 @@ fn run_interactive(cli: &mut Cli) -> Result<i32> {
     outcome
 }
 
-/// `--resolve-profile`: cut a v4 HOCON profile into the native transport JSON,
-/// prompting for the run choices (route, carrier, lock source) when needed.
-fn run_resolve_profile(cli: &Cli) -> Result<i32> {
-    let path = cli
-        .resolve_profile
-        .as_ref()
-        .ok_or_else(|| ExtractError::new("--resolve-profile requires a profile path"))?;
-    let release = running_kernel_release()
-        .ok_or_else(|| ExtractError::new("cannot determine the running kernel release"))?;
-    let devices = if let Some(device) = cli.device.as_deref() {
-        vec![device.to_string()]
-    } else {
-        detect_device_candidates_props()
-    };
-    let soc_family = cli
-        .soc_family
-        .clone()
-        .or_else(detect_soc_family_props)
-        .unwrap_or_else(|| "unknown".to_string());
-    let mut request = cut::CutRequest::new(release.clone(), devices, soc_family);
-    request.route = cli.route.clone();
-    request.carrier = cli.carrier.clone();
-    request.lock_source = cli.lock_source.clone();
-    let stdin = std::io::stdin();
-    let stderr = std::io::stderr();
-    let mut reader = stdin.lock();
-    let mut writer = stderr.lock();
-    let mut prompter = cut::TerminalPrompter::new(&mut reader, &mut writer);
-    let result = cut::resolve_profile_file(
-        path,
-        cli.include_dir.as_deref(),
-        &request,
-        &mut prompter,
-    )?;
-    drop(prompter);
-    drop(writer);
-    eprintln!(
-        "info: profile resolved: release={} device={} route={} carrier={} lock_source={} pipeline=ghostlock",
-        release,
-        result.device.as_deref().unwrap_or("(none)"),
-        result.route,
-        result.carrier,
-        if result.lock_source.is_empty() {
-            "(none)"
-        } else {
-            result.lock_source.as_str()
-        },
-    );
-    if let Some(out) = &cli.out {
-        std::fs::write(out, result.json.as_bytes())
-            .map_err(|err| ExtractError::new(format!("{}: {err}", out.display())))?;
-        eprintln!("info: transport document written to {}", out.display());
-    } else {
-        print!("{}", result.json);
-    }
-    Ok(0)
-}
-
 /// `--resolve-handoff`: resolve the root-manager handoff from a package
 /// manifest (the front end's package/APK listing): scan the payloads, derive
 /// the device KMI, apply the feasibility rules and print the report.
@@ -4674,6 +4625,50 @@ fn run_resolve_handoff(cli: &Cli) -> Result<i32> {
         let mut prompter = cut::TerminalPrompter::new(&mut reader, &mut writer);
         handoff::resolve_manifest(&manifest, &mut prompter, !cli.no_prompt)?
     };
+    if let Some(run_path) = cli.apply_run.as_deref() {
+        let stage_dir = cli.stage_dir.as_deref().ok_or_else(|| {
+            ExtractError::new("--apply-run requires --stage-dir <dir>")
+        })?;
+        if report.feasible.is_empty() {
+            let verdicts = if report.verdicts.is_empty() {
+                "no root manager package found".to_string()
+            } else {
+                report
+                    .verdicts
+                    .iter()
+                    .map(|verdict| {
+                        format!("{}:{} — {}", verdict.kind, verdict.package, verdict.reason)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            return Err(ExtractError::new(format!(
+                "no feasible root manager: {verdicts}"
+            )));
+        }
+        let staged = handoff::stage_targets(&report, &manifest, stage_dir)?;
+        if staged.is_empty() {
+            let verdicts = report
+                .feasible
+                .iter()
+                .map(|target| {
+                    format!("{}:{} — {}", target.kind, target.package, target.reason)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ExtractError::new(format!(
+                "no handoff target could be staged: {verdicts}"
+            )));
+        }
+        handoff::apply_run(run_path, &staged)?;
+        eprintln!(
+            "info: handoff applied: {} target(s) -> {}",
+            staged.len(),
+            run_path.display()
+        );
+    } else if cli.stage_dir.is_some() {
+        return Err(ExtractError::new("--stage-dir requires --apply-run <run.json>"));
+    }
     let json = handoff::report_json(&report)?;
     emit_output(cli, &json)?;
     Ok(0)
@@ -4682,6 +4677,77 @@ fn run_resolve_handoff(cli: &Cli) -> Result<i32> {
 /// `--cut-run`: cut a v4 profile into the run-contract document (run.json)
 /// for any pipeline: validate, select the pipeline/operation, ask the choices
 /// for it and render the canonical JSON with the run envelope.
+fn work_paths(cli: &Cli) -> Option<cut::WorkPaths> {
+    cli.run_work_dir.as_deref().map(|dir| cut::WorkPaths {
+        dir: dir.to_string(),
+        debug: cli.run_debug_dir.clone(),
+        ksu_log: cli.run_ksu_log.clone(),
+        run_dir: cli.run_output_dir.clone(),
+        tuning: cli.run_tuning.clone(),
+        guard_assets: cli.guard_assets.clone(),
+    })
+}
+
+fn parse_handoff_targets_file(path: &Path) -> Result<Vec<cut::HandoffTargetInput>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?;
+    let mut targets = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(4, '|').collect();
+        if parts.len() != 4 {
+            return Err(ExtractError::new(format!(
+                "{}:{}: expected kind|package|source|kmi",
+                path.display(),
+                number + 1
+            )));
+        }
+        targets.push(cut::HandoffTargetInput {
+            kind: parts[0].to_string(),
+            package: parts[1].to_string(),
+            source: parts[2].to_string(),
+            kmi: if parts[3].is_empty() {
+                None
+            } else {
+                Some(parts[3].to_string())
+            },
+        });
+    }
+    Ok(targets)
+}
+
+/// `--stamp-run`: write the runner-filled context (work, status_record, the
+/// staged handoff targets) into an existing run-contract document.
+fn run_stamp_run(cli: &Cli) -> Result<i32> {
+    let path = cli
+        .stamp_run
+        .as_ref()
+        .ok_or_else(|| ExtractError::new("--stamp-run requires a run document path"))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?;
+    let node = parse_verify_document(&text, None)?;
+    let targets = match cli.handoff_targets_file.as_deref() {
+        Some(file) => parse_handoff_targets_file(file)?,
+        None => Vec::new(),
+    };
+    let status_record = if cli.status_record { Some(true) } else { None };
+    let work = work_paths(cli);
+    let rendered = cut::stamp_run_document(&node, work.as_ref(), status_record, &targets)?;
+    let out = cli.out.as_deref().unwrap_or(path);
+    std::fs::write(out, rendered.as_bytes())
+        .map_err(|err| ExtractError::new(format!("{}: {err}", out.display())))?;
+    eprintln!(
+        "info: run document stamped: work={} targets={} -> {}",
+        work.as_ref().map(|w| w.dir.as_str()).unwrap_or("(none)"),
+        targets.len(),
+        out.display()
+    );
+    Ok(0)
+}
+
 fn run_cut_run(cli: &Cli) -> Result<i32> {
     let path = cli
         .cut_run
@@ -4719,14 +4785,26 @@ fn run_cut_run(cli: &Cli) -> Result<i32> {
     request.stage_plan = cli.stage_plan.clone();
     request.stage_variant = cli.stage_variant.clone();
     request.status_record = cli.status_record;
-    request.work = cli.run_work_dir.as_deref().map(|dir| cut::WorkPaths {
-        dir: dir.to_string(),
-        debug: cli.run_debug_dir.clone(),
-        ksu_log: cli.run_ksu_log.clone(),
-        run_dir: cli.run_output_dir.clone(),
-        tuning: cli.run_tuning.clone(),
-        guard_assets: cli.guard_assets.clone(),
-    });
+    if let Some(file) = cli.handoff_targets_file.as_deref() {
+        request.handoff_targets = parse_handoff_targets_file(file)?;
+    }
+    request.work = work_paths(cli);
+    let stdin_profile = if path == Path::new("-") {
+        use std::io::Read;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|err| ExtractError::new(format!("stdin: {err}")))?;
+        Some(parse_verify_document(&text, None)?)
+    } else {
+        None
+    };
+    let cut_with = |prompter: &mut dyn cut::Prompter| -> Result<cut::CutRunResult> {
+        match &stdin_profile {
+            Some(node) => cut::cut_run_node(node.clone(), &request, prompter),
+            None => cut::cut_run_file(path, cli.include_dir.as_deref(), &request, prompter),
+        }
+    };
     let result = if cli.interactive_protocol == "json" {
         if cli.out.is_none() {
             return Err(ExtractError::new("--interactive-protocol json requires --out"));
@@ -4736,14 +4814,14 @@ fn run_cut_run(cli: &Cli) -> Result<i32> {
         let mut reader = stdin.lock();
         let mut writer = stdout.lock();
         let mut prompter = cut::JsonPrompter::new(&mut reader, &mut writer);
-        cut::cut_run_file(path, cli.include_dir.as_deref(), &request, &mut prompter)?
+        cut_with(&mut prompter)?
     } else {
         let stdin = std::io::stdin();
         let stderr = std::io::stderr();
         let mut reader = stdin.lock();
         let mut writer = stderr.lock();
         let mut prompter = cut::TerminalPrompter::new(&mut reader, &mut writer);
-        cut::cut_run_file(path, cli.include_dir.as_deref(), &request, &mut prompter)?
+        cut_with(&mut prompter)?
     };
     eprintln!(
         "info: run cut: release={} device={} pipeline={} mode={} backend={} endgame={} route={} carrier={} lock_source={}",
@@ -4844,27 +4922,22 @@ fn main() {
         eprintln!("error: --interactive requires --format conf");
         std::process::exit(2);
     }
-    if cli.resolve_profile.is_some() && cli.interactive {
-        eprintln!("error: --resolve-profile cannot be combined with --interactive");
-        std::process::exit(2);
-    }
     if cli.verify_profile.is_some()
         && (cli.interactive
-            || cli.resolve_profile.is_some()
             || cli.cut_run.is_some()
             || cli.resolve_handoff.is_some()
             || cli.image.is_some())
     {
         eprintln!(
-            "error: --verify-profile cannot be combined with an image, --interactive, --resolve-profile, --cut-run or --resolve-handoff"
+            "error: --verify-profile cannot be combined with an image, --interactive, --cut-run or --resolve-handoff"
         );
         std::process::exit(2);
     }
     if (cli.cut_run.is_some() || cli.resolve_handoff.is_some())
-        && (cli.interactive || cli.resolve_profile.is_some() || cli.image.is_some())
+        && (cli.interactive || cli.image.is_some())
     {
         eprintln!(
-            "error: --cut-run and --resolve-handoff cannot be combined with an image, --interactive or --resolve-profile"
+            "error: --cut-run and --resolve-handoff cannot be combined with an image or --interactive"
         );
         std::process::exit(2);
     }
@@ -4872,14 +4945,30 @@ fn main() {
         eprintln!("error: --cut-run and --resolve-handoff are separate commands");
         std::process::exit(2);
     }
+    if cli.stamp_run.is_some()
+        && (cli.interactive
+            || cli.cut_run.is_some()
+            || cli.resolve_handoff.is_some()
+            || cli.verify_profile.is_some()
+            || cli.image.is_some())
+    {
+        eprintln!(
+            "error: --stamp-run cannot be combined with another command or an image"
+        );
+        std::process::exit(2);
+    }
+    if cli.apply_run.is_some() && cli.resolve_handoff.is_none() {
+        eprintln!("error: --apply-run requires --resolve-handoff");
+        std::process::exit(2);
+    }
     let outcome = if let Some(path) = cli.verify_profile.as_deref() {
         run_verify_profile(&cli, path)
+    } else if cli.stamp_run.is_some() {
+        run_stamp_run(&cli)
     } else if cli.resolve_handoff.is_some() {
         run_resolve_handoff(&cli)
     } else if cli.cut_run.is_some() {
         run_cut_run(&cli)
-    } else if cli.resolve_profile.is_some() {
-        run_resolve_profile(&cli)
     } else if cli.interactive {
         run_interactive(&mut cli)
     } else {

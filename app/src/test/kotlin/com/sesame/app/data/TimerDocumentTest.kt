@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.core.content.edit
 import com.sesame.app.data.profile.Timer98260
 import kotlinx.coroutines.runBlocking
+import java.io.File
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -58,14 +59,42 @@ class TimerDocumentTest {
         )
     }
 
+    /** The run document the timer route cuts for [controller]'s profile. */
+    private suspend fun timerRunDocument(
+        controller: AndroidProfileConfigController,
+        release: String,
+    ): JSONObject? {
+        val config = controller.load(release)
+        if (config.routeCandidates.none { it.timer }) return null
+        val source = controller.nativeSourceDocument(config, emptyList()) ?: return null
+        val out = File.createTempFile("timer-run", ".json").apply { deleteOnExit() }
+        val mode = if (config.kdp) "timer_kdp" else "timer"
+        val text = runCatching {
+            RunDocumentCutter.cut(
+                String(source.bytes, Charsets.UTF_8),
+                RunDocumentCutter.Options(
+                    mode = mode,
+                    endgame = "handoff",
+                    release = release,
+                    deviceCandidates = listOf("diting", "a16"),
+                    socFamily = "qcom",
+                ),
+                out,
+            )
+        }.getOrNull() ?: return null
+        return JSONObject(text)
+    }
+
     @Test
-    fun `the diting document carries the timer block and the exact release`() {
-        val text = controllerFor(ditingFile).renderTimerDocument(diting)
-        assertNotNull("no timer document for $diting", text)
-        val json = JSONObject(text!!)
-        assertTrue("the timer block is missing", json.has("timer"))
+    fun `the diting document carries the timer block and the exact release`() = runBlocking {
+        val json = timerRunDocument(controllerFor(ditingFile), diting)
+        assertNotNull("no timer document for $diting", json)
+        assertTrue("the timer block is missing", json!!.has("timer"))
         assertEquals(diting, json.getString("release"))
         assertEquals("core_state", json.getJSONObject("timer").getString("trigger"))
+        assertEquals("timer", json.getString("mode"))
+        assertEquals("libtimer.so", json.getString("backend"))
+        assertEquals("handoff", json.getString("endgame"))
         /* One document for every backend: the engine blocks are siblings and
          * the tool reads only `timer` (plus the shared `kernel` facts). */
         assertTrue(json.has("kernel"))
@@ -75,9 +104,9 @@ class TimerDocumentTest {
     }
 
     @Test
-    fun `a KDP profile produces no timer document`() {
+    fun `a KDP profile produces no timer document`() = runBlocking {
         val a16 = "6.12.23-android16-5-abA165MUBS6CYL1-4k"
-        assertNull(controllerFor("$a16.conf").renderTimerDocument(a16))
+        assertNull(timerRunDocument(controllerFor("$a16.conf"), a16))
     }
 
     private fun kdpSafeTimerDocument(): ValueMap {
@@ -142,23 +171,24 @@ class TimerDocumentTest {
             config.routeCandidates.any { it.name == Timer98260.BLOCK_KEY && it.timer },
         )
         assertTrue(controller.selectRoute(a16, Timer98260.BLOCK_KEY))
-        assertEquals("kdp", controller.timerMode(a16))
-        val text = controller.renderTimerDocument(a16)
-        assertNotNull(text)
-        val json = JSONObject(text!!)
-        assertTrue(json.has("timer"))
+        assertTrue(config.kdp)
+        val json = timerRunDocument(controller, a16)
+        assertNotNull(json)
+        assertTrue(json!!.has("timer"))
         assertEquals(a16, json.getString("release"))
         assertEquals("killable", json.getJSONObject("timer").getString("trigger"))
+        assertEquals("timer_kdp", json.getString("mode"))
+        assertEquals("libtimer.so", json.getString("backend"))
     }
 
     @Test
-    fun `a profile without a timer block produces no document`() {
+    fun `a profile without a timer block produces no document`() = runBlocking {
         val entry = builtinEntries().firstOrNull { candidate ->
             candidate.file != ditingFile &&
                 AssetConfigLoader(context).load("kernel_profiles/${candidate.file}")
                     .let { !it.contains(Timer98260.BLOCK_KEY) }
         }
-        if (entry == null) return
-        assertNull(controllerFor(entry.file).renderTimerDocument(entry.release))
+        if (entry == null) return@runBlocking
+        assertNull(timerRunDocument(controllerFor(entry.file), entry.release))
     }
 }

@@ -33,4 +33,30 @@ internal object RunVerdict {
      *  never remapped. */
     fun effective(code: Int, layoutErrorSeen: Boolean): Int =
         if (code != 0 && layoutErrorSeen) LayoutLost else code
+
+    private val GlkVerdict = Regex("(?m)^GLKVERDICT 1 (\\d+)\\s*$")
+
+    /** One `GLKVERDICT 1 <code>` record line (either stream). */
+    fun isGlkVerdictLine(line: String): Boolean =
+        Regex("^GLKVERDICT 1 \\d+\\s*$")
+            .matches(line.replace(AnsiEscape, "").trim())
+
+    /** The run contract's terminal record on stderr (stripped of ANSI). */
+    fun parseGlkVerdict(text: String): Int? =
+        GlkVerdict.findAll(text.replace(AnsiEscape, "")).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()
+
+    /**
+     * Map the backend's exit code and `GLKVERDICT` record onto the app's exit
+     * convention: 0 success, 5 layout lost (contract code 4), non-zero
+     * otherwise. A record wins over the process exit code (a parked success
+     * never exits).
+     */
+    fun fromContract(exitCode: Int, log: String): Int {
+        val verdict = parseGlkVerdict(log) ?: return effective(exitCode, log.replace(AnsiEscape, "").contains(CarrierLayoutError))
+        return when (verdict) {
+            0 -> 0
+            4, 5 -> LayoutLost
+            else -> if (exitCode != 0) exitCode else 1
+        }
+    }
 }

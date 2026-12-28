@@ -314,6 +314,105 @@ pub fn resolve_profile_node(
     })
 }
 
+/// Validate the handoff targets and build the `handoff` envelope block
+/// (`{ "targets": [ {kind, package, source, kmi} ] }`).
+pub fn handoff_targets_node(targets: &[HandoffTargetInput]) -> Result<Node> {
+    let mut nodes = Vec::with_capacity(targets.len());
+    for target in targets {
+        if target.kind != "ksu" && target.kind != "magisk" {
+            return Err(ExtractError::new(format!(
+                "handoff target kind '{}' is not ksu|magisk",
+                target.kind
+            )));
+        }
+        if target.package.is_empty() || target.source.is_empty() {
+            return Err(ExtractError::new(
+                "handoff target package and source are required",
+            ));
+        }
+        for field in [&target.kind, &target.package, &target.source] {
+            if field.contains('|') || !safe_script_text(field) {
+                return Err(ExtractError::new(
+                    "handoff target contains '|', a quote or a newline",
+                ));
+            }
+        }
+        if let Some(kmi) = &target.kmi {
+            if kmi.contains('|') || !safe_script_text(kmi) {
+                return Err(ExtractError::new(
+                    "handoff target contains '|', a quote or a newline",
+                ));
+            }
+        }
+        nodes.push(Node::Obj(vec![
+            ("kind".to_string(), Node::Str(target.kind.clone())),
+            ("package".to_string(), Node::Str(target.package.clone())),
+            ("source".to_string(), Node::Str(target.source.clone())),
+            (
+                "kmi".to_string(),
+                match &target.kmi {
+                    Some(kmi) => Node::Str(kmi.clone()),
+                    None => Node::Null,
+                },
+            ),
+        ]));
+    }
+    Ok(Node::Obj(vec![(
+        "targets".to_string(),
+        Node::Array(nodes),
+    )]))
+}
+
+/// Overwrite the runner-filled parts of an existing run document: the `work`
+/// block, `status_record` and `handoff.targets`; every other key is kept.
+pub fn stamp_run_document(
+    node: &Node,
+    work: Option<&WorkPaths>,
+    status_record: Option<bool>,
+    handoff_targets: &[HandoffTargetInput],
+) -> Result<String> {
+    let mut resolved = node.clone();
+    if let Some(work) = work {
+        let leaf = |value: &Option<String>| match value {
+            Some(text) => Node::Str(text.clone()),
+            None => Node::Null,
+        };
+        set_member(
+            &mut resolved,
+            "work",
+            Node::Obj(vec![
+                ("dir".to_string(), Node::Str(work.dir.clone())),
+                ("debug".to_string(), leaf(&work.debug)),
+                ("ksu_log".to_string(), leaf(&work.ksu_log)),
+                ("run_dir".to_string(), leaf(&work.run_dir)),
+                ("tuning".to_string(), leaf(&work.tuning)),
+                ("guard_assets".to_string(), leaf(&work.guard_assets)),
+            ]),
+        );
+    }
+    if let Some(status) = status_record {
+        set_member(&mut resolved, "status_record", Node::Bool(status));
+    }
+    if !handoff_targets.is_empty() {
+        if matches!(member(&resolved, "endgame"), Some(Node::Str(endgame)) if endgame == "shell")
+        {
+            return Err(ExtractError::new(
+                "a run with endgame=shell carries no handoff targets",
+            ));
+        }
+        set_member(
+            &mut resolved,
+            "handoff",
+            handoff_targets_node(handoff_targets)?,
+        );
+    }
+    Ok(transport::render_canonical_json(&resolved))
+}
+
+fn safe_script_text(value: &str) -> bool {
+    !value.contains('\'') && !value.contains('\n') && !value.contains('\r')
+}
+
 fn check_release(document: &Node, release: &str) -> Result<()> {
     match member(document, "release") {
         Some(Node::Str(text)) if text == release => Ok(()),
@@ -527,6 +626,15 @@ pub struct WorkPaths {
 }
 
 /// The run-cut request: the profile cut plus the run envelope.
+/// One handoff target a caller already staged (the wire fields).
+#[derive(Clone, Debug)]
+pub struct HandoffTargetInput {
+    pub kind: String,
+    pub package: String,
+    pub source: String,
+    pub kmi: Option<String>,
+}
+
 pub struct CutRunRequest {
     pub release: String,
     pub devices: Vec<String>,
@@ -547,6 +655,8 @@ pub struct CutRunRequest {
     pub stage_variant: String,
     pub work: Option<WorkPaths>,
     pub status_record: bool,
+    /// Feasible handoff targets the caller staged, in attempt order.
+    pub handoff_targets: Vec<HandoffTargetInput>,
 }
 
 impl CutRunRequest {
@@ -567,6 +677,7 @@ impl CutRunRequest {
             stage_variant: "full".to_string(),
             work: None,
             status_record: false,
+            handoff_targets: Vec::new(),
         }
     }
 }
@@ -614,9 +725,12 @@ fn validate_mode_rules(mode: &str, kdp: bool, request: &CutRunRequest) -> Result
                 "mode dirtyfrag_stage requires --stage-plan <path>",
             ));
         }
-        if !matches!(request.stage_variant.as_str(), "full" | "noshell" | "noscript") {
+        if !matches!(
+            request.stage_variant.as_str(),
+            "full" | "noshell" | "noscript" | "aux-install" | "laterestore"
+        ) {
             return Err(ExtractError::new(format!(
-                "unknown stage variant {} (full|noshell|noscript)",
+                "unknown stage variant {} (full|noshell|noscript|aux-install|laterestore)",
                 request.stage_variant
             )));
         }
@@ -825,6 +939,11 @@ pub fn cut_run_node(
         (mode, pipeline)
     };
 
+    if request.endgame == "shell" && !request.handoff_targets.is_empty() {
+        return Err(ExtractError::new(
+            "a run with endgame=shell carries no handoff targets",
+        ));
+    }
     let backend = backend_for_mode(&mode).expect("validated mode");
     let mut route = String::new();
     let mut carrier = String::new();
@@ -863,6 +982,12 @@ pub fn cut_run_node(
                 ("tuning".to_string(), leaf(&work.tuning)),
                 ("guard_assets".to_string(), leaf(&work.guard_assets)),
             ]),
+        ));
+    }
+    if !request.handoff_targets.is_empty() {
+        envelope.push((
+            "handoff".to_string(),
+            handoff_targets_node(&request.handoff_targets)?,
         ));
     }
     if mode == "dirtyfrag_stage" {
@@ -1334,5 +1459,41 @@ mod tests {
             new_value.as_object_mut().unwrap().remove(key);
         }
         assert_eq!(old_value, new_value);
+    }
+
+    #[test]
+    fn stamp_run_sets_work_status_and_handoff() {
+        let node = Node::Obj(vec![
+            ("mode".to_string(), Node::Str("ghostlock".to_string())),
+            ("endgame".to_string(), Node::Str("handoff".to_string())),
+        ]);
+        let work = WorkPaths {
+            dir: "/work".to_string(),
+            debug: Some("/work/debug".to_string()),
+            ksu_log: None,
+            run_dir: None,
+            tuning: None,
+            guard_assets: Some("/work/guard-assets".to_string()),
+        };
+        let targets = vec![HandoffTargetInput {
+            kind: "ksu".to_string(),
+            package: "me.weishu.kernelsu".to_string(),
+            source: "/work/ksu-0".to_string(),
+            kmi: Some("android12-5.10".to_string()),
+        }];
+        let json = stamp_run_document(&node, Some(&work), Some(true), &targets).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["mode"], "ghostlock");
+        assert_eq!(value["status_record"], true);
+        assert_eq!(value["work"]["dir"], "/work");
+        assert_eq!(value["work"]["ksu_log"], serde_json::Value::Null);
+        assert_eq!(value["work"]["guard_assets"], "/work/guard-assets");
+        assert_eq!(value["handoff"]["targets"][0]["source"], "/work/ksu-0");
+
+        let shell = Node::Obj(vec![
+            ("mode".to_string(), Node::Str("ghostlock".to_string())),
+            ("endgame".to_string(), Node::Str("shell".to_string())),
+        ]);
+        assert!(stamp_run_document(&shell, None, None, &targets).is_err());
     }
 }

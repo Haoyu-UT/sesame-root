@@ -10,6 +10,7 @@ import com.sesame.app.data.profile.MeasuredOverlay
 import com.sesame.app.data.profile.ModuleBlock
 import com.sesame.app.data.profile.OverlayFact
 import com.sesame.app.data.profile.PerDevicePhys
+import com.sesame.app.data.profile.ProfileDocument
 import com.sesame.app.data.profile.ProfileMerger
 import com.sesame.app.data.profile.ProfileResolver
 import com.sesame.app.data.profile.ProfileVerification
@@ -153,6 +154,7 @@ internal class AndroidProfileConfigController(
             dirtyFragOn = dirtyFragOn,
             pipelineOrder = pipelineOrder,
             requiresW1 = report.requiresW1,
+            kdp = ProfileResolver.kdpEnabled(full),
             module = module,
             invalidPaths = invalidPaths,
             slideLeak = ProfileResolver.hasSlideLeak(full),
@@ -422,30 +424,6 @@ internal class AndroidProfileConfigController(
      * applicability fact. The measured database is not merged: every timer
      * constant is profile data, and the tool re-checks its own invariants.
      */
-    /** The timer tool's mode: `kdp` on a KDP image (the pipe + UMH endgame),
-     *  `fake` otherwise. */
-    fun timerMode(release: String): String {
-        val full = resolve(release).profile
-        return if (full != null && ProfileResolver.kdpEnabled(full)) "kdp" else "fake"
-    }
-
-    fun renderTimerDocument(release: String): String? {
-        val resolved = resolve(release).profile ?: return null
-        if (resolved[Timer98260.BLOCK_KEY] !is Map<*, *>) return null
-        /* Way 2 is the product gate: the timer block and the shared kernel
-         * facts must supply the complete fake group. A real-only document is a
-         * lab document, not an app entry. */
-        val report = verifyProfile(resolved)
-        if (report.errors.isNotEmpty() || !report.timerSupported) return null
-        val view = resolved.copyValue().asValueMap() ?: return null
-        /* The tool refuses a document whose release differs from uname -r. */
-        view["release"] = release
-        /* The tool computes its own kernel VAs from `kernel.image_base` plus
-         * the image-relative offsets, so it reads the same transport document
-         * the ghostlock backend does — only its block matters. */
-        return ProfileTransport.render(view)
-    }
-
     /**
      * Restore the selected document's per-device entries into an export: the
      * resolved view carries the running device's single entry, while every
@@ -670,6 +648,24 @@ internal class AndroidProfileConfigController(
                 safeMode = safeMode,
                 lockSource = lockState(config.release)?.choice,
             ).toByteArray(Charsets.UTF_8),
+            overlay = overlay.records,
+        )
+    }
+
+    override fun nativeSourceDocument(
+        config: ProfileConfig,
+        measured: List<OverlayFact>,
+    ): NativeRunDocument? = synchronized(lock) {
+        val resolved = resolve(config.release).profile
+            ?: return@synchronized null
+        val overlay = MeasuredOverlay.apply(resolved, measured)
+        if (overlay.records.isNotEmpty() &&
+            verifyProfile(overlay.document).errors.isNotEmpty()
+        ) {
+            return@synchronized null
+        }
+        NativeRunDocument(
+            bytes = ProfileDocument.renderJson(overlay.document).toByteArray(Charsets.UTF_8),
             overlay = overlay.records,
         )
     }

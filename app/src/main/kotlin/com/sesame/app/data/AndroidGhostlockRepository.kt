@@ -1101,21 +1101,25 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             )
         }
 
-    override fun timerProfileDocument(): String? =
-        profileController.renderTimerDocument(deviceRelease())
-
     override suspend fun runTimerProbe(onLog: (String) -> Unit): Int = withContext(Dispatchers.IO) {
         withDebugAttackLog("timer-probe", onLog) { archivedLog, _, _, writeSidecar ->
             val release = deviceRelease()
-            val document = profileController.renderTimerDocument(release) ?: run {
+            val config = profileController.load(release)
+            if (config.routeCandidates.none { it.timer }) {
                 archivedLog("<s> error: no timer profile for $release")
                 return@withDebugAttackLog 1
             }
+            val source = profileController.nativeSourceDocument(config, emptyList())
+            if (source == null) {
+                archivedLog("<s> error: no timer profile for $release")
+                return@withDebugAttackLog 1
+            }
+            val document = String(source.bytes, StandardCharsets.UTF_8)
             writeSidecar("timer-profile.json", document.toByteArray(StandardCharsets.UTF_8))
             archivedLog(
                 "<s> timer document ${document.length}B sha256=${sha256Of(document)}",
             )
-            shizukuRunner.runTimer(document, "probe", emptyList(), "auto", archivedLog)
+            shizukuRunner.runTimer(document, "probe", emptyList(), archivedLog)
         }
     }
 
@@ -1154,9 +1158,30 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 }",
             )
             val release = deviceRelease()
-            val mode = profileController.timerMode(release)
-            val document = profileController.renderTimerDocument(release) ?: run {
+            val config = profileController.load(release)
+            if (config.routeCandidates.none { it.timer }) {
                 archivedLog("<s> error: no timer profile for $release")
+                return@withDebugAttackLog TimerVerdict.NotStarted
+            }
+            val source = profileController.nativeSourceDocument(config, emptyList())
+            if (source == null) {
+                archivedLog("<s> error: no timer profile for $release")
+                return@withDebugAttackLog TimerVerdict.NotStarted
+            }
+            val mode = if (config.kdp) "timer_kdp" else "timer"
+            val runFile = File(filesDir, "timer-run.json")
+            val document = try {
+                RunDocumentCutter.cut(
+                    String(source.bytes, StandardCharsets.UTF_8),
+                    RunDocumentCutter.Options(
+                        mode = mode,
+                        endgame = "handoff",
+                        release = release,
+                    ),
+                    runFile,
+                )
+            } catch (error: Exception) {
+                archivedLog("<s> error: ${error.message}")
                 return@withDebugAttackLog TimerVerdict.NotStarted
             }
             writeSidecar("timer-profile.json", document.toByteArray(StandardCharsets.UTF_8))
@@ -1184,7 +1209,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 document,
                 mode,
                 HandoffWire.encode(plan),
-                "auto",
                 archivedLog,
             )
         }
@@ -1234,16 +1258,14 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             archivedLog("<s> resolving profile")
             val release = System.getProperty("os.version", "").orEmpty()
             /* The Shizuku path runs GhostLock only (the order check below
-             * refuses a list without it); the document's `mode` carries that
-             * resolution so the native's cross-check covers this invocation too. */
-            val render = profileController.nativeDocumentWithOverlay(
+             * refuses a list without it); the service cuts the source document
+             * with the resolved choices and runs `--run`. */
+            val source = profileController.nativeSourceDocument(
                 config,
-                "ghostlock",
-                safeModeEnabled,
                 measuredFacts(release),
             )
-            render?.let { logOverlay(it.overlay, archivedLog, runDir) }
-            val profileBlob = render?.bytes
+            source?.let { logOverlay(it.overlay, archivedLog, runDir) }
+            val profileBlob = source?.bytes
             archivedLog(
                 "<s> profile resolved hasProfile=${config.hasProfile} " +
                     "blob=${profileBlob?.size ?: 0} invalid=${config.invalidPaths.size}",
@@ -1279,7 +1301,13 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     resetRunState()
                     shizukuRunner.run(
                         safeModeEnabled, profileBlob, debugDir,
-                        HandoffWire.encode(plan), archivedLog,
+                        HandoffWire.encode(plan),
+                        "ghostlock",
+                        nativeRouteOf(config),
+                        config.selectedCarrier,
+                        profileController.lockState(config.release)?.choice,
+                        runDir,
+                        archivedLog,
                         onStatus = { step, status ->
                             if (status == "disabled") clearRunState() else applyRunStatus(step, status)
                         },
@@ -1585,7 +1613,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
      * staged is dropped (and logged); an empty result is a run-start failure
      * past the precondition. The layout is one directory/file per target:
      * `ksu-<n>` for a ksud and `magiskbin` for the Magisk libs, so every entry
-     * of `GHOSTLOCK_HANDOFF_TARGETS` names a source this uid can read.
+     * of the run document's `handoff.targets` names a source this uid can read.
      */
     private suspend fun stageHandoffTargets(
         plan: HandoffResolution,
@@ -1639,6 +1667,30 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         staged
     }
 
+    /** The native route the current selections target (the picker's choice). */
+    private fun nativeRouteOf(config: ProfileConfig): String? =
+        config.route ?: config.routeCandidates.firstOrNull { !it.timer }?.name
+
+    /**
+     * Stages the bundled vendor-guard helpers into one runner-owned directory
+     * (`work.guard_assets`): the per-KMI SecureGuard patches and the vivo guard
+     * neutralisation helpers. Automatic, no user choice; null when the APK
+     * bundles none.
+     */
+    private fun stageGuardAssets(workDir: File): String? {
+        val dir = File(workDir, "guard-assets")
+        val sgpatch = SgpatchAssets.stage(appContext, dir)
+        val helper = GuardHelperAssets.stage(appContext, dir)
+        return if (sgpatch != null || helper != null) dir.absolutePath else null
+    }
+
+    /** The staged handoff targets in `kind|package|source|kmi` wire lines. */
+    private fun writeHandoffTargetsFile(workDir: File, targets: List<HandoffTarget>): File {
+        val file = File(workDir, "handoff-targets.txt")
+        file.writeText(HandoffWire.encodeTargets(targets))
+        return file
+    }
+
     /** One resolved module-chain run: the staged pair. */
     private data class ModuleRun(
         val moduleFile: File,
@@ -1654,10 +1706,12 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     /** One native stage invocation (aux-install or the full run). */
     private suspend fun runStage(
+        config: ProfileConfig,
+        sourceJson: String,
         plan: File,
-        mode: String,
+        variant: String,
         onLog: (String) -> Unit,
-        /** The plan's staged targets, in attempt order (the root script's list). */
+        /** The staged targets, in attempt order (the root script's list). */
         targets: List<HandoffTarget>,
         /**
          * The staged switch module's file. The root script reads its `.modinfo`
@@ -1669,45 +1723,44 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         ksuLog: File? = null,
     ): Int {
         val binary = File(appContext.applicationInfo.nativeLibraryDir, NativeBinaryName)
-        val command = ProcessBuilder(
-            binary.absolutePath,
-            "--dirtyfrag",
-            plan.absolutePath,
-            "--dirtyfrag-mode",
-            mode,
+        val targetsFile = writeHandoffTargetsFile(filesDir, targets)
+        val guardAssets = stageGuardAssets(filesDir)
+        val runFile = File(filesDir, "dirtyfrag-run.json")
+        RunDocumentCutter.cut(
+            sourceJson,
+            RunDocumentCutter.Options(
+                mode = "dirtyfrag_stage",
+                endgame = "handoff",
+                stagePlan = plan.absolutePath,
+                stageVariant = variant,
+                statusRecord = false,
+                work = RunDocumentCutter.Work(
+                    dir = filesDir.absolutePath,
+                    ksuLog = ksuLog?.absolutePath,
+                    guardAssets = guardAssets,
+                ),
+                handoffTargetsFile = targetsFile.absolutePath,
+                release = config.release,
+            ),
+            runFile,
         )
+        val command = ProcessBuilder(binary.absolutePath, "--run", runFile.absolutePath)
             .directory(filesDir)
             .redirectErrorStream(true)
             .apply {
-                environment()["GHOSTLOCK_HOME"] = filesDir.absolutePath
-                environment()["TMPDIR"] = filesDir.absolutePath
-                environment()["HOME"] = filesDir.absolutePath
-                /* The same SecureGuard patch set the W1 run stages: the
-                 * DirtyFrag stage also loads the SELinux policy and hands off
-                 * to a root manager (plan §17). */
-                SgpatchAssets.stage(appContext, File(filesDir, "sgpatch"))?.let {
-                    environment()[SgpatchAssets.ENV_DIR] = it.absolutePath
-                    if (SgpatchAssets.forceMarkerExists(appContext)) {
-                        environment()[SgpatchAssets.ENV_FORCE] = "1"
-                    }
-                }
-                /* The root script and its tail must be this stage's own; the
-                 * shared default file let a failed run show a previous run's
-                 * script lines (the same-named file is appended by every
-                 * DirtyFrag stage). */
-                if (ksuLog != null) {
-                    environment()["GHOSTLOCK_KSU_LOG"] = ksuLog.absolutePath
-                }
                 if (moduleKo != null) {
+                    /* App-only module pipeline: the root script reads the
+                     * staged switch module's .modinfo for the unload name. */
                     environment()["GHOSTLOCK_MODULE_KO"] = moduleKo.absolutePath
                 }
-                /* The ordered list is the transport; the native writes it, with
-                 * the script's other parameters, into the sidecar beside the
-                 * script — the init shell does not inherit this environment. */
-                environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(targets)
             }
-        val code = runProcess(command, onLog = onLog, captureOutput = true, timeoutSeconds = 120L)
-        onLog("<b> second way: dirtyfrag mode=$mode exited code=$code")
+        val code = runProcess(
+            command,
+            onLog = { line -> if (!RunVerdict.isGlkVerdictLine(line)) onLog(line) },
+            captureOutput = true,
+            timeoutSeconds = 120L,
+        )
+        onLog("<b> second way: dirtyfrag mode=$variant exited code=$code")
         return code
     }
 
@@ -1734,8 +1787,9 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         }
 
     private suspend fun runDirtyfragStage(
+        config: ProfileConfig,
+        sourceJson: String,
         onLog: (String) -> Unit,
-        debugDir: String?,
         targets: List<HandoffTarget>,
         run: ModuleRun? = null,
     ): Int {
@@ -1801,6 +1855,8 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 )
                 val installCode =
                     runStage(
+                        config,
+                        sourceJson,
                         installPlan,
                         "aux-install",
                         onLog,
@@ -1863,6 +1919,8 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             }
             onLog("<k> second way: mode=$dirtyfragMode")
             return runStage(
+                config,
+                sourceJson,
                 plan,
                 dirtyfragMode,
                 onLog,
@@ -2070,27 +2128,60 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 onLog("<k> pipeline=$selected (profile order)")
                 selected
             }
+            /* The cut input: the resolved document with the measured overlay
+             * applied; one source document feeds every stage of the run. */
+            val source = profileController.nativeSourceDocument(
+                config,
+                measuredFacts(release),
+            ) ?: error("profile is unavailable for $release")
+            logOverlay(source.overlay, onLog, runDir)
+            val sourceJson = String(source.bytes, StandardCharsets.UTF_8)
+            logProfileDigest(onLog, source.bytes)
+            dumpRuntimeProfile(onLog, writeSidecar, release, source.bytes)
             /* The module chain has no W1: the module itself opens the permissive
              * window (the root script loads it first). Run the DirtyFrag stage
-             * directly — no native W1 invocation and no wire document. */
+             * directly — no native W1 invocation and no run document. */
             if (pipeline == "module") {
                 onLog("<b> pipeline=module: no W1; starting the DirtyFrag stage")
                 resetRunState()
                 val run = moduleRun ?: error("module pipeline selected without a staged pair")
-                val moduleCode = runDirtyfragStage(onLog, debugDir, targets, run)
+                val moduleCode = runDirtyfragStage(config, sourceJson, onLog, targets, run)
                 onLog("<b> pipeline=module: stage exited code=$moduleCode")
                 return moduleCode
             }
-            val render = profileController.nativeDocumentWithOverlay(
-                config,
-                pipeline,
-                safeModeEnabled,
-                measuredFacts(release),
-            ) ?: error("profile is unavailable for $release")
-            logOverlay(render.overlay, onLog, runDir)
-            val profileBlob = render.bytes
-            logProfileDigest(onLog, profileBlob)
-            dumpRuntimeProfile(onLog, writeSidecar, release, profileBlob)
+            val guardAssets = stageGuardAssets(workDir)
+            val handoffTargetsFile = if (pipeline == "ghostlock") {
+                writeHandoffTargetsFile(workDir, targets).absolutePath
+            } else {
+                /* The W1-only step hands off after the DirtyFrag stage, not here. */
+                null
+            }
+            val runFile = File(workDir, "run.json")
+            val runJson = RunDocumentCutter.cut(
+                sourceJson,
+                RunDocumentCutter.Options(
+                    mode = pipeline,
+                    endgame = "handoff",
+                    route = nativeRouteOf(config),
+                    carrier = config.selectedCarrier,
+                    lockSource = profileController.lockState(config.release)?.choice,
+                    safeMode = safeModeEnabled,
+                    statusRecord = true,
+                    work = RunDocumentCutter.Work(
+                        dir = workDir.absolutePath,
+                        debug = debugDir,
+                        ksuLog = ksuLog.absolutePath,
+                        runDir = runDir,
+                        guardAssets = guardAssets,
+                    ),
+                    handoffTargetsFile = handoffTargetsFile,
+                    release = config.release,
+                ),
+                runFile,
+            )
+            if (writeSidecar("run.json", runJson.toByteArray(StandardCharsets.UTF_8))) {
+                onLog("<k> run document written: run.json")
+            }
             val ksuOffset = AtomicLong()
             val nativeOffset = AtomicLong()
             val processRef = AtomicReference<Process?>(null)
@@ -2100,10 +2191,12 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             val routeCpus = java.util.Collections.newSetFromMap(
                 java.util.concurrent.ConcurrentHashMap<Int, Boolean>())
             val nativeSink: (String) -> Unit = { line ->
-                if (CarrierSelectionProtocol.isRequest(line)) {
-                    handleCarrierRequest(line, onCarrierRequest, processRef, onLog)
-                } else if (!handleStatusLine(line, processRef)) {
-                    onLog(line)
+                if (!RunVerdict.isGlkVerdictLine(line)) {
+                    if (CarrierSelectionProtocol.isRequest(line)) {
+                        handleCarrierRequest(line, onCarrierRequest, processRef, onLog)
+                    } else if (!handleStatusLine(line, processRef)) {
+                        onLog(line)
+                    }
                 }
                 val cpus = routeCpusFromLine(line)
                 if (cpus.isNotEmpty() && routeCpus.addAll(cpus)) {
@@ -2128,50 +2221,12 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 isDaemon = true
                 start()
             }
-            val argv = mutableListOf(
-                binary.absolutePath,
-                "--ghostlock-app-call",
-                "--enable-status-record",
-            )
-            if (pipeline == "dirtyfrag") {
-                /* Stop after W1 (SELinux permissive) and run the DirtyFrag stage. */
-                argv += "--w1-only"
-            }
-            if (!debugDir.isNullOrEmpty()) {
-                argv += listOf("--dump-kernel-log", debugDir)
-            }
+            val argv = mutableListOf(binary.absolutePath, "--run", runFile.absolutePath)
             val command = ProcessBuilder(argv)
                 .directory(workDir)
                 .redirectErrorStream(true)
                 .redirectOutput(nativeLog)
                 .apply {
-                    environment()["GHOSTLOCK_HOME"] = workDir.absolutePath
-                    environment()["TMPDIR"] = workDir.absolutePath
-                    environment()["HOME"] = workDir.absolutePath
-                    environment()["GHOSTLOCK_KSU_LOG"] = ksuLog.absolutePath
-                    /* The per-KMI SecureGuard patch modules; the root script's
-                     * gate picks by KMI and logs whichever outcome, and the run
-                     * continues (plan §17). Absent assets leave the variable
-                     * unset and the gate a no-op. */
-                    SgpatchAssets.stage(appContext, File(workDir, "sgpatch"))?.let {
-                        environment()[SgpatchAssets.ENV_DIR] = it.absolutePath
-                        if (SgpatchAssets.forceMarkerExists(appContext)) {
-                            environment()[SgpatchAssets.ENV_FORCE] = "1"
-                        }
-                    }
-                    GuardHelperAssets.stage(appContext, File(workDir, "guard-helper"))?.let {
-                        environment()[GuardHelperAssets.ENV_DIR] = it.absolutePath
-                    }
-                    /* The ordered handoff list: this process writes the root
-                     * script on the full chain paths and hands it to the
-                     * victim's shell; the sidecar beside the script carries the
-                     * same entries (the shell does not inherit this env). */
-                    environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(targets)
-                    /* The run folder the exporter zips whole: the native writes
-                     * the vr.ko diagnostic sidecar next to the log. */
-                    if (!runDir.isNullOrEmpty()) {
-                        environment()["GHOSTLOCK_RUN_DIR"] = runDir
-                    }
                     /* Only when it is provable: a missing anchor state file is
                      * then known to mean "no run since the reboot" instead of
                      * "cannot tell", which is what let a clean install never
@@ -2180,32 +2235,16 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                         environment()["GHOSTLOCK_ANCHOR_TRUSTED"] = "1"
                     }
                 }
-            onLog("<b> starting native: ${binary.absolutePath}")
+            onLog("<b> starting native: ${binary.absolutePath} --run ${runFile.absolutePath}")
             resetRunState()
+            val nativeCode: Int
             try {
-                val nativeCode = runProcess(
+                nativeCode = runProcess(
                     command,
                     onLog = {},
                     captureOutput = false,
-                    stdin = profileBlob,
-                    frameStdin = true,
                     onProcess = { processRef.set(it) },
                 )
-                onLog("<b> native exited code=$nativeCode")
-                if (pipeline == "dirtyfrag" && nativeCode == 0) {
-                    onLog("<b> pipeline=dirtyfrag: W1 done; starting the DirtyFrag stage")
-                    runDirtyfragStage(onLog, debugDir, targets)
-                } else {
-                    /* The legacy/root-child path can exit generically (255)
-                     * before the catalogued pipeline's exit-5 mapping is
-                     * reached; the carrier's own error line is the verdict. */
-                    val layoutLost = runCatching {
-                        nativeLog.useLines { lines ->
-                            lines.any(RunVerdict::isCarrierLayoutError)
-                        }
-                    }.getOrDefault(false)
-                    RunVerdict.effective(nativeCode, layoutLost)
-                }
             } finally {
                 withContext(Dispatchers.IO) {
                     tailer.interrupt()
@@ -2213,6 +2252,15 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     tailKsuLog(nativeLog, nativeOffset, onLog)
                     tailKsuLog(ksuLog, ksuOffset, ksuSink)
                 }
+            }
+            val logText = runCatching { nativeLog.readText() }.getOrDefault("")
+            val verdict = RunVerdict.fromContract(nativeCode, logText)
+            onLog("<b> native exited code=$nativeCode")
+            if (pipeline == "dirtyfrag" && verdict == 0) {
+                onLog("<b> pipeline=dirtyfrag: W1 done; starting the DirtyFrag stage")
+                runDirtyfragStage(config, sourceJson, onLog, targets)
+            } else {
+                verdict
             }
         } catch (error: CancellationException) {
             throw error
@@ -2544,34 +2592,10 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         onLog: (String) -> Unit = {},
         timeoutSeconds: Long = 300,
         captureOutput: Boolean = true,
-        stdin: ByteArray? = null,
-        frameStdin: Boolean = false,
         onProcess: ((Process) -> Unit)? = null,
     ): Int = runInterruptible(Dispatchers.IO) {
         val process = builder.start()
         synchronized(processes) { processes += process }
-        if (stdin != null) {
-            if (frameStdin) {
-                /* 4-byte big-endian length + payload, stdin kept open for the
-                 * status-record ACK channel. */
-                runCatching {
-                    val out = process.outputStream
-                    val length = stdin.size
-                    out.write(
-                        byteArrayOf(
-                            (length ushr 24).toByte(),
-                            (length ushr 16).toByte(),
-                            (length ushr 8).toByte(),
-                            length.toByte(),
-                        ),
-                    )
-                    out.write(stdin)
-                    out.flush()
-                }
-            } else {
-                runCatching { process.outputStream.use { it.write(stdin) } }
-            }
-        }
         onProcess?.invoke(process)
         val reader = if (captureOutput) Thread {
             try {

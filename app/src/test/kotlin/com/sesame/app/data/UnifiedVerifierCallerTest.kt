@@ -101,7 +101,27 @@ class UnifiedVerifierCallerTest {
         val timer = checkNotNull(document["timer"].asValueMap())
         timer["object_size"] = 8L // outside the verifier's 16..4096 range
         external.writeImportedProfile(HoconSupport.render(document))
-        val config = controller(external, ProfileSelection.External)
-        assertNull(config.renderTimerDocument(release))
+        val controller = controller(external, ProfileSelection.External)
+        val config = controller.load(release)
+        assertTrue(
+            "the verifier must report the timer field, invalidPaths=${config.invalidPaths}",
+            config.invalidPaths.any { it.startsWith("timer.object_size") },
+        )
+        val source = checkNotNull(controller.nativeSourceDocument(config, emptyList()))
+        val out = java.io.File.createTempFile("timer-verdict", ".json").apply { deleteOnExit() }
+        val cut = runCatching {
+            RunDocumentCutter.cut(
+                String(source.bytes, Charsets.UTF_8),
+                RunDocumentCutter.Options(
+                    mode = "timer",
+                    endgame = "handoff",
+                    release = release,
+                    deviceCandidates = listOf("diting"),
+                    socFamily = "qcom",
+                ),
+                out,
+            )
+        }
+        assertTrue("the cut must refuse the verifier-rejected timer", cut.isFailure)
     }
 }

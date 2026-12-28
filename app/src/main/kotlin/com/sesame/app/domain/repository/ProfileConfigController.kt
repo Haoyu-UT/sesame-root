@@ -126,6 +126,18 @@ interface ProfileConfigController {
         measured: List<OverlayFact> = emptyList(),
     ): NativeRunDocument?
 
+    /**
+     * The resolved v4 document JSON with the measured overlay applied (no
+     * transport shaping): the input to the extractor's run cut
+     * (`RunDocumentCutter.cut`). The run document is rendered by the cut, not
+     * here. Null when the source cannot be resolved or the overlay breaks
+     * validation.
+     */
+    fun nativeSourceDocument(
+        config: ProfileConfig,
+        measured: List<OverlayFact> = emptyList(),
+    ): NativeRunDocument?
+
     companion object {
         /** Reference templates ("6.6-template"): manually loadable, never auto-matched. */
         const val TemplateSuffix = "-template"

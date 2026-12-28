@@ -1,185 +1,291 @@
 #!/system/bin/sh
-# Cut a v4 profile into the transport JSON and run the GhostLock direct chain.
+# Cut a v4 profile into a run document, resolve the root-manager handoff and
+# run the selected backend through its --run contract.
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$SCRIPT_DIR/_common.sh"
 ghostlock_setup
 
 usage() {
-    printf 'usage: sh %s [--shell] <profile.conf>\n' "$0"
-    printf 'Prompts for the run choices (route, carrier, lock source) and the\n'
-    printf 'KernelSU ksud path, then runs GhostLock via libghostlock.so.\n'
-    printf 'With --shell, skip the manager handoff and drop to an interactive\n'
-    printf 'root shell on this terminal after the SELinux repair (SELinux stays\n'
-    printf 'permissive until reboot; run on an interactive adb shell).\n'
+    printf 'usage: sh %s [--shell] [--endgame handoff|shell] [--mode OPERATION]\n' "$0"
+    printf '       %s [--route ROUTE] [--carrier CARRIER] [--lock-source LOCK]\n' "$0"
+    printf '       %s <profile.conf>\n' "$0"
+    printf 'Validates the profile, cuts the selected pipeline into run.json, resolves\n'
+    printf 'and stages the root-manager handoff (skipped with --shell / --endgame\n'
+    printf 'shell), then runs the backend named in run.json. Unanswered profile\n'
+    printf 'choices are prompted here; the same answers may be passed as flags.\n'
+    printf 'With --shell (--endgame shell), drop to an interactive uid-0 shell after\n'
+    printf 'the SELinux repair (SELinux stays permissive until reboot; run on an\n'
+    printf 'interactive adb shell).\n'
 }
 
-SHELL_MODE=0
+MODE_SHELL=0
+ENDGAME=handoff
 PROFILE=""
-for arg in "$@"; do
+EXTRA_CUT=""
+while [ "$#" -gt 0 ]; do
+    arg="$1"
     case "$arg" in
         -h|--help) usage; exit 0 ;;
-        --shell) SHELL_MODE=1 ;;
+        --shell) ENDGAME=shell ;;
+        --endgame)
+            [ "$#" -ge 2 ] || ghostlock_die "--endgame needs handoff|shell"
+            ENDGAME="$2"
+            shift
+            ;;
+        --endgame=*) ENDGAME="${arg#--endgame=}" ;;
+        --mode|--route|--carrier|--lock-source)
+            [ "$#" -ge 2 ] || ghostlock_die "$arg needs a value"
+            value="$2"
+            case "$value" in
+                *[[:space:]]*) ghostlock_die "$arg value contains whitespace" ;;
+            esac
+            EXTRA_CUT="$EXTRA_CUT $arg=$value"
+            shift
+            ;;
+        --mode=*|--route=*|--carrier=*|--lock-source=*)
+            value="${arg#*=}"
+            case "$value" in
+                *[[:space:]]*) ghostlock_die "$arg value contains whitespace" ;;
+            esac
+            EXTRA_CUT="$EXTRA_CUT $arg"
+            ;;
         -*) ghostlock_die "unknown option: $arg" ;;
         *)
             [ -z "$PROFILE" ] || ghostlock_die "unexpected argument: $arg"
             PROFILE="$arg"
             ;;
     esac
+    shift
 done
+case "$ENDGAME" in
+    handoff) ;;
+    shell) MODE_SHELL=1 ;;
+    *) ghostlock_die "unknown endgame: $ENDGAME (handoff|shell)" ;;
+esac
 if [ -z "$PROFILE" ]; then
     printf 'Profile (.conf): '
     IFS= read -r PROFILE || PROFILE=""
 fi
 [ -n "$PROFILE" ] || ghostlock_die "no profile given"
 [ -f "$PROFILE" ] || ghostlock_die "no such profile: $PROFILE"
-unset GHOSTLOCK_ROOT_SHELL || true
 
-TRANSPORT="$WORK/transport.json"
-printf 'Resolving profile %s ...\n' "$PROFILE"
-"$EXTRACT" --resolve-profile "$PROFILE" --out "$TRANSPORT" --include-dir "$ASSETS"
+RUN="$WORK/run.json"
+LOG="$WORK/execute.log"
+ERRLOG="$WORK/execute-verdict.log"
+rm -f "$RUN" "$LOG" "$ERRLOG"
+: > "$LOG"
+: > "$ERRLOG"
 
-detect_ksud() {
-    for candidate in "$WORK/ksud" /data/local/tmp/ksud; do
-        if [ -x "$candidate" ]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    for pkg in com.resukisu.resukisu org.bakasu.bakasu com.rifsxd.ksunext me.weishu.kernelsu.pr me.weishu.kernelsu com.sukisu.ultra com.kowx712.supermanager; do
-        pm_path=$(pm path "$pkg" 2>/dev/null | head -n 1 || true)
-        apk=${pm_path#package:}
-        [ -n "$apk" ] && [ -f "$apk" ] || continue
-        if unzip -l "$apk" 2>/dev/null | grep -q 'lib/arm64-v8a/libksud.so'; then
-            if unzip -p "$apk" lib/arm64-v8a/libksud.so > "$WORK/ksud" 2>/dev/null && [ -s "$WORK/ksud" ]; then
-                chmod 755 "$WORK/ksud" 2>/dev/null || true
-                if [ -x "$WORK/ksud" ]; then
-                    printf '%s\n' "$WORK/ksud"
-                    return 0
-                fi
+# The bundled vendor-guard helpers: staged once, passed as work.guard_assets.
+GUARD_DIR="$WORK/guard-assets"
+rm -rf "$GUARD_DIR"
+mkdir -p "$GUARD_DIR"
+for asset in "$ROOT"/assets/modules/sgpatch-*.ko "$ROOT"/assets/modules/vgo-helper-*.ko; do
+    [ -f "$asset" ] || continue
+    cp "$asset" "$GUARD_DIR/" 2>/dev/null || true
+done
+HAS_GUARD=0
+for asset in "$GUARD_DIR"/*.ko; do
+    if [ -f "$asset" ]; then HAS_GUARD=1; fi
+done
+
+printf 'Cutting profile %s ...\n' "$PROFILE"
+# shellcheck disable=SC2086
+set -- --cut-run "$PROFILE" --include-dir "$ASSETS" \
+    --allow-pipeline ghostlock --allow-pipeline timer \
+    --endgame "$ENDGAME" \
+    --run-work-dir "$WORK" \
+    --run-debug-dir "$WORK/debug" \
+    --run-ksu-log "$WORK/.ghostlock_ksu.log" \
+    --out "$RUN"
+if [ "$HAS_GUARD" = 1 ]; then
+    set -- "$@" --guard-assets "$GUARD_DIR"
+fi
+# shellcheck disable=SC2086
+set -- "$@" $EXTRA_CUT
+"$EXTRACT" "$@"
+
+BACKEND=$(command grep '"backend"' "$RUN" 2>/dev/null | head -n 1 |
+    sed -n 's/.*"backend"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
+[ -n "$BACKEND" ] || ghostlock_die "run document names no backend: $RUN"
+case "$BACKEND" in
+    libghostlock.so) RUNNER="$GHOSTLOCK" ;;
+    libtimer.so)
+        RUNNER="$LIB/libtimer.so"
+        [ -x "$RUNNER" ] || ghostlock_die "missing or non-executable $RUNNER"
+        ;;
+    *) ghostlock_die "run document names an unknown backend: $BACKEND" ;;
+esac
+
+write_handoff_manifest() {
+    release=$(uname -r)
+    manifest="$1"
+    {
+        printf '{"release":"%s","self_package":"com.sesame.app","packages":[' "$release"
+        first=1
+        for pkg in \
+            me.weishu.kernelsu.pr me.weishu.kernelsu com.rifsxd.ksunext \
+            com.resukisu.resukisu org.bakasu.bakasu com.kowx712.supermanager \
+            com.sukisu.ultra com.topjohnwu.magisk io.github.vvb2060.magisk; do
+            paths=$(pm path "$pkg" 2>/dev/null | sed -n 's/^package://p' || true)
+            [ -n "$paths" ] || continue
+            base=""
+            old_ifs=$IFS
+            IFS='
+'
+            for p in $paths; do
+                case "$p" in
+                    */base.apk) base="$p" ;;
+                esac
+            done
+            [ -n "$base" ] || base=$(printf '%s\n' "$paths" | head -n 1)
+            if [ "$first" = 1 ]; then
+                first=0
+            else
+                printf ','
             fi
-        fi
-    done
-    return 0
+            printf '{"name":"%s","label":"%s","apk_path":"%s","split_apks":[' \
+                "$pkg" "$pkg" "$base"
+            split_first=1
+            for p in $paths; do
+                [ "$p" = "$base" ] && continue
+                if [ "$split_first" = 1 ]; then
+                    split_first=0
+                else
+                    printf ','
+                fi
+                printf '"%s"' "$p"
+            done
+            IFS=$old_ifs
+            printf ']}'
+        done
+        printf ']}\n'
+    } > "$manifest"
 }
 
-KSU_LOADED=0
-if grep -q '^kernelsu' /proc/modules 2>/dev/null; then
-    KSU_LOADED=1
+if [ "$MODE_SHELL" = 0 ]; then
+    MANIFEST="$WORK/handoff-manifest.json"
+    write_handoff_manifest "$MANIFEST"
+    printf 'Resolving root-manager handoff ...\n'
+    "$EXTRACT" --resolve-handoff "$MANIFEST" \
+        --apply-run "$RUN" --stage-dir "$WORK/handoff-stage" \
+        --out "$WORK/handoff.json"
 fi
-DETECTED_KSUD=$(detect_ksud)
-DEFAULT_KSUD=${DETECTED_KSUD:-/data/local/tmp/ksud}
-if [ "$SHELL_MODE" = 1 ]; then
-    KSUD=${DETECTED_KSUD:-}
-else
-    printf 'KernelSU ksud path [%s]: ' "$DEFAULT_KSUD"
-    IFS= read -r KSUD || KSUD=""
-    KSUD=${KSUD:-$DEFAULT_KSUD}
-    if [ ! -x "$KSUD" ]; then
-        if [ "$KSU_LOADED" = 1 ]; then
-            printf 'note: %s is not executable, but KernelSU is already loaded.\n' "$KSUD" >&2
-        else
-            ghostlock_die "$KSUD is not executable and KernelSU is not loaded"
-        fi
+
+unset GHOSTLOCK_ANCHOR_TRUSTED || true
+if [ "$BACKEND" = "libghostlock.so" ]; then
+    STATE="$WORK/.ghostlock_anchor"
+    if [ ! -f "$STATE" ]; then
+        printf 'No anchor state file at %s.\n' "$STATE"
+        printf 'If no GhostLock run has happened since the last reboot, enter "yes" to start at anchor slot 0 (otherwise reboot first): '
+        IFS= read -r TRUST || TRUST=""
+        case "$TRUST" in
+            yes|YES|y|Y) export GHOSTLOCK_ANCHOR_TRUSTED=1 ;;
+            *) ghostlock_die "refusing to start from an unconfirmed anchor state; reboot the device and run execute.sh again" ;;
+        esac
     fi
 fi
 
-PKG=""
-for candidate in com.resukisu.resukisu org.bakasu.bakasu com.rifsxd.ksunext me.weishu.kernelsu.pr me.weishu.kernelsu com.sukisu.ultra com.kowx712.supermanager; do
-    if pm list packages 2>/dev/null | grep -qx "package:$candidate"; then
-        PKG="$candidate"
+read_verdict() {
+    sed -n 's/^GLKVERDICT 1 \([0-9][0-9]*\)[[:space:]]*$/\1/p' "$1" 2>/dev/null |
+        tail -n 1 || true
+}
+
+if [ "$BACKEND" = "libghostlock.so" ]; then
+    if [ "$MODE_SHELL" = 1 ]; then
+        printf 'Root shell arm: no handoff; SELinux will stay permissive until reboot.\n'
+        printf 'Shell transcript: %s/root-shell.log  Native log: %s\n' "$WORK" "$LOG"
+        printf 'Running GhostLock root shell (log: %s)\n' "$LOG"
+        set +e
+        # Save the caller's terminal on fd 3 before stdout goes to the log; the
+        # native relay prefers /dev/tty and falls back to this fd when no tty is
+        # attached (e.g. a piped adb shell).
+        GHOSTLOCK_SHELL_OUT_FD=3 "$RUNNER" --run "$RUN" 3>&1 >> "$LOG" 2>&1 &
+        GHOST_PID=$!
+        wait "$GHOST_PID"
+        RC=$?
+        set -e
+    else
+        printf 'Running GhostLock (log: %s)\n' "$LOG"
+        set +e
+        # Follow the log file instead of piping the native's stdout: the parked
+        # root worker inherits stdout, so a pipe to tee would never see EOF.
+        tail -n +1 -f "$LOG" &
+        TAIL_PID=$!
+        "$RUNNER" --run "$RUN" >> "$LOG" 2>&1 &
+        GHOST_PID=$!
+        wait "$GHOST_PID"
+        RC=$?
+        sleep 0.2
+        kill "$TAIL_PID" 2>/dev/null
+        wait "$TAIL_PID" 2>/dev/null
+        set -e
+    fi
+    CODE=$(read_verdict "$LOG")
+    [ -n "$CODE" ] || CODE=$RC
+    if [ "$MODE_SHELL" = 0 ] && command grep -q 'HANDOFF-SUMMARY handoff=ok' "$LOG" 2>/dev/null; then
+        printf 'handoff: ok\n'
+    fi
+    printf 'GhostLock exited code=%s (log: %s)\n' "$CODE" "$LOG"
+    exit "$CODE"
+fi
+
+# libtimer.so: the tool parks on a hit and on several failures, so it never
+# exits on those paths. Watch its verdict record on stderr and return without
+# killing the parked holder.
+printf 'Running timer (mode=%s, log: %s)\n' "$(sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RUN" | head -n 1)" "$LOG"
+if [ "$MODE_SHELL" = 1 ]; then
+    printf 'Root shell arm (timer): no handoff; SELinux will stay permissive until reboot.\n'
+    printf 'Type exit to end the session; the timer stays parked until reboot.\n'
+    exec 3<&0
+    set +e
+    FIFO="$WORK/stdout.fifo"
+    rm -f "$FIFO"
+    mkfifo "$FIFO"
+    tee -a "$LOG" < "$FIFO" &
+    TEE_PID=$!
+    # The subshell execs the timer, so $! is the timer's own process (left
+    # parked after its verdict; never killed).
+    ( exec "$RUNNER" --run "$RUN" 0<&3 > "$FIFO" 2>> "$ERRLOG" ) &
+    PIPE_PID=$!
+else
+    set +e
+    tail -n +1 -f "$LOG" &
+    TAIL_PID=$!
+    "$RUNNER" --run "$RUN" >> "$LOG" 2>> "$ERRLOG" &
+    PIPE_PID=$!
+fi
+CODE=""
+waited=0
+while [ "$waited" -lt 6000 ]; do
+    CODE=$(read_verdict "$ERRLOG")
+    [ -n "$CODE" ] && break
+    if ! kill -0 "$PIPE_PID" 2>/dev/null; then
+        sleep 0.2
+        CODE=$(read_verdict "$ERRLOG")
         break
     fi
+    sleep 0.1
+    waited=$((waited + 1))
 done
-[ -n "$PKG" ] || PKG="com.resukisu.resukisu"
-
-REL=$(uname -r)
-KERNEL=$(printf '%s' "$REL" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
-ANDROID=$(printf '%s' "$REL" | sed -n 's/.*\(android[0-9][0-9]*\).*/\1/p')
-KMI=""
-if [ -n "$KERNEL" ] && [ -n "$ANDROID" ]; then
-    KMI="$ANDROID-$KERNEL"
-fi
-if [ -z "$KMI" ] && [ "$SHELL_MODE" != 1 ]; then
-    printf 'Cannot derive the KMI from %s; enter it (e.g. android12-5.10): ' "$REL"
-    IFS= read -r KMI || KMI=""
-fi
-if [ "$SHELL_MODE" != 1 ]; then
-    [ -n "$KMI" ] || ghostlock_die "KMI is required"
-fi
-
-STATE="$WORK/.ghostlock_anchor"
-NEED_TRUST=0
-if [ ! -f "$STATE" ]; then
-    printf 'No anchor state file at %s.\n' "$STATE"
-    printf 'If no GhostLock run has happened since the last reboot, enter "yes" to start at anchor slot 0 (otherwise reboot first): '
-    IFS= read -r TRUST || TRUST=""
-    case "$TRUST" in
-        yes|YES|y|Y) NEED_TRUST=1 ;;
-        *) ghostlock_die "refusing to start from an unconfirmed anchor state; reboot the device and run execute.sh again" ;;
-    esac
-fi
-
-export GHOSTLOCK_HOME="$WORK"
-export TMPDIR="$WORK"
-export HOME="$WORK"
-export GHOSTLOCK_KSU_LOG="$WORK/.ghostlock_ksu.log"
-if [ -n "$KSUD" ] && [ -x "$KSUD" ] && [ -n "$KMI" ]; then
-    export GHOSTLOCK_HANDOFF_TARGETS="ksu|$PKG|$KSUD|$KMI"
+if [ "$MODE_SHELL" = 0 ]; then
+    sleep 0.2
+    kill "$TAIL_PID" 2>/dev/null || true
+    wait "$TAIL_PID" 2>/dev/null || true
 else
-    export GHOSTLOCK_HANDOFF_TARGETS=""
+    kill "$TEE_PID" 2>/dev/null || true
+    wait "$TEE_PID" 2>/dev/null || true
+    rm -f "$FIFO"
 fi
-unset GHOSTLOCK_ANCHOR_TRUSTED || true
-if [ "$NEED_TRUST" = 1 ]; then
-    export GHOSTLOCK_ANCHOR_TRUSTED=1
-fi
-
-LOG="$WORK/execute.log"
-RC_FILE="$WORK/.execute_rc"
-rm -f "$RC_FILE" "$LOG"
-: > "$LOG"
-if [ "$SHELL_MODE" = 1 ]; then
-    export GHOSTLOCK_ROOT_SHELL=1
-    printf 'Root shell arm: no handoff; SELinux will stay permissive until reboot.\n'
-    printf 'Shell transcript: %s/root-shell.log  Native log: %s\n' "$WORK" "$LOG"
-    if [ -n "$KSUD" ]; then
-        printf 'ksud: %s\n' "$KSUD"
-    fi
-    if [ -n "$KMI" ]; then
-        printf 'Manual handoff: %s late-load --kmi %s --allow-shell\n' "${KSUD:-/path/to/ksud}" "$KMI"
-    fi
-    printf 'Running GhostLock root shell (log: %s)\n' "$LOG"
-    set +e
-    # Save the caller's terminal on fd 3 before stdout goes to the log; the
-    # native relay prefers /dev/tty and falls back to this fd when no tty is
-    # attached (e.g. a piped adb shell).
-    GHOSTLOCK_SHELL_OUT_FD=3 "$GHOSTLOCK" --load-prebuilt-profile "$TRANSPORT" --dump-kernel-log "$WORK/debug" 3>&1 >> "$LOG" 2>&1 &
-    GHOST_PID=$!
-    wait "$GHOST_PID"
-    RC=$?
-    set -e
-    printf 'GhostLock exited code=%s (log: %s)\n' "$RC" "$LOG"
-    exit "$RC"
-fi
-printf 'Running GhostLock with mode=ghostlock (log: %s)\n' "$LOG"
-set +e
-# Follow the log file instead of piping the native's stdout: the parked root
-# worker inherits stdout, so a pipe to tee would never see EOF.
-tail -n +1 -f "$LOG" &
-TAIL_PID=$!
-"$GHOSTLOCK" --load-prebuilt-profile "$TRANSPORT" --dump-kernel-log "$WORK/debug" >> "$LOG" 2>&1 &
-GHOST_PID=$!
-wait "$GHOST_PID"
-RC=$?
-printf '%s\n' "$RC" > "$RC_FILE"
-sleep 0.2
-kill "$TAIL_PID" 2>/dev/null
-wait "$TAIL_PID" 2>/dev/null
 set -e
-RC=$(cat "$RC_FILE" 2>/dev/null || true)
-[ -n "$RC" ] || RC=1
-if grep -q 'HANDOFF-SUMMARY handoff=ok' "$LOG" 2>/dev/null; then
+if [ -z "$CODE" ]; then
+    printf 'error: timer produced no verdict record within 600s (log: %s)\n' "$LOG" >&2
+    exit 1
+fi
+command grep -v '^GLKVERDICT' "$ERRLOG" 2>/dev/null >> "$LOG" || true
+if [ "$MODE_SHELL" = 0 ] && command grep -q 'HANDOFF-SUMMARY handoff=ok' "$LOG" 2>/dev/null; then
     printf 'handoff: ok\n'
 fi
-printf 'GhostLock exited code=%s (log: %s)\n' "$RC" "$LOG"
-exit "$RC"
+printf 'timer verdict=%s (log: %s)\n' "$CODE" "$LOG"
+exit "$CODE"

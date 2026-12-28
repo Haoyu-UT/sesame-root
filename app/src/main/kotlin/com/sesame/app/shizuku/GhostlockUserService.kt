@@ -15,8 +15,10 @@ import com.sesame.app.data.DropboxKmsg
 import com.sesame.app.data.HandoffWire
 import com.sesame.app.data.KsudPayload
 import com.sesame.app.data.MagiskStage
+import com.sesame.app.data.RunDocumentCutter
 import com.sesame.app.data.GuardHelperAssets
 import com.sesame.app.data.SgpatchAssets
+import com.sesame.app.data.profile.ProfileVerification
 import com.sesame.app.domain.model.HandoffTarget
 import com.sesame.app.domain.model.RootManager
 import java.io.File
@@ -33,6 +35,13 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     private val stdinLock = Any()
     @Volatile
     private var activeStdin: OutputStream? = null
+
+    init {
+        /* The service is an app_process without Application.onCreate, so the
+         * extractor binary path the cut/verify helpers use is configured here. */
+        val extractor = File(context.applicationInfo.nativeLibraryDir, "libextract.so")
+        if (extractor.isFile) ProfileVerification.configure(extractor.absolutePath)
+    }
 
     private companion object {
         const val StatusMarker = "\u001eGLK_STATUS"
@@ -149,12 +158,24 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         }
     }
 
+    private fun stageGuardAssets(workDir: File): String? {
+        val dir = File(workDir, "guard-assets")
+        val sgpatch = SgpatchAssets.stage(context, dir)
+        val helper = GuardHelperAssets.stage(context, dir)
+        return if (sgpatch != null || helper != null) dir.absolutePath else null
+    }
+
     override fun runExploit(
         safeMode: Boolean,
         anchorTrusted: Boolean,
         profileBlob: ByteArray,
         debugDir: String?,
         targets: Array<String>,
+        mode: String,
+        route: String?,
+        carrier: String?,
+        lockSource: String?,
+        runDir: String?,
         callback: IGhostlockCallback,
         statusCallback: IGhostlockStatusCallback,
     ) {
@@ -194,40 +215,42 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                 // never satisfy the handoff probe; the native process receives
                 // the resolved path via GHOSTLOCK_KSU_LOG.
                 val ksuLog = File(workDir, "ghostlock-ksu-${System.currentTimeMillis()}.log")
-                /* The document already states the run's safe_mode; the
-                 * service forwards the bytes unchanged. */
-                val effectiveBlob = profileBlob
-                val argv = mutableListOf(
-                    binary.absolutePath,
-                    "--ghostlock-app-call",
-                    "--enable-status-record",
+                /* The run contract: the extractor cuts the document + choices
+                 * into run.json with this process's work context and the
+                 * staged handoff list; the backend takes one --run. */
+                val targetsFile = File(workDir, "handoff-targets.txt")
+                targetsFile.writeText(HandoffWire.encodeTargets(staged))
+                val guardAssets = stageGuardAssets(workDir)
+                val runFile = File(workDir, "run.json")
+                val documentJson = String(profileBlob, Charsets.UTF_8)
+                RunDocumentCutter.cut(
+                    documentJson,
+                    RunDocumentCutter.Options(
+                        mode = mode,
+                        endgame = "handoff",
+                        route = route,
+                        carrier = carrier,
+                        lockSource = lockSource,
+                        safeMode = safeMode,
+                        statusRecord = true,
+                        work = RunDocumentCutter.Work(
+                            dir = workDir.absolutePath,
+                            debug = debugDir,
+                            ksuLog = ksuLog.absolutePath,
+                            runDir = runDir,
+                            guardAssets = guardAssets,
+                        ),
+                        handoffTargetsFile = targetsFile.absolutePath,
+                    ),
+                    runFile,
                 )
-                if (!debugDir.isNullOrEmpty()) {
-                    argv += listOf("--dump-kernel-log", debugDir)
-                }
-                callback.onLog("<b> starting native: ${binary.absolutePath}")
+                val argv = mutableListOf(binary.absolutePath, "--run", runFile.absolutePath)
+                callback.onLog("<b> starting native: ${binary.absolutePath} --run ${runFile.absolutePath}")
                 ProcessBuilder(argv)
                     .directory(workDir)
                     .redirectErrorStream(true)
                     .redirectOutput(nativeLog)
                     .apply {
-                        environment()["GHOSTLOCK_HOME"] = workDir.absolutePath
-                        environment()["TMPDIR"] = workDir.absolutePath
-                        environment()["HOME"] = workDir.absolutePath
-                        environment()["GHOSTLOCK_KSU_LOG"] = ksuLog.absolutePath
-                        /* The per-KMI SecureGuard patch modules, staged where
-                         * this shell-uid process can read them (the root
-                         * script's gate picks by KMI; plan §17). */
-                        SgpatchAssets.stage(context, File(workDir, "sgpatch"))?.let {
-                            environment()[SgpatchAssets.ENV_DIR] = it.absolutePath
-                            if (SgpatchAssets.forceMarkerExists(context)) {
-                                environment()[SgpatchAssets.ENV_FORCE] = "1"
-                            }
-                        }
-                        GuardHelperAssets.stage(context, File(workDir, "guard-helper"))?.let {
-                            environment()[GuardHelperAssets.ENV_DIR] = it.absolutePath
-                        }
-                        environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(staged)
                         /* Computed by the app (this service cannot read the
                          * package's install time); see InstallClock. */
                         if (anchorTrusted) {
@@ -237,21 +260,8 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                     .start()
                     .let { process ->
                         val stdinOut = process.outputStream
+                        /* stdin stays open for the status ACK and carrier pick. */
                         activeStdin = stdinOut
-                        /* Length-prefixed document; stdin stays open for the ACK. */
-                        runCatching {
-                            val length = effectiveBlob.size
-                            stdinOut.write(
-                                byteArrayOf(
-                                    (length ushr 24).toByte(),
-                                    (length ushr 16).toByte(),
-                                    (length ushr 8).toByte(),
-                                    length.toByte(),
-                                ),
-                            )
-                            stdinOut.write(effectiveBlob)
-                            stdinOut.flush()
-                        }
                         // The native process writes its log to a file and this
                         // tailer forwards lines asynchronously. Reading a pipe
                         // here applied backpressure inside the PI race window
@@ -269,12 +279,8 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                         Thread.sleep(200)
                         tailer.interrupt()
                         tailer.join(1000)
-                        val layoutLost = runCatching {
-                            nativeLog.useLines { lines ->
-                                lines.any(RunVerdict::isCarrierLayoutError)
-                            }
-                        }.getOrDefault(false)
-                        RunVerdict.effective(exitCode, layoutLost)
+                        val logText = runCatching { nativeLog.readText() }.getOrDefault("")
+                        RunVerdict.fromContract(exitCode, logText)
                     }
             }.getOrElse { error ->
                 runCatching { callback.onLog("<s> error: ${error.message}") }
@@ -411,10 +417,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
      * plants' zombies), and the process must outlive this service call.
      */
     override fun runTimer(
-        profileJson: String,
+        runJson: String,
         mode: String,
         targets: Array<String>,
-        vrTagClear: String,
         callback: IGhostlockCallback,
     ) {
         if (!running.compareAndSet(false, true)) {
@@ -423,7 +428,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
             return
         }
         Thread({
-            val outcome = runCatching { runTimerBlocking(profileJson, mode, targets, vrTagClear, callback) }
+            val outcome = runCatching { runTimerBlocking(runJson, mode, targets, callback) }
                 .getOrElse { error ->
                     runCatching { callback.onLog("<s> error: ${error.message}") }
                     1
@@ -491,7 +496,6 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         profileJson: String,
         mode: String,
         targets: Array<String>,
-        vrTagClear: String,
         callback: IGhostlockCallback,
     ): Int {
         require(Process.myUid() == Process.SHELL_UID) {
@@ -505,8 +509,8 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
          * environment an `adb shell` probe would read.  It goes into the run
          * log at start, so a failed run still carries the CPU/cgroup state. */
         logRunEnvironment(callback)
-        require(profileJson.isNotBlank()) { "timer profile document is empty" }
-        require(mode == "probe" || mode == "fake" || mode == "zero" || mode == "kdp") {
+        require(profileJson.isNotBlank()) { "timer document is empty" }
+        require(mode == "probe" || mode == "timer" || mode == "timer_kdp") {
             "unknown timer mode: $mode"
         }
         val binary = File(context.applicationInfo.nativeLibraryDir, "libtimer.so")
@@ -518,73 +522,63 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         timer.delete()
         binary.inputStream().use { input -> timer.outputStream().use { input.copyTo(it) } }
         runCatching { Os.chmod(timer.absolutePath, 448) }
-        val profileFile = File(workDir, "timer-profile.json")
-        profileFile.writeBytes(profileJson.toByteArray(StandardCharsets.UTF_8))
-        runCatching { Os.chmod(profileFile.absolutePath, 384) }
+        val documentFile = File(workDir, "timer-profile.json")
+        documentFile.writeBytes(profileJson.toByteArray(StandardCharsets.UTF_8))
+        runCatching { Os.chmod(documentFile.absolutePath, 384) }
         callback.onLog("<s> Shizuku ready: uid=${Process.myUid()} Seccomp=0")
         callback.onLog(
             "<s> timer: ${timer.absolutePath} mode=$mode document=${profileJson.length}B",
         )
         /* probe reads and validates the document; it never reaches the root
          * handoff, so a missing manager must not block the delivery gate. */
-        var handoffTargetsFile: File? = null
-        if (mode != "probe") {
-            /* The app resolved the handoff; this process stages the ordered
-             * targets and hands the tool the staged list. The tool writes it
-             * into the sidecar its shared core reads (its child has a fixed
-             * envp, so the list cannot ride the environment). */
-            val plan = HandoffWire.decodeAll(targets.toList())
-            val staged = stageHandoffTargets(plan, workDir, callback)
-            require(staged.isNotEmpty()) { "no handoff target could be staged" }
-            val targetsFile = File(workDir, "timer-targets.txt")
-            targetsFile.writeText(HandoffWire.encodeTargets(staged))
-            runCatching { Os.chmod(targetsFile.absolutePath, 420) } // 0644
-            handoffTargetsFile = targetsFile
-        }
         val logFile = File(workDir, "timer-${System.currentTimeMillis()}.log")
         try {
-            val argv = mutableListOf(timer.absolutePath, "--profile", profileFile.absolutePath)
-            handoffTargetsFile?.let {
-                argv += "--handoff-targets"
-                argv += it.absolutePath
+            val command = if (mode == "probe") {
+                /* A diagnostic outside the run contract: the legacy probe
+                 * reads the document as its profile. */
+                mutableListOf(
+                    timer.absolutePath,
+                    "--profile",
+                    documentFile.absolutePath,
+                    "--guard-neutralise=auto",
+                    "--verdict-stderr",
+                    "probe",
+                )
+            } else {
+                /* The run contract: stage the handoff targets and the guard
+                 * assets here, stamp the runner context (work, handoff) into
+                 * the cut run document, and start the tool with --run. */
+                val plan = HandoffWire.decodeAll(targets.toList())
+                val staged = stageHandoffTargets(plan, workDir, callback)
+                require(staged.isNotEmpty()) { "no handoff target could be staged" }
+                val targetsFile = File(workDir, "timer-targets.txt")
+                targetsFile.writeText(HandoffWire.encodeTargets(staged))
+                runCatching { Os.chmod(targetsFile.absolutePath, 420) } // 0644
+                val guardAssets = stageGuardAssets(workDir)
+                val runFile = File(workDir, "run.json")
+                runFile.writeBytes(profileJson.toByteArray(StandardCharsets.UTF_8))
+                RunDocumentCutter.stamp(
+                    runFile,
+                    RunDocumentCutter.Work(
+                        dir = workDir.absolutePath,
+                        guardAssets = guardAssets,
+                    ),
+                    statusRecord = false,
+                    handoffTargetsFile = targetsFile.absolutePath,
+                )
+                mutableListOf(timer.absolutePath, "--run", runFile.absolutePath)
             }
-            /* The same user choice the native backend gets: the timer applies the
-             * shared vr.ko tag-clear policy before its credential write. */
-            argv += "--vr-tag-clear"
-            argv += vrTagClear.ifBlank { "auto" }
-            /* vivo OriginOS 7 hooks_defend neutralisation: the timer's auto
-             * mode checks /proc/modules for hooks_defend and its bsp_security
-             * gate words, enabling the offset-free neutraliser only on a
-             * device that actually carries an armed guard.  Other devices
-             * keep the unchanged path. */
-            argv += "--guard-neutralise=auto"
-            argv += "--verdict-stderr"
-            argv += mode
-            callback.onLog("<b> starting timer: ${argv.joinToString(" ")}")
-            val process = ProcessBuilder(argv)
+            callback.onLog("<b> starting timer: ${command.joinToString(" ")}")
+            val process = ProcessBuilder(command)
                 .directory(workDir)
                 .redirectOutput(logFile)
                 .apply {
-                    environment()["HOME"] = workDir.absolutePath
-                    environment()["TMPDIR"] = workDir.absolutePath
                     /* Debug builds instrument the arm observer so a series needs
                      * no marker file or environment step; release builds leave it
                      * off.  The native prints one [obs] line per plant; see
                      * docs/analysis/timer-arm-observer-histogram-rationale.md. */
                     if (BuildConfig.DEBUG) {
                         environment()["TIMER_OBS_HIST"] = "1"
-                    }
-                    /* The timer's own handoff core calls sgpatch_load; stage the
-                     * per-KMI patches where this shell-uid process can read them
-                     * (plan §17). Absent assets leave the variable unset. */
-                    SgpatchAssets.stage(context, File(workDir, "sgpatch"))?.let {
-                        environment()[SgpatchAssets.ENV_DIR] = it.absolutePath
-                        if (SgpatchAssets.forceMarkerExists(context)) {
-                            environment()[SgpatchAssets.ENV_FORCE] = "1"
-                        }
-                    }
-                    GuardHelperAssets.stage(context, File(workDir, "guard-helper"))?.let {
-                        environment()[GuardHelperAssets.ENV_DIR] = it.absolutePath
                     }
                 }
                 .start()
@@ -804,7 +798,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                                 val line = pending.toString()
                                 pending.clear()
                                 offset = handle.filePointer
-                                if (line.isNotEmpty()) {
+                                if (line.isNotEmpty() && !RunVerdict.isGlkVerdictLine(line)) {
                                     if (!handleStatusLine(line, statusCallback, stdinOut)) {
                                         runCatching { callback.onLog(line) }
                                     }

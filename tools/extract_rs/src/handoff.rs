@@ -736,6 +736,229 @@ pub fn resolve_manifest(
     Ok(report)
 }
 
+const MAGISK_NATIVE: &[(&str, &str)] = &[
+    ("magisk", "libmagisk.so"),
+    ("magiskinit", "libmagiskinit.so"),
+    ("magiskpolicy", "libmagiskpolicy.so"),
+    ("magiskboot", "libmagiskboot.so"),
+    ("busybox", "libbusybox.so"),
+    ("bootctl", "libbootctl.so"),
+    ("init-ld", "libinit-ld.so"),
+];
+const MAGISK_REQUIRED_LOGICAL: &[&str] = &["magisk", "magiskinit", "magiskpolicy"];
+
+/// One feasible target staged for the running uid (the wire's `source` is the
+/// staged path now).
+#[derive(Debug, Clone, Serialize)]
+pub struct StagedTarget {
+    pub kind: String,
+    pub package: String,
+    pub label: String,
+    pub source: String,
+    pub kmi: Option<String>,
+    pub reason: String,
+}
+
+fn chmod_exec(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))
+}
+
+fn apk_member_bytes(apk: &str, member: &str) -> Option<Vec<u8>> {
+    let entries = apk_zip::entries(Path::new(apk)).ok()?;
+    let entry = entries.into_iter().find(|entry| entry.name == member)?;
+    apk_zip::read_member(Path::new(apk), &entry, MAX_SCAN_BYTES).ok()
+}
+
+fn copy_payload(spec: &str, dest: &Path) -> Result<()> {
+    if let Some((apk, member)) = spec.split_once(MEMBER_SEP) {
+        let entries = apk_zip::entries(Path::new(apk))?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == member)
+            .ok_or_else(|| {
+                ExtractError::new(format!("{apk}: no member {member}"))
+            })?;
+        let bytes = apk_zip::read_member(Path::new(apk), entry, MAX_SCAN_BYTES)?;
+        fs::write(dest, bytes)
+            .map_err(|err| ExtractError::new(format!("{}: {err}", dest.display())))?;
+    } else {
+        fs::copy(spec, dest).map_err(|err| {
+            ExtractError::new(format!("{spec} -> {}: {err}", dest.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Stage every feasible target for this process: a ksud copy per KSU entry and
+/// a Magisk libs directory per Magisk entry, under [stage_dir]. A target that
+/// cannot be staged is dropped with a log line.
+pub fn stage_targets(
+    report: &HandoffReport,
+    manifest: &HandoffManifest,
+    stage_dir: &Path,
+) -> Result<Vec<StagedTarget>> {
+    fs::create_dir_all(stage_dir)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", stage_dir.display())))?;
+    let mut out = Vec::new();
+    for (index, target) in report.feasible.iter().enumerate() {
+        if target.kind == "ksu" {
+            let dest = stage_dir.join(format!("handoff-{index}-ksud"));
+            match copy_payload(&target.source, &dest).and_then(|()| chmod_exec(&dest)) {
+                Ok(()) => out.push(StagedTarget {
+                    kind: "ksu".to_string(),
+                    package: target.package.clone(),
+                    label: target.label.clone(),
+                    source: dest.to_string_lossy().into_owned(),
+                    kmi: target.kmi.clone(),
+                    reason: target.reason.clone(),
+                }),
+                Err(err) => eprintln!(
+                    "handoff: dropped {} ({}: {err})",
+                    target.package, target.source
+                ),
+            }
+        } else if target.kind == "magisk" {
+            let dest = stage_dir.join(format!("handoff-{index}-magisk"));
+            let package = manifest
+                .packages
+                .iter()
+                .find(|package| package.name == target.package);
+            let native_dir = package.and_then(|package| package.native_lib_dir.as_deref());
+            let mut apks: Vec<&str> = Vec::new();
+            if let Some(package) = package {
+                if let Some(apk) = package.apk_path.as_deref() {
+                    apks.push(apk);
+                }
+                apks.extend(package.split_apks.iter().map(|apk| apk.as_str()));
+            }
+            let staged = (|| -> bool {
+                if fs::create_dir_all(&dest).is_err() {
+                    return false;
+                }
+                let mut staged_present: Vec<String> = Vec::new();
+                for (name, lib) in MAGISK_NATIVE {
+                    let file_dest = dest.join(name);
+                    let copied = native_dir
+                        .map(|dir| Path::new(dir).join(lib))
+                        .filter(|path| path.is_file())
+                        .map(|path| fs::copy(&path, &file_dest).is_ok())
+                        .unwrap_or(false)
+                        || apks
+                            .iter()
+                            .find_map(|apk| {
+                                apk_member_bytes(apk, &format!("lib/arm64-v8a/{lib}"))
+                            })
+                            .map(|bytes| fs::write(&file_dest, bytes).is_ok())
+                            .unwrap_or(false);
+                    if copied {
+                        let _ = chmod_exec(&file_dest);
+                        staged_present.push((*name).to_string());
+                    }
+                }
+                if let Some(bytes) = apks.iter().find_map(|apk| {
+                    apk_member_bytes(apk, "lib/armeabi-v7a/libmagisk.so")
+                }) {
+                    let file_dest = dest.join("magisk32");
+                    if fs::write(&file_dest, bytes).is_ok() {
+                        let _ = chmod_exec(&file_dest);
+                    }
+                }
+                MAGISK_REQUIRED_LOGICAL
+                    .iter()
+                    .all(|required| staged_present.iter().any(|name| name == required))
+            })();
+            if staged {
+                out.push(StagedTarget {
+                    kind: "magisk".to_string(),
+                    package: target.package.clone(),
+                    label: target.label.clone(),
+                    source: dest.to_string_lossy().into_owned(),
+                    kmi: None,
+                    reason: target.reason.clone(),
+                });
+            } else {
+                eprintln!(
+                    "handoff: dropped {} (cannot stage the manager binaries)",
+                    target.package
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn node_member<'a>(
+    node: &'a crate::document::Node,
+    key: &str,
+) -> Option<&'a crate::document::Node> {
+    if let crate::document::Node::Obj(entries) = node {
+        entries
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    } else {
+        None
+    }
+}
+
+fn node_set(node: &mut crate::document::Node, key: &str, value: crate::document::Node) {
+    if let crate::document::Node::Obj(entries) = node {
+        if let Some(slot) = entries.iter_mut().find(|(name, _)| name == key) {
+            slot.1 = value;
+        } else {
+            entries.push((key.to_string(), value));
+        }
+    }
+}
+
+/// Write the staged attempt order into [run_path]'s `handoff.targets` (the
+/// run contract's block), keeping the rest of the document intact.
+pub fn apply_run(run_path: &Path, staged: &[StagedTarget]) -> Result<()> {
+    use crate::document::Node;
+    let text = fs::read_to_string(run_path)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", run_path.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", run_path.display())))?;
+    let mut node = Node::from_json(&value);
+    if matches!(node_member(&node, "endgame"), Some(Node::Str(endgame)) if endgame == "shell") {
+        return Err(ExtractError::new(
+            "the run document's endgame is shell; no handoff to apply",
+        ));
+    }
+    let targets: Vec<Node> = staged
+        .iter()
+        .map(|target| {
+            Node::Obj(vec![
+                ("kind".to_string(), Node::Str(target.kind.clone())),
+                ("package".to_string(), Node::Str(target.package.clone())),
+                ("source".to_string(), Node::Str(target.source.clone())),
+                (
+                    "kmi".to_string(),
+                    match &target.kmi {
+                        Some(kmi) => Node::Str(kmi.clone()),
+                        None => Node::Null,
+                    },
+                ),
+            ])
+        })
+        .collect();
+    node_set(
+        &mut node,
+        "handoff",
+        Node::Obj(vec![("targets".to_string(), Node::Array(targets))]),
+    );
+    let rendered = crate::transport::render_canonical_json(&node);
+    fs::write(run_path, rendered)
+        .map_err(|err| ExtractError::new(format!("{}: {err}", run_path.display())))?;
+    Ok(())
+}
+
 /// Parse a manifest from JSON text.
 pub fn parse_manifest(text: &str) -> Result<HandoffManifest> {
     serde_json::from_str(text)
@@ -1141,5 +1364,70 @@ mod tests {
         );
         assert_eq!(parse_kmi("vermagic: 6.6.66-android15-8-gabc"), Some("android15-6.6".to_string()));
         assert_eq!(parse_kmi("custom"), None);
+    }
+
+    #[test]
+    fn stage_and_apply_run_write_the_handoff_block() {
+        let dir = temp_dir("apply");
+        let ksu_dir = dir.join("ksu");
+        fs::create_dir_all(&ksu_dir).unwrap();
+        fs::write(ksu_dir.join("libksud.so"), ksud_payload(&["android12-5.10"], "")).unwrap();
+        let magisk_dir = dir.join("magisk");
+        fs::create_dir_all(&magisk_dir).unwrap();
+        for lib in ["libmagisk.so", "libmagiskinit.so", "libmagiskpolicy.so"] {
+            fs::write(magisk_dir.join(lib), b"x").unwrap();
+        }
+        let manifest = manifest_with(
+            vec![
+                pkg("me.weishu.kernelsu", &ksu_dir),
+                ManifestPackage {
+                    name: "com.topjohnwu.magisk".to_string(),
+                    label: "Magisk".to_string(),
+                    apk_path: None,
+                    split_apks: Vec::new(),
+                    native_lib_dir: Some(magisk_dir.to_string_lossy().into_owned()),
+                    system: false,
+                },
+            ],
+            DITING,
+        );
+        let report = resolve(&manifest);
+        assert_eq!(report.feasible.len(), 2);
+        let stage_dir = dir.join("stage");
+        let staged = stage_targets(&report, &manifest, &stage_dir).unwrap();
+        assert_eq!(staged.len(), 2);
+        assert!(Path::new(&staged[0].source).is_file());
+        assert!(Path::new(&staged[1].source).join("magiskpolicy").is_file());
+        let run = dir.join("run.json");
+        fs::write(
+            &run,
+            r#"{
+  "schema_version": 4,
+  "release": "5.10.236-test",
+  "mode": "ghostlock",
+  "endgame": "handoff",
+  "backend": "libghostlock.so"
+}"#,
+        )
+        .unwrap();
+        apply_run(&run, &staged).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&run).unwrap()).unwrap();
+        assert_eq!(value["endgame"], "handoff");
+        assert_eq!(value["handoff"]["targets"][0]["kind"], "ksu");
+        assert_eq!(value["handoff"]["targets"][0]["package"], "me.weishu.kernelsu");
+        assert_eq!(value["handoff"]["targets"][0]["source"], staged[0].source);
+        assert_eq!(value["handoff"]["targets"][0]["kmi"], "android12-5.10");
+        assert_eq!(value["handoff"]["targets"][1]["kind"], "magisk");
+        assert_eq!(value["handoff"]["targets"][1]["kmi"], serde_json::Value::Null);
+
+        /* A shell-endgame run refuses a handoff block. */
+        fs::write(
+            &run,
+            r#"{"schema_version":4,"release":"5.10.236-test","mode":"ghostlock","endgame":"shell"}"#,
+        )
+        .unwrap();
+        assert!(apply_run(&run, &staged).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,7 +7,7 @@ import com.sesame.app.domain.model.RootManager
 
 /**
  * The handoff target list as it travels between processes (the Shizuku AIDL)
- * and, from S2, as the native's `GHOSTLOCK_HANDOFF_TARGETS` environment entry.
+ * and as the run document's staged target file (`handoff.targets`).
  *
  * One entry per line: `kind|packageName|origin|kmi`. [RootManager.Ksu]'s
  * origin is the ksud path the receiving side copies from; Magisk's is its
@@ -16,8 +16,6 @@ import com.sesame.app.domain.model.RootManager
  * release-mirror fallback is the derived value.
  */
 object HandoffWire {
-    const val EnvTargets = "GHOSTLOCK_HANDOFF_TARGETS"
-
     private const val SEPARATOR = "|"
 
     /** The wire entry for a manager, without a staged path (the receiver stages). */
@@ -33,7 +31,7 @@ object HandoffWire {
     fun encodeTarget(target: HandoffTarget): String =
         entry(target.manager.kind.wire, target.manager.packageName, target.source, target.kmi)
 
-    /** One `GHOSTLOCK_HANDOFF_TARGETS` value in attempt order. */
+    /** One target-list value in attempt order (the `--handoff-targets-file` format). */
     fun encodeTargets(targets: List<HandoffTarget>): String =
         targets.joinToString("\n") { encodeTarget(it) }
 

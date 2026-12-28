@@ -1,8 +1,8 @@
-//! Command-line surface of `--resolve-profile` (the Rust profile cut).
-//! The profile is a shipped schema-4 document with its release rewritten to
-//! the host's `uname -r` so the identity check can run off-device; the device
-//! identity and SoC family are supplied by the existing `--device` /
-//! `--soc-family` flags.
+//! Command-line surface of `--cut-run` (the Rust profile cut and the run
+//! document). The profile is a shipped schema-4 document with its release
+//! rewritten to the host's `uname -r` so the identity check can run
+//! off-device; the device identity and SoC family are supplied by the
+//! `--device` / `--soc-family` flags.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -36,8 +36,14 @@ fn host_profile(name: &str) -> PathBuf {
 fn run_cut(profile: &PathBuf, out: &PathBuf, stdin: &str) -> std::process::Output {
     let mut child = Command::new(binary())
         .args([
-            "--resolve-profile",
+            "--cut-run",
             profile.to_str().unwrap(),
+            "--allow-pipeline",
+            "ghostlock",
+            "--mode",
+            "ghostlock",
+            "--endgame",
+            "handoff",
             "--device",
             "diting",
             "--soc-family",
@@ -57,11 +63,11 @@ fn run_cut(profile: &PathBuf, out: &PathBuf, stdin: &str) -> std::process::Outpu
 }
 
 #[test]
-fn help_lists_the_resolve_profile_flag() {
+fn help_lists_the_cut_run_flag() {
     let out = Command::new(binary()).arg("--help").output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("--resolve-profile"), "{text}");
+    assert!(text.contains("--cut-run"), "{text}");
     assert!(text.contains("--include-dir"), "{text}");
 }
 
@@ -73,10 +79,12 @@ fn resolves_with_defaults_from_empty_stdin() {
     let result = run_cut(&profile, &out, "");
     assert_eq!(result.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&result.stderr));
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("profile resolved: release="), "{stderr}");
+    assert!(stderr.contains("run cut: release="), "{stderr}");
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(json["mode"], "ghostlock");
+    assert_eq!(json["backend"], "libghostlock.so");
+    assert_eq!(json["endgame"], "handoff");
     assert_eq!(json["safe_mode"], false);
     assert_eq!(json["ghostlock"]["syscall"], "select_stack");
     assert_eq!(json["ghostlock"]["carrier"], "native");

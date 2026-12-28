@@ -60,6 +60,7 @@ class TimerVerdictTest {
 
     @Test
     fun parkedFailureRecordIsItsOwnOutcome() {
+        assertEquals(TimerVerdict.CleanFailure, TimerVerdict.parseRecord("GLKVERDICT 1 1"))
         assertEquals(TimerVerdict.ParkedFailure, TimerVerdict.parseRecord("GLKVERDICT 1 2"))
     }
 

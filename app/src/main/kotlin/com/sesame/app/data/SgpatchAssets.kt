@@ -14,21 +14,6 @@ import java.io.File
  * `staged=none` / `asset=missing` and the run continues.
  */
 object SgpatchAssets {
-    /** The variable the native reads into `RuntimeConfig::sgpatch_dir`. */
-    const val ENV_DIR = "GHOSTLOCK_SGPATCH_DIR"
-
-    /** Lab override for the gate's armed check (plan §18): an armed copy of the
-     * guard loaded on an unlocked unit leaves `ro.boot.verifiedbootstate` at
-     * orange, so the product gate would skip. Set only for a bench run. */
-    const val ENV_FORCE = "GHOSTLOCK_SGPATCH_FORCE"
-
-    /** The marker file whose presence enables [ENV_FORCE]; created by hand
-     * (`adb shell su -c touch …/files/sgpatch.force`) and deleted after a bench. */
-    const val FORCE_MARKER = "sgpatch.force"
-
-    fun forceMarkerExists(context: Context): Boolean =
-        File(context.filesDir, FORCE_MARKER).isFile
-
     /** The KMIs the tool builds one module each for (plan §15/§17). */
     val KMIS = listOf(
         "android12-5.10", "android13-5.15", "android14-6.1", "android15-6.6",

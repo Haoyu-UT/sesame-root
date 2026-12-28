@@ -222,8 +222,12 @@ namespace ghostlock::session {
             }
             if (!variant.empty()) out->stage_variant = variant;
             if (out->stage_variant != "full" && out->stage_variant != "noshell" &&
-                out->stage_variant != "noscript") {
-                return fail(c, "run: stage.variant '%s' is not full|noshell|noscript",
+                out->stage_variant != "noscript" &&
+                out->stage_variant != "aux-install" &&
+                out->stage_variant != "laterestore") {
+                return fail(c,
+                            "run: stage.variant '%s' is not "
+                            "full|noshell|noscript|aux-install|laterestore",
                             out->stage_variant.c_str());
             }
             if (!safe_text(out->stage_plan)) {
