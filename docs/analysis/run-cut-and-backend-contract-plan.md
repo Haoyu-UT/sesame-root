@@ -486,4 +486,16 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
   instruction counts unchanged for all five present targets (owner 181, waiter 446, consumer 495,
   do_kernel5 386, do_one_write 211); the verdict FAIL is the known missing-symbol control
   (`run_main_route_threads`, `multicast_*_worker` absent in both binaries). `ship_golden_profiles.py
-  --check` clean. Device gates (§5.2) remain open.
+  --check` clean.
+- Device gates (diting, build 1223 = `840c0ec8`, fresh boot per run): CLI GhostLock handoff
+  (exit 0, handoff ok `com.resukisu.resukisu`) and `--shell` (interactive uid 0,
+  `u:r:kernel:s0`, SELinux stays permissive); CLI timer handoff (`timer verdict=0`, handoff ok
+  `com.resukisu.resukisu`) and `--shell` (interactive uid 0, `u:r:kernel:s0`, `enforce=0` after
+  exit, verdict 0); GUI GhostLock and GUI timer (`entry=timer`) runs both `state=completed` with
+  the expected handoff/verdict and `enforce=1`. Two defects were found and fixed during the
+  gates: the timer fake path's re-exec wait child lost the run document's stage script path (it
+  executed the legacy `/data/local/tmp/ksu_stage.sh` and a stale sidecar; fixed by forwarding
+  `--stage-script`, `4f5674d4`) and the CLI timer shell tried `mkfifo` (denied to the Android
+  shell domain; fixed by tailing the log, `840c0ec8`). The timer-only 5.15.194 cut +
+  `timer --run` QEMU gate remains open: the QEMU timer harness still drives the legacy `--profile`
+  argv and needs a run-document invocation first.
