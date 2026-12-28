@@ -1,6 +1,6 @@
 # Run cut, shared handoff resolution, and the backend run contract — plan
 
-**Status:** proposed (2026-12-28). No code until the operator approves.
+**Status:** approved 2026-12-28; implementation started (batches in §6).
 **Level:** L — run-envelope format (transport document), cross Native↔Kotlin contract, extractor
 CLI, handoff resolution ownership.
 
@@ -109,7 +109,8 @@ Terminology:
   `ghostlock` (full chain), `dirtyfrag` (W1-only step), `dirtyfrag_stage` (the page-cache stage),
   `timer`, `timer_kdp`.
 - **endgame** — `handoff` (default: load the root manager from `handoff.targets`) or `shell`
-  (interactive uid-0 shell on the backend's stdio, no manager, no handoff).
+  (interactive uid-0 shell on the backend's stdio, no manager, no handoff; SELinux stays
+  permissive with the repaired policy until reboot, on both engines).
 - **handoff target** — the existing `HandoffTarget` (kind `ksu`|`magisk`, package, staged
   payload path, optional KMI).
 
@@ -193,7 +194,8 @@ validator.
      stage plan and cuts the second step (`dirtyfrag_stage`) with the plan path; no profile choice
      in the cut.
 7. Endgame: `handoff` (default) or `shell`. With `shell` the run document carries no `handoff`
-   block and the caller skips handoff resolution.
+   block and the caller skips handoff resolution; on both engines the backend leaves SELinux
+   permissive with the repaired policy until reboot (§3.4).
 8. Render the canonical JSON (existing renderer) with the run envelope (§3.4).
 
 **What the GUI keeps and what it delegates**
@@ -286,11 +288,16 @@ operation/endgame fields).
 
 **Per-backend translation** is a thin front end mapping the document onto each backend's existing
 internal config; no attack code changes. `mode` → timer internal endgame: `timer` + `handoff` =
-the current `fake` mode, `timer_kdp` + `handoff` = `kdp`, `timer` + `shell` = the current `shell`
-mode. Ghostlock: `ghostlock` = full chain, `dirtyfrag` = W1-only, `dirtyfrag_stage` = the
-`--dirtyfrag <plan>` stage; `shell` sets the existing root-shell relay. The app's stdin profile
-frame (`--ghostlock-app-call`) is replaced by `--run <file>` — stdin now carries only the carrier
-pick.
+the current `fake` mode, `timer_kdp` + `handoff` = `kdp`, and `timer`/`timer_kdp` + `shell` = the
+fake endgame with a shell arm in the stage script: after the fake path's pointer SELinux write
+and the stage script's policy repair it runs `exec /system/bin/sh -i` instead of `handoff_run`,
+never restores enforcing, and the parent stays parked as the fake-cred holder (reporting its
+verdict record when the shell exits). The non-fake real-cred `shell` positional mode is retired:
+it leaves SELinux enforcing in the `u:r:shell:s0` domain, so uid 0 alone does not make it a
+usable shell. GhostLock: `ghostlock` = full chain, `dirtyfrag` = W1-only, `dirtyfrag_stage` =
+the `--dirtyfrag <plan>` stage; `shell` is the existing root-shell relay (policy repaired,
+permissive). The app's stdin profile frame (`--ghostlock-app-call`) is replaced by
+`--run <file>` — stdin now carries only the carrier pick.
 
 **Result contract.**
 
@@ -412,10 +419,11 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
   device gates above are the guard. No waiter/race/route/write code changes.
 - **Handoff rule drift while porting.** Port the Kotlin tests as Rust fixtures before deleting the
   Kotlin rules; run both against captured manifests in batch 4.
-- **`endgame=shell` is not the same mechanism in the two engines.** GhostLock: an interactive relay
-  shell after the SELinux repair (SELinux left permissive). Timer: the existing `shell` positional
-  mode, a real-cred `setuid(0)` child with SELinux untouched. The contract promises "interactive
-  uid-0 shell on the backend's stdio, no manager loaded, no handoff"; see open decision 4.
+- **Timer `shell` is a new branch on the fake path.** Both engines define `endgame=shell` as
+  uid 0 with SELinux permissive and the repaired policy until reboot, no manager, no handoff.
+  The timer arm is a shell branch in the stage script after the existing repair block (no
+  waiter/race/route code changes) and needs its own QEMU + device gate. A timer profile without
+  the fake group fails closed for `shell` (and for `handoff`).
 - **KDP effective-timer normalization** (`ProfileMerger` vs the validator) — settle in batch 1
   before the cut owns effective-shape decisions.
 - **Parser strictness.** Both native parsers allowlist top-level keys; the corpus tests over the
@@ -429,9 +437,9 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
    the existing `mode`/`safe_mode` pattern) vs a nested `run` object.
 3. `backend` field emitted by the cut (recommended; one operation table) vs a dispatcher table
    duplicated in the app and `execute.sh`.
-4. Timer `shell` endgame: keep today's real-cred shell (SELinux untouched) as the contract's
-   `shell` (recommended), or route timer `shell` through the fake path so both engines leave
-   SELinux permissive.
+4. **Decided (2026-12-28):** timer `shell` runs through the fake endgame with a shell arm in the
+   stage script, so both engines leave SELinux permissive with the repaired policy until reboot;
+   the non-fake real-cred `shell` positional mode is retired.
 5. `module` in the CLI: refuse (recommended, bundled-only + app staging); add only if a CLI module
    flow is ever needed.
 6. Diagnostics (`probe`/`leak`/`ids`/`--probe-stride`) stay outside `--run` in this change
