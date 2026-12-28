@@ -82,43 +82,6 @@ object ProfileResolver {
 
     // ---- derivations ------------------------------------------------------
 
-    /** The fixed ladder (decision 4), derived from the document. */
-    fun pipelineOrder(document: Map<String, Any?>): List<String> {
-        val ghostlock = document[GhostlockKey] as? Map<*, *>
-        val kernel = document[KernelKey] as? Map<*, *>
-        val kdp = kernel?.get("kdp") == true
-        /* On KDP the timer block is effective only when the KDP-safe pipe +
-         * UMH facts are complete (plain KDP has no credential endgame); the
-         * mirror of the extractor's timer_kdp_supported. */
-        val timer = if (kdp) {
-            if (kdpTimerSupported(document)) document[TimerKey] as? Map<*, *> else null
-        } else {
-            document[TimerKey] as? Map<*, *>
-        }
-        if (ghostlock == null) return if (timer != null) listOf("timer") else emptyList()
-        if (ghostlock["module"] is Map<*, *>) return listOf("module")
-        /* On a KDP image the full chain is the KDP-safe UMH stage: it runs the
-         * kernel's own helper with init_cred, so it is viable when the stage's
-         * facts (including the delivery probe) are complete. A KDP document
-         * with a hollow stage keeps today's DirtyFrag-only refusal, and a
-         * complete one offers both deliveries (the superset rule). */
-        if (kdp) {
-            /* The KDP-safe UMH stage is available when its facts are
-             * complete; the carrier pair is selected by the engine at
-             * exploit time (post-W1), and the optional
-             * devices.<id>.umh_carrier_nodes override does not gate it.
-             * DirtyFrag is a preference when feasible, not a hard gate. */
-            val dirty = kernel?.get("dirtyfrag") == "feasible"
-            val umhAvailable = umhStageComplete(document)
-            val order = mutableListOf<String>()
-            if (dirty) order.add("dirtyfrag")
-            if (umhAvailable) order.add("ghostlock")
-            return order
-        }
-        val verdict = kernel?.get("dirtyfrag") as? String
-        return if (verdict == "feasible") listOf("dirtyfrag", "ghostlock") else listOf("ghostlock")
-    }
-
     /** The optional carrier pair override (`devices.<id>.umh_carrier_nodes`), or empty. */
     fun carrierNodes(document: Map<String, Any?>): List<String> {
         val devices = document["devices"] as? Map<*, *> ?: return emptyList()
@@ -132,105 +95,6 @@ object ProfileResolver {
     }
 
     /**
-     * The `kernel.pipe` carrier block's completeness
-     * (`docs/analysis/pipe-rw-carrier-plan.md`): every key present with a
-     * numeric/address value. Mirrors the extractor validator's
-     * `pipe_facts_complete`.
-     */
-    fun pipeFactsComplete(document: Map<String, Any?>): Boolean {
-        val kernel = document[KernelKey] as? Map<*, *> ?: return false
-        val pipe = kernel["pipe"] as? Map<*, *> ?: return false
-        val addressKeys = listOf("anon_pipe_buf_ops", "page_offset_base", "vmemmap_start")
-        val numberKeys = listOf(
-            "info_size", "info_alloc", "bufs", "head", "tail", "buffer_size",
-            "ring_bytes", "buffer_page", "buffer_offset", "buffer_len", "buffer_ops",
-            "buffer_flags", "buffer_private", "struct_page_size",
-        )
-        val source = pipe["layout_source"]
-        return addressKeys.all { unsigned(pipe[it]) != null } &&
-            numberKeys.all { number(pipe[it]) != null } &&
-            (source == "btf" || source == "5.10-template")
-    }
-
-    /** True when the kernel block states a non-null `pipe` member. */
-    fun pipeFactsStated(document: Map<String, Any?>): Boolean {
-        val kernel = document[KernelKey] as? Map<*, *> ?: return false
-        return kernel.containsKey("pipe") && kernel["pipe"] != null
-    }
-
-    /**
-     * The native `has_umh()` mirror: the KDP-safe stage is armed only when its
-     * core facts and one R/W carrier are complete. The carrier is the
-     * node-free pipe (`kernel.pipe`) when the document states it, else the
-     * legacy miscdevice/simple_attr carrier + delivery probe. A stated but
-     * incomplete `pipe` block fails closed.
-     */
-    fun umhStageComplete(document: Map<String, Any?>): Boolean {
-        val umh = (document[GhostlockKey] as? Map<*, *>)?.get("umh") as? Map<*, *>
-            ?: return false
-        val sub = umh["subprocess_info"] as? Map<*, *> ?: return false
-        val comp = umh["completion"] as? Map<*, *> ?: return false
-        fun has(map: Map<*, *>, key: String) = map[key] != null
-        val core = has(umh, "text_base_delta") && has(umh, "exec_work") &&
-            has(umh, "work_func") &&
-            listOf("complete", "path", "argv", "envp", "wait", "init", "cleanup")
-                .all { has(sub, it) } &&
-            listOf("done", "wait", "task_list").all { has(comp, it) }
-        if (!core) return false
-        val delivery = umh["delivery"] as? Map<*, *> ?: return false
-        if (!listOf("entry_data", "value").all { has(delivery, it) }) return false
-        if (pipeFactsStated(document)) return pipeFactsComplete(document)
-        val carrier = umh["carrier"] as? Map<*, *> ?: return false
-        return listOf(
-            "misc_list", "uinput_misc", "simple_attr_write", "simple_attr_read",
-            "debugfs_u64_set", "debugfs_u64_get", "default_llseek",
-            "miscdevice_minor", "miscdevice_fops", "miscdevice_list",
-            "simple_attr_set", "simple_attr_data", "simple_attr_fmt",
-            "simple_attr_mutex", "fops_owner", "fops_llseek", "fops_read",
-            "fops_write",
-        ).all { has(carrier, it) }
-    }
-
-    /**
-     * The extractor validator's `timer_kdp_supported` mirror: on a KDP image
-     * the timer route runs only when the KDP-safe facts are all present
-     * (`kernel.pipe`, the timer's own `umh` copy with a host symbol and its
-     * `scratch` page, `kernel.image_base`, the device physical load). The
-     * KDP endgame facts live in the `timer` block; nothing is read from
-     * `ghostlock`. Whether the timer block itself is complete and valid stays
-     * the unified verifier's decision.
-     */
-    fun kdpTimerSupported(document: Map<String, Any?>): Boolean {
-        val kernel = document[KernelKey] as? Map<*, *> ?: return false
-        if (kernel["kdp"] != true) return false
-        if (unsigned(kernel["image_base"]) == null) return false
-        if (!pipeFactsComplete(document)) return false
-        val devices = document["devices"] as? Map<*, *> ?: return false
-        val phys = devices.values
-            .firstNotNullOfOrNull { (it as? Map<*, *>)?.get("phys") as? Map<*, *> }
-            ?: return false
-        val load = unsigned(phys["load"])
-        if (load == null || load == 0uL) return false
-        val timer = document[TimerKey] as? Map<*, *> ?: return false
-        val scratch = unsigned(timer["scratch"])
-        if (scratch == null || scratch == 0uL) return false
-        val umh = timer["umh"] as? Map<*, *> ?: return false
-        fun has(map: Map<*, *>, key: String) = map[key] != null
-        val sub = umh["subprocess_info"] as? Map<*, *> ?: return false
-        val comp = umh["completion"] as? Map<*, *> ?: return false
-        val core = listOf("text_base_delta", "exec_work", "work_func").all { has(umh, it) } &&
-            listOf("complete", "path", "argv", "envp", "wait", "init", "cleanup")
-                .all { has(sub, it) } &&
-            listOf("done", "wait", "task_list").all { has(comp, it) }
-        if (!core) return false
-        val hosts = umh["host"] as? Map<*, *> ?: return false
-        return listOf("binder", "key_gc").any { name ->
-            val symbol = unsigned((hosts[name] as? Map<*, *>)?.get("symbol"))
-            symbol != null && symbol != 0uL
-        }
-    }
-
-    /**
      * True when the document carries the KDP runtime-slide leak recipe
      * (`ghostlock.umh.slide_leak`, docs/analysis/phys-slide-oracle-plan.md).
      * Its shape and the KDP requirement are enforced by the unified Rust
@@ -241,10 +105,6 @@ object ProfileResolver {
         val umh = ghostlock["umh"] as? Map<*, *> ?: return false
         return umh["slide_leak"] is Map<*, *>
     }
-
-    /** True when the chain needs W1 (module and timer do not). */
-    fun requiresW1(order: List<String>): Boolean =
-        order.any { it == "ghostlock" || it == "dirtyfrag" }
 
     /** The branch's declared carriers, in the fixed pair order. */
     fun carriersOf(branch: Map<*, *>?): List<String> {
@@ -300,13 +160,4 @@ object ProfileResolver {
         else -> null
     }
 
-    private fun unsigned(value: Any?): ULong? = when (value) {
-        is Number -> value.toDouble().takeIf { it == Math.floor(it) && it >= 0.0 }?.toULong()
-        is String -> {
-            val text = value.trim()
-            if (text.startsWith("0x", ignoreCase = true)) text.substring(2).toULongOrNull(16)
-            else text.toULongOrNull()
-        }
-        else -> null
-    }
 }

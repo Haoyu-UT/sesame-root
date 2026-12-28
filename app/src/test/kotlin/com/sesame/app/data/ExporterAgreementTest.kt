@@ -27,10 +27,8 @@ class ExporterAgreementTest {
         val authored = HoconSupport.parseValue(
             AssetConfigLoader(context).load("kernel_profiles/$file"),
         ).asValueMap() ?: return false
-        val document = authored
-        val order = com.sesame.app.data.profile.ProfileResolver.pipelineOrder(document)
-        return "module" in order &&
-            !com.sesame.app.data.profile.ProfileResolver.requiresW1(order)
+        val report = com.sesame.app.data.profile.ProfileVerification.verify(authored)
+        return "module" in report.pipelineOrder && !report.requiresW1
     }
 
     @Test

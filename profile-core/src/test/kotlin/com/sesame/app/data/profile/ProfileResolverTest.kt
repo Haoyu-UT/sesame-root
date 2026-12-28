@@ -163,6 +163,10 @@ class ProfileResolverTest {
     private fun errorsOf(document: Map<String, Any?>) =
         ProfileResolver.validateMerged(document)
 
+    /** The unified verifier's report: the single ladder/feasibility source. */
+    private fun reportOf(document: Map<String, Any?>) =
+        ProfileVerification.verify(document)
+
     private fun pathErrors(document: Map<String, Any?>, path: String) =
         errorsOf(document).filter { it.fieldPath == path }
 
@@ -397,8 +401,8 @@ class ProfileResolverTest {
             "timer" to null,
         )
         assertEquals(emptyList<String>(), errorsOf(moduleOnly).map { it.toString() })
-        assertEquals(listOf("module"), ProfileResolver.pipelineOrder(moduleOnly))
-        assertFalse(ProfileResolver.requiresW1(ProfileResolver.pipelineOrder(moduleOnly)))
+        assertEquals(listOf("module"), reportOf(moduleOnly).pipelineOrder)
+        assertFalse(reportOf(moduleOnly).requiresW1)
     }
 
     @Test
@@ -448,8 +452,8 @@ class ProfileResolverTest {
             (this["kernel"] as ValueMap)["dirtyfrag"] = null
         }
         assertEquals(emptyList<String>(), errorsOf(timerOnly).map { it.toString() })
-        assertEquals(listOf("timer"), ProfileResolver.pipelineOrder(timerOnly))
-        assertFalse(ProfileResolver.requiresW1(ProfileResolver.pipelineOrder(timerOnly)))
+        assertEquals(listOf("timer"), reportOf(timerOnly).pipelineOrder)
+        assertFalse(reportOf(timerOnly).requiresW1)
         assertTrue(Timer98260.fakeSupported(timerOnly))
     }
 
@@ -459,7 +463,7 @@ class ProfileResolverTest {
             (this["kernel"] as ValueMap)["kdp"] = true
         }
         assertTrue(ProfileResolver.kdpEnabled(kdp))
-        assertFalse(ProfileResolver.kdpTimerSupported(kdp))
+        assertFalse(reportOf(kdp).timerSupported)
         assertFalse(Timer98260.fakeSupported(kdp))
         /* A malformed timer block is ignored (treated as null) on KDP. */
         val junkTimer = document().apply {
@@ -474,7 +478,7 @@ class ProfileResolverTest {
             put("devices", null)
             put("ghostlock", null)
         }
-        assertEquals(emptyList<String>(), ProfileResolver.pipelineOrder(timerOnlyKdp))
+        assertEquals(emptyList<String>(), reportOf(timerOnlyKdp).pipelineOrder)
         assertTrue(errorsOf(timerOnlyKdp).any { it.toString().contains("selects no engine") })
     }
 
@@ -508,14 +512,14 @@ class ProfileResolverTest {
             timer["umh"] = kdpUmh()
             timer["scratch"] = "0x24ee000"
         }
-        assertTrue(ProfileResolver.kdpTimerSupported(safe))
+        assertTrue(reportOf(safe).timerSupported)
         assertEquals(emptyList<String>(), errorsOf(safe).map { it.toString() })
-        assertEquals(listOf("ghostlock"), ProfileResolver.pipelineOrder(safe))
+        assertEquals(listOf("ghostlock"), reportOf(safe).pipelineOrder)
         assertTrue(Timer98260.fakeSupported(safe))
         /* Any missing KDP-safe fact withholds the timer route. */
         val noScratch = safe.copyValue().asValueMap()!!
         (noScratch["timer"] as ValueMap)["scratch"] = null
-        assertFalse(ProfileResolver.kdpTimerSupported(noScratch))
+        assertFalse(reportOf(noScratch).timerSupported)
         assertFalse(Timer98260.fakeSupported(noScratch))
         /* Facts in the ghostlock block alone do not make the timer KDP-ready. */
         val ghostlockOnly = document().apply {
@@ -524,7 +528,7 @@ class ProfileResolverTest {
             kernel["pipe"] = pipeBlock()
             (this["ghostlock"] as ValueMap)["umh"] = kdpUmh()
         }
-        assertFalse(ProfileResolver.kdpTimerSupported(ghostlockOnly))
+        assertFalse(reportOf(ghostlockOnly).timerSupported)
         /* A timer-only timer-scoped document (ghostlock null) resolves. */
         val timerOnly = document().apply {
             val kernel = this["kernel"] as ValueMap
@@ -536,9 +540,9 @@ class ProfileResolverTest {
             timer["umh"] = kdpUmh()
             timer["scratch"] = "0x24ee000"
         }
-        assertTrue(ProfileResolver.kdpTimerSupported(timerOnly))
-        assertEquals(listOf("timer"), ProfileResolver.pipelineOrder(timerOnly))
-        assertFalse(ProfileResolver.requiresW1(ProfileResolver.pipelineOrder(timerOnly)))
+        assertTrue(reportOf(timerOnly).timerSupported)
+        assertEquals(listOf("timer"), reportOf(timerOnly).pipelineOrder)
+        assertFalse(reportOf(timerOnly).requiresW1)
         assertTrue(Timer98260.fakeSupported(timerOnly))
         assertFalse(errorsOf(timerOnly).any { it.toString().contains("selects no engine") })
     }
@@ -547,16 +551,16 @@ class ProfileResolverTest {
     fun `the fixed ladder is derived from the verdict`() {
         assertEquals(
             listOf("dirtyfrag", "ghostlock"),
-            ProfileResolver.pipelineOrder(document()),
+            reportOf(document()).pipelineOrder,
         )
         val infeasible = document().apply {
             (this["kernel"] as ValueMap)["dirtyfrag"] = "infeasible"
         }
-        assertEquals(listOf("ghostlock"), ProfileResolver.pipelineOrder(infeasible))
+        assertEquals(listOf("ghostlock"), reportOf(infeasible).pipelineOrder)
         val kdp = document().apply {
             (this["kernel"] as ValueMap)["kdp"] = true
         }
-        assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(kdp))
+        assertEquals(listOf("dirtyfrag"), reportOf(kdp).pipelineOrder)
     }
 
     private fun umhBlock(withDelivery: Boolean): ValueMap = valueMapOf(
@@ -605,7 +609,6 @@ class ProfileResolverTest {
             withCarrierNodes("/dev/metis", "/dev/migt")
         }
         assertTrue(errorsOf(complete).isEmpty())
-        assertTrue(ProfileResolver.umhStageComplete(complete))
         /* The pair is an optional override; the engine selects the carrier
          * nodes at exploit time (post-W1), so its absence does not gate UMH. */
         assertEquals(
@@ -614,7 +617,7 @@ class ProfileResolverTest {
         )
         assertEquals(
             listOf("dirtyfrag", "ghostlock"),
-            ProfileResolver.pipelineOrder(complete),
+            reportOf(complete).pipelineOrder,
         )
         val noPair = document().apply {
             (this["kernel"] as ValueMap)["kdp"] = true
@@ -623,7 +626,7 @@ class ProfileResolverTest {
         assertTrue(errorsOf(noPair).isEmpty())
         assertEquals(
             listOf("dirtyfrag", "ghostlock"),
-            ProfileResolver.pipelineOrder(noPair),
+            reportOf(noPair).pipelineOrder,
         )
         /* DirtyFrag is a preference, not a gate: an infeasible DirtyFrag with
          * a complete stage yields GhostLock alone. */
@@ -636,7 +639,7 @@ class ProfileResolverTest {
         assertTrue(errorsOf(ghostlockOnly).isEmpty())
         assertEquals(
             listOf("ghostlock"),
-            ProfileResolver.pipelineOrder(ghostlockOnly),
+            reportOf(ghostlockOnly).pipelineOrder,
         )
         /* Neither feasible: nothing (a hollow stage keeps the refusal). */
         val none = document().apply {
@@ -644,7 +647,7 @@ class ProfileResolverTest {
             kernel["kdp"] = true
             kernel["dirtyfrag"] = "infeasible"
         }
-        assertEquals(emptyList<String>(), ProfileResolver.pipelineOrder(none))
+        assertEquals(emptyList<String>(), reportOf(none).pipelineOrder)
         /* The delivery probe is mandatory inside the umh block: a hollow
          * stage keeps the KDP refusal even with a pair. */
         val hollow = document().apply {
@@ -652,8 +655,7 @@ class ProfileResolverTest {
             withUmh(umhBlock(withDelivery = false))
             withCarrierNodes("/dev/metis", "/dev/migt")
         }
-        assertFalse(ProfileResolver.umhStageComplete(hollow))
-        assertEquals(listOf("dirtyfrag"), ProfileResolver.pipelineOrder(hollow))
+        assertEquals(listOf("dirtyfrag"), reportOf(hollow).pipelineOrder)
     }
 
     @Test

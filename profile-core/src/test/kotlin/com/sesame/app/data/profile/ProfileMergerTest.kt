@@ -4,6 +4,7 @@ import com.sesame.app.data.ValueMap
 import com.sesame.app.data.asValueMap
 import com.sesame.app.data.valueMapOf
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -173,7 +174,7 @@ class ProfileMergerTest {
     }
 
     @Test
-    fun `a KDP document resolves with the timer block nulled`() {
+    fun `a KDP document keeps the timer block and the verifier treats it as absent`() {
         val kdp = document(device).apply {
             (this["kernel"] as ValueMap)["kdp"] = true
             put("timer", timerBlock())
@@ -185,27 +186,33 @@ class ProfileMergerTest {
             tuningExecution = null,
             routePresets = emptyMap(),
         )
-        assertEquals(null, resolved["timer"])
+        assertEquals(21L, ((resolved["timer"] as ValueMap)["match_bits"] as Number).toLong())
+        val report = ProfileVerification.verify(resolved, VerifyOptions(requireStride = false))
+        assertFalse(report.timerSupported)
+        assertFalse("timer" in report.pipelineOrder)
+        /* Without the KDP-safe facts the timer-only document selects no engine
+         * at the verifier; the merger no longer nulls the block itself. */
         val timerOnly = document(device).apply {
             (this["kernel"] as ValueMap)["kdp"] = true
             put("ghostlock", null)
             put("timer", timerBlock())
         }
-        assertThrows(IllegalArgumentException::class.java) {
-            ProfileMerger.resolveMerged(
-                deviceRelease = device,
-                builtin = timerOnly,
-                imported = null,
-                tuningExecution = null,
-                routePresets = emptyMap(),
-            )
-        }
+        val timerOnlyResolved = ProfileMerger.resolveMerged(
+            deviceRelease = device,
+            builtin = timerOnly,
+            imported = null,
+            tuningExecution = null,
+            routePresets = emptyMap(),
+        )
+        assertTrue(
+            ProfileVerification.verify(timerOnlyResolved, VerifyOptions(requireStride = false))
+                .errors.any { it.message.contains("selects no engine") },
+        )
     }
 
     @Test
     fun `a KDP document with the safe pipe and UMH facts keeps the timer block`() {
         val kdp = kdpSafeFacts(document(device).apply { put("timer", timerBlock()) })
-        assertTrue(ProfileResolver.kdpTimerSupported(kdp))
         val resolved = ProfileMerger.resolveMerged(
             deviceRelease = device,
             builtin = kdp,
@@ -214,7 +221,10 @@ class ProfileMergerTest {
             routePresets = emptyMap(),
         )
         assertEquals(21L, ((resolved["timer"] as ValueMap)["match_bits"] as Number).toLong())
-        assertTrue(ProfileResolver.kdpTimerSupported(resolved))
+        assertTrue(
+            "timer" in ProfileVerification.verify(resolved, VerifyOptions(requireStride = false))
+                .pipelineOrder,
+        )
     }
 
     @Test

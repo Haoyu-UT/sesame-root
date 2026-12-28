@@ -170,10 +170,9 @@ class BuiltinProfilesTest {
     fun `non-Qualcomm identity refuses a missing physical pair`() = runBlocking {
         for (entry in builtinEntries()) {
             val document = documentOf(entry.file)
-            val order = com.sesame.app.data.profile.ProfileResolver.pipelineOrder(
-                document ?: linkedMapOf(),
-            )
-            if (!com.sesame.app.data.profile.ProfileResolver.requiresW1(order)) continue
+            if (!com.sesame.app.data.profile.ProfileVerification
+                    .verify(document ?: linkedMapOf()).requiresW1
+            ) continue
             val (load, offset) = com.sesame.app.data.profile.ProfileResolver.physOf(
                 document ?: linkedMapOf(),
             )
@@ -199,13 +198,11 @@ class BuiltinProfilesTest {
         nodes.flatMap { node -> listOf(node.path) + flattenPaths(node.children) }
 
     private fun isModuleOnly(config: com.sesame.app.domain.model.ProfileConfig): Boolean =
-        "module" in config.pipelineOrder &&
-            !com.sesame.app.data.profile.ProfileResolver.requiresW1(config.pipelineOrder)
+        "module" in config.pipelineOrder && !config.requiresW1
 
     /** A profile whose only engine is the 98260 timer: no route branch. */
     private fun isTimerOnly(config: com.sesame.app.domain.model.ProfileConfig): Boolean =
-        "timer" in config.pipelineOrder &&
-            !com.sesame.app.data.profile.ProfileResolver.requiresW1(config.pipelineOrder)
+        "timer" in config.pipelineOrder && !config.requiresW1
 
     /** The bundled module asset exists and hashes to the block's value. */
     private fun assertModulePair(

@@ -275,6 +275,8 @@ data class ProfileConfig(
     val dirtyFragOn: Boolean = false,
     /** The document's derived ladder. */
     val pipelineOrder: List<String> = emptyList(),
+    /** The verifier's step fact: W1 is needed (module and timer profiles never spray). */
+    val requiresW1: Boolean = false,
     /** The module chain's pair manifest, when the ladder selects `module`. */
     val module: ModuleConfig? = null,
     /** Dotted paths whose resolved value violates the geometry rules. */

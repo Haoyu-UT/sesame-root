@@ -73,14 +73,13 @@ object ProfileExporter {
                 tuningExecution = tuningExecution,
                 routePresets = routePresets,
             )
-            val errors = ProfileResolver.validateMerged(merged)
-            if (errors.isNotEmpty()) {
-                error("$file fails validation: ${errors.joinToString()}")
+            val report = ProfileVerification.verify(merged)
+            if (report.errors.isNotEmpty()) {
+                error("$file fails validation: ${report.errors.joinToString()}")
             }
             /* A module-only profile has no native document: the DirtyFrag stage
              * is invoked with its plan, not a profile document. */
-            val order = ProfileResolver.pipelineOrder(merged)
-            if ("module" in order && !ProfileResolver.requiresW1(order)) {
+            if ("module" in report.pipelineOrder && !report.requiresW1) {
                 println("exportKernelProfiles: $actualRelease (module-only; no native document)")
                 continue
             }

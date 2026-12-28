@@ -1851,10 +1851,10 @@ fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> 
     };
     validate_timer_block(timer, &mut errors);
     /* The engines' `umh` copies are one image-derived fact: when both state
-     * it, they must agree. */
-    if let (Some(ghostlock), Some(timer_object)) =
-        (ghostlock, object_member(document, "timer"))
-    {
+     * it, they must agree. The effective `timer` block is used so a KDP image
+     * whose KDP-safe timer facts are incomplete is treated as having no timer
+     * block everywhere, matching the validation and ladder above. */
+    if let (Some(ghostlock), Some(timer_object)) = (ghostlock, timer) {
         let ghost_umh = member(ghostlock, "umh");
         let timer_umh = member(timer_object, "umh");
         if !is_null(ghost_umh) && !is_null(timer_umh) && ghost_umh != timer_umh {
@@ -2520,9 +2520,33 @@ mod tests {
             !errors.iter().any(|error| error.path == "timer.umh"),
             "{errors:?}"
         );
-        /* Diverge the timer copy: the validator rejects it. */
+        /* Diverge the timer copy's value (a KDP-required field kept present,
+         * so the timer block stays effective): the validator rejects it. */
         let mut differing = both.clone();
         if let Node::Obj(entries) = &mut differing {
+            if let Some((_, Node::Obj(timer))) =
+                entries.iter_mut().find(|(key, _)| key == "timer")
+            {
+                if let Some((_, Node::Obj(umh))) =
+                    timer.iter_mut().find(|(key, _)| key == "umh")
+                {
+                    for (key, value) in umh.iter_mut() {
+                        if key == "text_base_delta" {
+                            *value = Node::Int(8);
+                        }
+                    }
+                }
+            }
+        }
+        let errors = errors_for(&differing, true, "mtk", Some("aristotle"));
+        assert!(
+            errors.iter().any(|error| error.path == "timer.umh"),
+            "{errors:?}"
+        );
+        /* Dropping a KDP-required fact instead makes the timer block
+         * ineffective on KDP, so the remaining copy is not compared. */
+        let mut effaced = both.clone();
+        if let Node::Obj(entries) = &mut effaced {
             if let Some((_, Node::Obj(timer))) =
                 entries.iter_mut().find(|(key, _)| key == "timer")
             {
@@ -2533,9 +2557,9 @@ mod tests {
                 }
             }
         }
-        let errors = errors_for(&differing, true, "mtk", Some("aristotle"));
+        let errors = errors_for(&effaced, true, "mtk", Some("aristotle"));
         assert!(
-            errors.iter().any(|error| error.path == "timer.umh"),
+            !errors.iter().any(|error| error.path == "timer.umh"),
             "{errors:?}"
         );
     }

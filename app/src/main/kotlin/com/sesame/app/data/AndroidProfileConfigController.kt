@@ -104,10 +104,11 @@ internal class AndroidProfileConfigController(
                 layers = resolution.layers,
             )
         }
-        val candidates = viableRoutes(full)
+        val report = verifyProfile(full)
+        val candidates = viableRoutes(full, report)
         val chosen = resolveRouteChoice(release, candidates)
         val route = selectedNativeRoute(release, candidates, chosen)
-        val pipelineOrder = ProfileResolver.pipelineOrder(full)
+        val pipelineOrder = report.pipelineOrder
         /* The module chain's pair manifest, when the document carries it. A
          * malformed block is already in invalidPaths; the runtime then has no
          * spec and refuses the chain. */
@@ -125,7 +126,7 @@ internal class AndroidProfileConfigController(
         val dirtyFragOn = resolveDirtyFragChoice(release, pipelineOrder)
         val (physLoad, physOffset) = ProfileResolver.physOf(full)
         val invalidPaths = mutableSetOf<String>()
-        invalidPaths += verifyProfile(full).errors.map { it.fieldPath }
+        invalidPaths += report.errors.map { it.fieldPath }
         /* Invalid fields missing from the resolved document still get a row,
          * otherwise the run stays blocked with no red field to fix. */
         materializeInvalidPaths(full, invalidPaths)
@@ -151,6 +152,7 @@ internal class AndroidProfileConfigController(
             dirtyFragSelectable = dirtyFragSelectable,
             dirtyFragOn = dirtyFragOn,
             pipelineOrder = pipelineOrder,
+            requiresW1 = report.requiresW1,
             module = module,
             invalidPaths = invalidPaths,
             slideLeak = ProfileResolver.hasSlideLeak(full),
@@ -160,7 +162,7 @@ internal class AndroidProfileConfigController(
 
     override fun selectRoute(release: String, route: String): Boolean {
         val full = resolve(release).profile ?: return false
-        val viable = viableRoutes(full).map { it.name }
+        val viable = viableRoutes(full, verifyProfile(full, requireStride = false)).map { it.name }
         return if (route in viable) {
             preferences.edit {
                 putString(routeChoiceKey(release), route)
@@ -195,7 +197,7 @@ internal class AndroidProfileConfigController(
 
     override fun selectDirtyFrag(release: String, on: Boolean): Boolean {
         val full = resolve(release).profile ?: return false
-        if (!dirtyFragSelectable(full)) {
+        if (!dirtyFragSelectable(verifyProfile(full, requireStride = false).pipelineOrder)) {
             preferences.edit { remove(dirtyFragChoiceKey(release)) }
             return false
         }
@@ -222,7 +224,7 @@ internal class AndroidProfileConfigController(
      */
     override fun lockState(release: String): LockState? {
         val full = resolve(release).profile ?: return null
-        val candidates = viableRoutes(full)
+        val candidates = viableRoutes(full, verifyProfile(full, requireStride = false))
         val route = selectedNativeRoute(release, candidates, resolveRouteChoice(release, candidates))
         val anchorPresent = ProfileResolver.anchorOf(full)?.first != null
         val scratchPresent = ProfileResolver.anchorScratchOf(full) != null
@@ -290,10 +292,8 @@ internal class AndroidProfileConfigController(
         return valid ?: carriers.first()
     }
 
-    private fun dirtyFragSelectable(full: ValueMap): Boolean {
-        val order = ProfileResolver.pipelineOrder(full)
-        return "dirtyfrag" in order && "ghostlock" in order
-    }
+    private fun dirtyFragSelectable(order: List<String>): Boolean =
+        "dirtyfrag" in order && "ghostlock" in order
 
     /**
      * The DirtyFrag choice, self-healing. The profile's pipeline decides the
@@ -352,9 +352,8 @@ internal class AndroidProfileConfigController(
      * the shared kernel facts supply the fake group. The picker displays them
      * alphabetically; the first is the default.
      */
-    private fun viableRoutes(full: ValueMap): List<RouteCandidate> {
-        val order = ProfileResolver.pipelineOrder(full)
-        val native = if (!ProfileResolver.requiresW1(order)) {
+    private fun viableRoutes(full: ValueMap, report: VerifyResult): List<RouteCandidate> {
+        val native = if (!report.requiresW1) {
             /* A profile that selects no native chain (timer-only) must not
              * offer the native syscalls: they cannot run without one. */
             emptyList()
@@ -363,16 +362,13 @@ internal class AndroidProfileConfigController(
                 RouteCandidate(name, timer = false, carriers = carriers)
             }
         }
-        val timer = if (timerViable(full)) {
+        val timer = if (report.timerSupported) {
             listOf(RouteCandidate(Timer98260.BLOCK_KEY, timer = true))
         } else {
             emptyList()
         }
         return (native + timer).sortedBy { it.name }
     }
-
-    private fun timerViable(full: ValueMap): Boolean =
-        verifyProfile(full, requireStride = false).timerSupported
 
     /** The document's selected syscall. */
     private fun routeNameOf(profile: ValueMap): String? =
