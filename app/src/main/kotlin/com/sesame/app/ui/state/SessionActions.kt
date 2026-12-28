@@ -1,6 +1,5 @@
 package com.sesame.app.ui.state
 
-import com.sesame.app.domain.model.VrKoMode
 
 /**
  * The narrow action surfaces the screens take. Each one names only the verbs
@@ -28,7 +27,6 @@ interface HomeActions {
 interface RunSettingsActions {
     fun safeModeChanged(enabled: Boolean)
     fun shizukuChanged(enabled: Boolean)
-    fun openVrKo()
     fun close()
 }
 
@@ -115,12 +113,6 @@ interface BuiltinActions {
     fun onOpenBuiltinProfiles()
     fun onCloseBuiltinProfiles()
     fun onSelectBuiltinProfile(release: String?)
-}
-
-interface VrKoActions {
-    fun tagClearChanged(mode: VrKoMode)
-    fun selinuxBlockChanged(mode: VrKoMode)
-    fun close()
 }
 
 interface MeasurementsActions {

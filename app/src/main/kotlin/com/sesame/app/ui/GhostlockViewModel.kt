@@ -47,7 +47,6 @@ import com.sesame.app.data.profile.Timer98260
 import com.sesame.app.shizuku.RunVerdict
 import com.sesame.app.shizuku.TimerVerdict
 import com.sesame.app.domain.model.StrideProbe
-import com.sesame.app.domain.model.VrKoMode
 import com.sesame.app.domain.repository.CarrierSelectionHandler
 import com.sesame.app.domain.repository.GhostlockRepository
 import com.sesame.app.domain.repository.ProfileConfigController
@@ -75,7 +74,6 @@ import com.sesame.app.ui.state.ReportActions
 import com.sesame.app.ui.state.ReportState
 import com.sesame.app.ui.state.RunSettingsActions
 import com.sesame.app.ui.state.SessionState
-import com.sesame.app.ui.state.VrKoActions
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -256,7 +254,6 @@ class GhostlockViewModel(
     private val runSettingsActionsImpl = object : RunSettingsActions {
         override fun safeModeChanged(enabled: Boolean) = toggleSafeMode(enabled)
         override fun shizukuChanged(enabled: Boolean) = toggleShizuku(enabled)
-        override fun openVrKo() = onOpenVrKo()
         override fun close() = onCloseRunSettings()
     }
 
@@ -351,12 +348,6 @@ class GhostlockViewModel(
             this@GhostlockViewModel.onSelectBuiltinProfile(release)
     }
 
-    private val vrKoActionsImpl = object : VrKoActions {
-        override fun tagClearChanged(mode: VrKoMode) = setVrKoTagClear(mode)
-        override fun selinuxBlockChanged(mode: VrKoMode) = setVrKoSelinuxBlock(mode)
-        override fun close() = onCloseVrKo()
-    }
-
     private val measurementsActionsImpl = object : MeasurementsActions {
         override fun close() = onCloseMeasurements()
         override fun openMerge() = onOpenMergePreview()
@@ -375,7 +366,6 @@ class GhostlockViewModel(
     fun overlayActions(): OverlayActions = overlayActionsImpl
     fun generationActions(): GenerationActions = generationActionsImpl
     fun builtinActions(): BuiltinActions = builtinActionsImpl
-    fun vrKoActions(): VrKoActions = vrKoActionsImpl
     fun measurementsActions(): MeasurementsActions = measurementsActionsImpl
     fun mergePreviewActions(): MergePreviewActions = mergePreviewActionsImpl
 
@@ -585,15 +575,6 @@ class GhostlockViewModel(
     }
 
     fun onCloseAdvanced() {
-        nav.pop()
-    }
-
-    /** Opens the vr.ko anti-root countermeasure options screen from the home entry. */
-    fun onOpenVrKo() {
-        nav.push(Screen.VrKo)
-    }
-
-    fun onCloseVrKo() {
         nav.pop()
     }
 
@@ -1339,20 +1320,6 @@ class GhostlockViewModel(
         repository.setSafeModeEnabled(enabled)
         mutableState.update { it.copy(
             session = it.session.copy(runSettings = it.session.runSettings.copy(safeModeEnabled = enabled)),
-        ) }
-    }
-
-    fun setVrKoTagClear(mode: VrKoMode) {
-        repository.setVrKoTagClear(mode)
-        mutableState.update { it.copy(
-            session = it.session.copy(runSettings = it.session.runSettings.copy(vrKoTagClear = mode)),
-        ) }
-    }
-
-    fun setVrKoSelinuxBlock(mode: VrKoMode) {
-        repository.setVrKoSelinuxBlock(mode)
-        mutableState.update { it.copy(
-            session = it.session.copy(runSettings = it.session.runSettings.copy(vrKoSelinuxBlock = mode)),
         ) }
     }
 
@@ -3148,8 +3115,6 @@ class GhostlockViewModel(
                     ),
                     runSettings = it.session.runSettings.copy(
                         safeModeEnabled = snapshot.safeModeEnabled,
-                        vrKoTagClear = snapshot.vrKoTagClear,
-                        vrKoSelinuxBlock = snapshot.vrKoSelinuxBlock,
                     ),
                     access = it.session.access.copy(
                         shizukuEnabled = snapshot.shizukuEnabled,

@@ -68,7 +68,6 @@ import com.sesame.app.ui.state.ReportActions
 import com.sesame.app.ui.state.ReportState
 import com.sesame.app.ui.state.RunSettingsActions
 import com.sesame.app.ui.state.SessionState
-import com.sesame.app.ui.state.VrKoActions
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -125,7 +124,6 @@ internal fun GhostlockApp(
     overlayActions: OverlayActions,
     generationActions: GenerationActions,
     builtinActions: BuiltinActions,
-    vrKoActions: VrKoActions,
     measurementsActions: MeasurementsActions,
     mergePreviewActions: MergePreviewActions,
 ) {
@@ -143,7 +141,6 @@ internal fun GhostlockApp(
         fun closeScreen(screen: Screen) {
             when (screen) {
                 Screen.Main -> Unit
-                Screen.VrKo -> vrKoActions.close()
                 Screen.Advanced -> advancedActions.close()
                 Screen.RunSettings -> runSettingsActions.close()
                 Screen.Generation -> generationActions.onCloseGeneration()
@@ -180,9 +177,6 @@ internal fun GhostlockApp(
                 ) {
                     entry<Screen.Main>(swipeDismiss = NavSwipeDirection.None) {
                         MainScreen(session = session, actions = homeActions)
-                    }
-                    entry<Screen.VrKo>(swipeDismiss = swipeBack) {
-                        VrKoScreen(state = session, actions = vrKoActions)
                     }
                     entry<Screen.Advanced>(swipeDismiss = swipeBack) {
                         AdvancedScreen(state = session, actions = advancedActions)

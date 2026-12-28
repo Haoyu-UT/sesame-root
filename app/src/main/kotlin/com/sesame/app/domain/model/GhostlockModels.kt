@@ -2,45 +2,18 @@ package com.sesame.app.domain.model
 
 import com.sesame.app.data.OptionSuperset
 import com.sesame.app.data.profile.ModuleConfig
-import java.util.Locale
 
 data class KernelSnapshot(
     val deviceName: String,
     val kernelRelease: String,
     val socName: String = "",
     val safeModeEnabled: Boolean,
-    /** Clear the vendor vr.ko task tags before W2; Auto follows the probe/version recommendation. */
-    val vrKoTagClear: VrKoMode = VrKoMode.AUTO,
-    /** Block the vr.ko SELinux 0/1 enforce write; Auto targets the 5.10.198 class only. */
-    val vrKoSelinuxBlock: VrKoMode = VrKoMode.AUTO,
     /** User-selected Shizuku path; opt-in only, never seeded from a profile. */
     val shizukuEnabled: Boolean = false,
     val shizukuStatus: ShizukuStatus,
 )
 
 enum class ShizukuStatus { NOT_REQUIRED, NOT_RUNNING, PERMISSION_REQUIRED, READY }
-
-/**
- * User-authoritative tri-state control for a vr.ko behaviour.
- *
- * Auto is the only value that consults the version/probe recommendation; On and Off are final.
- * [wire] is what the native environment and the root script receive.
- */
-enum class VrKoMode(val wire: String) {
-    AUTO("auto"),
-    ON("on"),
-    OFF("off"),
-    ;
-
-    companion object {
-        /** Lenient parser for stored preferences and the old boolean values. */
-        fun fromWire(value: String?): VrKoMode = when (value?.trim()?.lowercase()) {
-            "on", "1", "true" -> ON
-            "off", "0", "false" -> OFF
-            else -> AUTO
-        }
-    }
-}
 
 enum class LogTone { Default, Error, Success, Warning, Progress, Kotlin, Shizuku }
 

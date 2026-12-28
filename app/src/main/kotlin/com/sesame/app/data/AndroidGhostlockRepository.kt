@@ -54,7 +54,6 @@ import com.sesame.app.domain.model.ExtractAnswer
 import com.sesame.app.domain.model.ExtractFrame
 import com.sesame.app.domain.model.ExtractQuestion
 import com.sesame.app.domain.model.GenerationResult
-import com.sesame.app.domain.model.VrKoMode
 import com.sesame.app.domain.repository.CarrierSelectionHandler
 import com.sesame.app.domain.repository.GhostlockRepository
 import com.sesame.app.domain.repository.ProfileConfigController
@@ -97,10 +96,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         /* The export flow's Shizuku permission dialog: long enough for a human,
          * short enough that a denied/ignored dialog still falls through. */
         const val CRASH_SHIZUKU_TIMEOUT_MS = 20_000L
-        /** Tri-state vr.ko choices, stored as auto/on/off. */
-        const val PrefVrKoTagClear = "vr_ko_tag_clear"
-        const val PrefVrKoSelinuxBlock = "vrko_selinux_block"
-
         const val PrefDebugKernelLogEnabled = "debug_kernel_log_enabled"
         /** Root-manager choice (package name); absent means Auto. */
         const val PrefManagerPackage = "manager_package"
@@ -146,15 +141,11 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         preferences,
     )
     private var safeModeEnabled = false
-    private var vrKoTagClear = VrKoMode.AUTO
-    private var vrKoSelinuxBlock = VrKoMode.AUTO
     private var shizukuEnabled = false
     private val shizukuRunner = ShizukuExploitRunner(appContext)
 
     init {
         restoreShizukuPreference()
-        restoreVrKoTagClear()
-        restoreVrKoSelinuxBlock()
     }
 
     override suspend fun snapshot(): KernelSnapshot {
@@ -168,8 +159,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             kernelRelease = release,
             socName = socName,
             safeModeEnabled = safeModeEnabled,
-            vrKoTagClear = vrKoTagClear,
-            vrKoSelinuxBlock = vrKoSelinuxBlock,
             shizukuEnabled = shizukuActive,
             shizukuStatus = if (shizukuActive) shizukuRunner.status()
             else com.sesame.app.domain.model.ShizukuStatus.NOT_REQUIRED,
@@ -178,16 +167,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     override fun setSafeModeEnabled(enabled: Boolean) {
         safeModeEnabled = enabled
-    }
-
-    override fun setVrKoTagClear(mode: VrKoMode) {
-        vrKoTagClear = mode
-        preferences.edit { putString(PrefVrKoTagClear, mode.wire) }
-    }
-
-    override fun setVrKoSelinuxBlock(mode: VrKoMode) {
-        vrKoSelinuxBlock = mode
-        preferences.edit { putString(PrefVrKoSelinuxBlock, mode.wire) }
     }
 
     override fun setShizukuEnabled(enabled: Boolean) {
@@ -1149,7 +1128,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             archivedLog(
                 "<s> timer document ${document.length}B sha256=${sha256Of(document)}",
             )
-            shizukuRunner.runTimer(document, "probe", emptyList(), vrKoTagClear.wire, archivedLog)
+            shizukuRunner.runTimer(document, "probe", emptyList(), "auto", archivedLog)
         }
     }
 
@@ -1218,7 +1197,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 document,
                 mode,
                 HandoffWire.encode(plan),
-                vrKoTagClear.wire,
+                "auto",
                 archivedLog,
             )
         }
@@ -2201,9 +2180,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                      * victim's shell; the sidecar beside the script carries the
                      * same entries (the shell does not inherit this env). */
                     environment()[HandoffWire.EnvTargets] = HandoffWire.encodeTargets(targets)
-                    /* The user-authoritative vr.ko choices; the native resolves Auto. */
-                    environment()["GHOSTLOCK_VRKO_TAG_CLEAR"] = vrKoTagClear.wire
-                    environment()["GHOSTLOCK_VRKO_SELINUX_BLOCK"] = vrKoSelinuxBlock.wire
                     /* The run folder the exporter zips whole: the native writes
                      * the vr.ko diagnostic sidecar next to the log. */
                     if (!runDir.isNullOrEmpty()) {
@@ -2495,21 +2471,6 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         val prefs = appContext.getSharedPreferences("ghostlock_prefs", Context.MODE_PRIVATE)
         shizukuEnabled = prefs.getBoolean("shizuku_enabled", false)
     }
-
-    private fun restoreVrKoTagClear() {
-        vrKoTagClear = readVrKoMode(PrefVrKoTagClear)
-    }
-
-    private fun restoreVrKoSelinuxBlock() {
-        vrKoSelinuxBlock = readVrKoMode(PrefVrKoSelinuxBlock)
-    }
-
-    /** Reads a tri-state preference (`auto`/`on`/`off`). */
-    private fun readVrKoMode(key: String): VrKoMode =
-        when (val raw = preferences.all[key]) {
-            is String -> VrKoMode.fromWire(raw)
-            else -> VrKoMode.AUTO
-        }
 
     private fun readSysFile(path: String): String = File(path).takeIf { it.isFile }?.useLines { it.firstOrNull()?.trim().orEmpty() } ?: ""
 

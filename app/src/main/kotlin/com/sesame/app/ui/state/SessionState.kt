@@ -7,7 +7,6 @@ import com.sesame.app.domain.model.MeasurementMergeRow
 import com.sesame.app.domain.model.ProfileLayers
 import com.sesame.app.domain.model.RouteCandidate
 import com.sesame.app.domain.model.ShizukuStatus
-import com.sesame.app.domain.model.VrKoMode
 import com.sesame.app.ui.GhostlockLogLine
 import com.sesame.app.ui.RunStatus
 
@@ -85,8 +84,6 @@ data class SessionState(
     @Stable
     data class RunSettingsState(
         val safeModeEnabled: Boolean = false,
-        val vrKoTagClear: VrKoMode = VrKoMode.AUTO,
-        val vrKoSelinuxBlock: VrKoMode = VrKoMode.AUTO,
         val debugKernelLogEnabled: Boolean = true,
     )
 

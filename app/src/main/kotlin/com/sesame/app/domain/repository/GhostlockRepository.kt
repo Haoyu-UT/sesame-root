@@ -19,7 +19,6 @@ import com.sesame.app.domain.model.ProfileDiffRow
 import com.sesame.app.domain.model.RunLogEntry
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.ShizukuStatus
-import com.sesame.app.domain.model.VrKoMode
 
 /**
  * The native UMH stage's post-W1 carrier-node request. The engine has already
@@ -42,12 +41,6 @@ interface GhostlockRepository {
 
     /** Debug/test: run the DirtyFrag ROM preflight and return a one-line report. */
     suspend fun preflightDirtyfrag(): String = "preflight=NotRun (unsupported)"
-
-    /** The user's vr.ko task-tag-clear choice (Auto recommends; On/Off are final). */
-    fun setVrKoTagClear(mode: VrKoMode)
-
-    /** The user's vr.ko SELinux-write-block choice (Auto recommends; On/Off are final). */
-    fun setVrKoSelinuxBlock(mode: VrKoMode)
 
     fun setShizukuEnabled(enabled: Boolean)
 

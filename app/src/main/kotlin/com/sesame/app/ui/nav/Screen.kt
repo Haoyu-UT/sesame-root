@@ -8,7 +8,6 @@ import top.yukonga.miuix.kmp.nav.core.NavKey
  */
 internal sealed interface Screen : NavKey {
     data object Main : Screen
-    data object VrKo : Screen
     data object Advanced : Screen
     data object RunSettings : Screen
     data object Generation : Screen

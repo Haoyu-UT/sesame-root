@@ -1,10 +1,8 @@
 package com.sesame.app.ui
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -23,11 +21,8 @@ import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.basic.rememberTopAppBarState
-import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlaySpinnerPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 
 /** V1: the four run knobs that left Home, reachable from Advanced. */
@@ -91,17 +86,6 @@ internal fun RunSettingsScreen(
                             else -> R.string.shizuku_status_checking
                         },
                     ),
-                )
-            }
-            Spacer(Modifier.height(12.dp))
-            Card(modifier = Modifier.fillMaxWidth()) {
-                val tagMode = stringResource(vrKoModeLabelRes(state.runSettings.vrKoTagClear))
-                val selinuxMode =
-                    stringResource(vrKoModeLabelRes(state.runSettings.vrKoSelinuxBlock))
-                ArrowPreference(
-                    title = stringResource(R.string.vr_ko_entry_label),
-                    summary = stringResource(R.string.vr_ko_entry_summary, tagMode, selinuxMode),
-                    onClick = actions::openVrKo,
                 )
             }
         }

@@ -367,7 +367,6 @@ private fun GhostlockRoute(
         overlayActions = viewModel.overlayActions(),
         generationActions = viewModel.generationActions(),
         builtinActions = viewModel.builtinActions(),
-        vrKoActions = viewModel.vrKoActions(),
         measurementsActions = viewModel.measurementsActions(),
         mergePreviewActions = viewModel.mergePreviewActions(),
     )
