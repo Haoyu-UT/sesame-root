@@ -34,10 +34,12 @@ VRKO_SELINUX_BLOCK="${VRKO_SELINUX_BLOCK:-auto}"
 MODULE_PATH="${MODULE_PATH:-}"
 MODULE_KO="${MODULE_KO:-}"
 TARGETS="${TARGETS:-}"
-# The directory a manager copy is exec'd from. Both OPPO guard generations act
-# on the exec path and only /data/local/tmp is exempt in both, so a knob here
-# exists for the host harness, not for production.
+# The directory a manager copy is exec'd from when probing via /data/local/tmp.
+# Both OPPO guard generations act on a /data exec and exempt /data/local/tmp;
+# Samsung DEFEX does not (it whitelists system paths). The target below is the
+# system-path fallback; both knobs exist for the host harness.
 HANDOFF_EXEC_DIR="${HANDOFF_EXEC_DIR:-/data/local/tmp}"
+HANDOFF_LMKD_TARGET="${HANDOFF_LMKD_TARGET:-/system/bin/lmkd}"
 
 handoff_pre_attempt() { :; }
 handoff_before_restore() { :; }
@@ -232,15 +234,36 @@ sgpatch_load() {
   return 0
 }
 
+# Runs `late-load --help` on path $1 and sets hk_help_rc plus the hk_if_* flag
+# bits. Returns 0 only when the exit code is 0 and both --kmi and --allow-shell
+# appear. Must be called on the exact path the caller will exec for late-load.
+handoff_ksu_probe() {
+  hk_help=$("$1" late-load --help 2>&1)
+  hk_help_rc=$?
+  case "$hk_help" in *--kmi*) hk_if_kmi=1 ;; *) hk_if_kmi=0 ;; esac
+  case "$hk_help" in *--allow-shell*) hk_if_shell=1 ;; *) hk_if_shell=0 ;; esac
+  case "$hk_help" in *--package-name*) hk_if_pkg=1 ;; *) hk_if_pkg=0 ;; esac
+  [ "$hk_help_rc" -eq 0 ] && [ "$hk_if_kmi" -eq 1 ] && [ "$hk_if_shell" -eq 1 ]
+}
+
 # KernelSU: late-load the staged ksud. When the module is already loaded (root
 # from boot) there is nothing to do; the readiness check is the same fact
 # either way.
 #
-# The exec path is the guard's input, not the caller: both OPPO generations
-# act on a /data exec (the old module reports a non-root one and blocks a root
-# one, the new module blocks the non-root one), and only /data/local/tmp is
-# exempt in both. The app's sandbox, where `source` was staged, is under /data,
-# so the manager runs (and is probed) as a copy in the exempt directory.
+# The exec path is the guard's input, not the caller. Two guards constrain it
+# differently, and a single /data path cannot satisfy both:
+# - OPPO guards (both generations) block or report a /data exec except under
+#   /data/local/tmp, so $HANDOFF_EXEC_DIR is probed first and kept when it
+#   works (zero behaviour change on OPPO).
+# - Samsung DEFEX's safeplace whitelist covers system paths, not /data/local/tmp:
+#   a root exec of ksud from /data/local/tmp is SIGKILLed at execve (rc=137, no
+#   output) before ksud parses argv. Binding ksud over /system/bin/lmkd gives a
+#   whitelisted system path — and since that path is not a /data exec, it also
+#   does not trip OPPO's /data rule if ever reached there. lmkd itself never
+#   re-execs, so shadowing its file for the few seconds of handoff is safe.
+# The probe and `late-load` (and `boot-info`) must use the SAME path (hk_exec):
+# probing path A while running path B can reject a binary that runs on B, or
+# approve a path that dies at execve.
 handoff_ksu() {
   hk_kmi="$1"
   hk_src="$2"
@@ -274,27 +297,49 @@ handoff_ksu() {
     rm -f "$hk_run" 2>/dev/null
     hk_run="$hk_src"
   fi
-  # The authoritative probe, after root: the app's preflight may have been
-  # refused (it cannot write the exempt directory as untrusted_app, and a
-  # guard kills an exec from /data/app), leaving only static tokens. Same
-  # contract as the app's scanner: `late-load --help` exits 0 and names both
-  # flags this script passes. A probe the guard killed answers nothing.
-  hk_help=$("$hk_run" late-load --help 2>&1)
-  hk_help_rc=$?
-  case "$hk_help" in *--kmi*) hk_if_kmi=1 ;; *) hk_if_kmi=0 ;; esac
-  case "$hk_help" in *--allow-shell*) hk_if_shell=1 ;; *) hk_if_shell=0 ;; esac
-  case "$hk_help" in *--package-name*) hk_if_pkg=1 ;; *) hk_if_pkg=0 ;; esac
-  if [ "$hk_help_rc" -ne 0 ] || [ "$hk_if_kmi" -ne 1 ] || [ "$hk_if_shell" -ne 1 ]; then
-    handoff_log "[!] late-load interface missing: rc=$hk_help_rc kmi=$hk_if_kmi allow-shell=$hk_if_shell source=$hk_src"
-    handoff_diag_dmesg
-    handoff_say "[!] KernelSU late-load interface missing"
-    [ "$hk_run" = "$hk_src" ] || rm -f "$hk_run" 2>/dev/null
-    return 4
+  # The authoritative probe, after root: `late-load --help` must exit 0 and
+  # name both flags this script passes. On failure via /data/local/tmp, retry
+  # through the lmkd bind mount before concluding anything about the CLI: a
+  # SIGKILL (rc=128+9=137) killed the exec, not an interface query. The mount
+  # stays up only when the probe through it passed, and covers boot-info and
+  # late-load too so every exec in this block uses the verified path.
+  hk_exec="$hk_run"
+  hk_mounted=0
+  if ! handoff_ksu_probe "$hk_exec"; then
+    handoff_log "[*] ksud probe via $hk_exec failed (rc=$hk_help_rc); retrying via $HANDOFF_LMKD_TARGET bind mount"
+    umount -l "$HANDOFF_LMKD_TARGET" 2>/dev/null
+    if [ -e "$HANDOFF_LMKD_TARGET" ] && mount --bind "$hk_run" "$HANDOFF_LMKD_TARGET" 2>>"${LOG:-/dev/null}"; then
+      if handoff_ksu_probe "$HANDOFF_LMKD_TARGET"; then
+        hk_exec="$HANDOFF_LMKD_TARGET"
+        hk_mounted=1
+      else
+        umount -l "$HANDOFF_LMKD_TARGET" 2>/dev/null
+      fi
+    else
+      handoff_log '[!] lmkd bind mount unavailable for interface probe'
+    fi
   fi
-  handoff_log "[*] late-load interface confirmed (rc=$hk_help_rc --kmi=$hk_if_kmi --allow-shell=$hk_if_shell)"
+  if [ "$hk_help_rc" -ne 0 ] || [ "$hk_if_kmi" -ne 1 ] || [ "$hk_if_shell" -ne 1 ]; then
+    if [ "$hk_help_rc" -lt 128 ]; then
+      # A normal non-zero exit (usage error, unknown subcommand) is a real CLI
+      # refusal: do not run late-load with unverified flags.
+      handoff_log "[!] late-load interface missing: rc=$hk_help_rc kmi=$hk_if_kmi allow-shell=$hk_if_shell source=$hk_src"
+      handoff_diag_dmesg
+      handoff_say "[!] KernelSU late-load interface missing"
+      [ "$hk_run" = "$hk_src" ] || rm -f "$hk_run" 2>/dev/null
+      return 4
+    fi
+    # Every probe was killed by a signal and no bind-mount path answered: the
+    # CLI is still unknown, so pass only the flags the resolver already relies
+    # on (never --package-name) and let late-load itself report what happened.
+    hk_if_pkg=0
+    handoff_log "[*] probe killed by signal (rc=$hk_help_rc); attempting late-load without interface confirmation"
+  else
+    handoff_log "[*] late-load interface confirmed (rc=$hk_help_rc --kmi=$hk_if_kmi --allow-shell=$hk_if_shell) path=$hk_exec"
+  fi
   # The manager's own KMI, now that it can be asked. A first line that is not
   # a KMI (an error banner, an empty answer) leaves the resolver's value.
-  hk_current=$("$hk_run" boot-info current-kmi 2>/dev/null | head -n 1)
+  hk_current=$("$hk_exec" boot-info current-kmi 2>/dev/null | head -n 1)
   case "$hk_current" in
     android[0-9]*-[0-9]*)
       handoff_log "[*] kmi: manager answer '$hk_current' (resolver '$hk_kmi')"
@@ -304,7 +349,7 @@ handoff_ksu() {
       handoff_log "[*] kmi: no manager answer ('${hk_current:-empty}'); using '$hk_kmi'"
       ;;
   esac
-  handoff_log "[*] late-load kmi=$hk_kmi source=$hk_run"
+  handoff_log "[*] late-load kmi=$hk_kmi source=$hk_exec"
   chmod 755 "$hk_run" 2>/dev/null
   # ksud late-load finishes by `am force-stop` + `am start` on the manager
   # package. That foreground start backgrounds the calling app; while the app
@@ -317,11 +362,17 @@ handoff_ksu() {
   # it, so the user's next launch is fresh.
   hk_pkg_skip='gl.ghostlock.no-manager'
   if [ "$hk_if_pkg" -eq 1 ]; then
-    "$hk_run" late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
+    "$hk_exec" late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
   else
-    "$hk_run" late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
+    "$hk_exec" late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
   fi
   hk_rc=$?
+  if [ "$hk_mounted" -eq 1 ]; then
+    # Lazy detach drops our namespace reference only; the already-exec'd ksud
+    # (and its daemonized child) keep the inode open until they exit.
+    umount -l "$HANDOFF_LMKD_TARGET" 2>/dev/null
+    hk_mounted=0
+  fi
   handoff_log "[*] late-load exit=$hk_rc"
   # First wait for Live. Only a completely absent module may take the lmkd
   # fallback; a Loading module is still inside kernelsu_init (policydb rebuild
@@ -329,24 +380,26 @@ handoff_ksu() {
   if ! ksu_wait "${KSU_LOAD_WAIT_TENTHS:-150}"; then
     if [ "$KSU_LAST_STATE" = "loading" ] || [ "$KSU_LAST_STATE" = "other" ]; then
       handoff_log "[*] kernelsu still state=$KSU_LAST_STATE after first wait; not retrying late-load"
-    else
+    elif [ "$hk_exec" != "$HANDOFF_LMKD_TARGET" ]; then
       # Samsung DEFEX kills a root exec of a /data binary; the same exec under a
       # whitelisted system path is what gets through. The mount is detached
       # immediately and lmkd never re-execs.
-      handoff_log '[*] late-load did not load; retrying via the /system/bin/lmkd bind mount'
-      umount -l /system/bin/lmkd 2>/dev/null
-      if [ -e /system/bin/lmkd ] && mount --bind "$hk_run" /system/bin/lmkd 2>>"${LOG:-/dev/null}"; then
+      handoff_log '[*] late-load did not load; retrying via the lmkd bind mount'
+      umount -l "$HANDOFF_LMKD_TARGET" 2>/dev/null
+      if [ -e "$HANDOFF_LMKD_TARGET" ] && mount --bind "$hk_run" "$HANDOFF_LMKD_TARGET" 2>>"${LOG:-/dev/null}"; then
         if [ "$hk_if_pkg" -eq 1 ]; then
-          /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
+          "$HANDOFF_LMKD_TARGET" late-load --kmi "$hk_kmi" --allow-shell --package-name "$hk_pkg_skip" >>"${LOG:-/dev/null}" 2>&1
         else
-          /system/bin/lmkd late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
+          "$HANDOFF_LMKD_TARGET" late-load --kmi "$hk_kmi" --allow-shell >>"${LOG:-/dev/null}" 2>&1
         fi
         handoff_log "[*] mounted late-load exit=$?"
-        umount -l /system/bin/lmkd 2>/dev/null
+        umount -l "$HANDOFF_LMKD_TARGET" 2>/dev/null
       else
-        handoff_log '[!] /system/bin/lmkd bind mount unavailable'
+        handoff_log '[!] lmkd bind mount unavailable for late-load retry'
       fi
       ksu_wait "${KSU_LOAD_WAIT_TENTHS:-150}"
+    else
+      handoff_log "[*] late-load already ran via $hk_exec; not repeating the same path"
     fi
   fi
   if ksu_ready; then

@@ -812,3 +812,25 @@ For report readers: **a timer success log ends at `handoff-target=…`; that is 
 stage's own post-restore lines are denied by design on this path; `stage tail: enforce=` and the
 decoded `stage:` line carry their content. Do not read the missing `ENFORCE-RESTORE` as a
 left-permissive run.
+
+## Exec path for `ksud` under both guards (2026-12-29 addendum, issue #94)
+
+`918ad560` put `/data/local/tmp` (`HANDOFF_EXEC_DIR`) in front of both the `late-load --help`
+probe and `late-load`. `/data/local/tmp` is the exemption for **OPPO** guards only; **Samsung
+DEFEX** whitelists system paths and SIGKILLs a root exec from `/data/local/tmp` (`rc=137`, empty
+output), so on a Samsung A16 (6.12.23) the preflight probe died and the script returned `4`
+before ever reaching the `/system/bin/lmkd` bind-mount fallback.
+
+Rule now in `handoff_ksu`:
+
+1. Probe `/data/local/tmp` first (OPPO behaviour unchanged when it works).
+2. On probe failure, retry `late-load --help` through a bind mount over `HANDOFF_LMKD_TARGET`
+   (`/system/bin/lmkd`). Keep that mount only when the probe through it succeeds, and run
+   `boot-info` and `late-load` on the **same** `hk_exec` path that was probed; lazy `umount -l`
+   right after `late-load` returns.
+3. Refuse with `KernelSU late-load interface missing` (rc=4) only on a non-signal exit
+   (`rc < 128`). If every probe was signal-killed (`rc >= 128`), attempt `late-load` once
+   without `--package-name` rather than reporting a false missing interface.
+
+Host harness: `src/core/handoff/handoff_test.sh` cases 14–17; OnePlus 13T device gate:
+`device-gates/ksu-exec-path-2026-12-29.md`.
