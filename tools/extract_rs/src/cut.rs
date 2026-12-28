@@ -92,6 +92,90 @@ impl Prompter for TerminalPrompter<'_> {
     }
 }
 
+/// Reads choices from stdin in the JSON-lines protocol (the UI frontend):
+/// each question is one object on stdout
+/// `{"type":"ask","id":N,"kind":"choose","title":"...","options":[...],"default":D}`
+/// and the answer is one line on stdin: `{"id":N,"index":I}` (the 0-based
+/// index; a `choice` string is accepted too: an index or an option name).
+pub struct JsonPrompter<'a> {
+    reader: &'a mut dyn BufRead,
+    writer: &'a mut dyn Write,
+    next_id: u64,
+}
+
+impl<'a> JsonPrompter<'a> {
+    pub fn new(reader: &'a mut dyn BufRead, writer: &'a mut dyn Write) -> Self {
+        Self { reader, writer, next_id: 0 }
+    }
+}
+
+impl Prompter for JsonPrompter<'_> {
+    fn choose(&mut self, title: &str, options: &[String], default: usize) -> Result<usize> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let clamped_default = default.min(options.len().saturating_sub(1));
+        let frame = serde_json::json!({
+            "type": "ask",
+            "id": id,
+            "kind": "choose",
+            "title": title,
+            "options": options,
+            "default": clamped_default,
+        });
+        writeln!(self.writer, "{frame}").map_err(ExtractError::from)?;
+        self.writer.flush().map_err(ExtractError::from)?;
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line).map_err(ExtractError::from)?;
+        if read == 0 {
+            return Err(ExtractError::new(
+                "interactive protocol input closed before the question was answered",
+            ));
+        }
+        let trimmed = line.trim();
+        let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+            ExtractError::new(format!("invalid protocol answer line ({err}): {trimmed}"))
+        })?;
+        if let Some(got) = value.get("id") {
+            let got = got.as_u64().ok_or_else(|| {
+                ExtractError::new(format!("protocol answer id is not an integer: {trimmed}"))
+            })?;
+            if got != id {
+                return Err(ExtractError::new(format!(
+                    "protocol answer id {got} does not match the pending question {id}"
+                )));
+            }
+        }
+        let index = if let Some(index) = value.get("index").and_then(|value| value.as_u64()) {
+            index as usize
+        } else if let Some(choice) = value.get("choice").and_then(|value| value.as_str()) {
+            if let Ok(number) = choice.parse::<usize>() {
+                number
+            } else if let Some(position) = options.iter().position(|option| {
+                option == choice
+                    || option
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|word| word == choice)
+            }) {
+                position
+            } else {
+                return Err(ExtractError::new(format!("invalid choice: {choice}")));
+            }
+        } else {
+            return Err(ExtractError::new(format!(
+                "protocol answer has no \"index\": {trimmed}"
+            )));
+        };
+        if index >= options.len() {
+            return Err(ExtractError::new(format!(
+                "protocol answer index {index} is out of range ({} options)",
+                options.len()
+            )));
+        }
+        Ok(index)
+    }
+}
+
 /// The run choices Kotlin supplies to the cut.
 pub struct CutRequest {
     pub release: String,
@@ -152,16 +236,7 @@ pub fn resolve_profile_node(
     prompter: &mut dyn Prompter,
 ) -> Result<CutResult> {
     let mut document = select_entry(node, &request.release)?;
-    match member(&document, "release") {
-        Some(Node::Str(release)) if release == &request.release => {}
-        Some(Node::Str(release)) => {
-            return Err(ExtractError::new(format!(
-                "wrong_image: profile release {release} does not match running kernel {}",
-                request.release
-            )))
-        }
-        _ => {}
-    }
+    check_release(&document, &request.release)?;
     let kdp = matches!(
         member(&document, "kernel").and_then(|kernel| member(kernel, "kdp")),
         Some(Node::Bool(true))
@@ -212,8 +287,66 @@ pub fn resolve_profile_node(
         )));
     }
 
+    let (route, carrier, lock_source) = choose_ghostlock_choices(
+        &mut document,
+        GhostlockChoiceInputs {
+            route: request.route.as_deref(),
+            carrier: request.carrier.as_deref(),
+            lock_source: request.lock_source.as_deref(),
+        },
+        request.interactive,
+        prompter,
+    )?;
+
+    let json = transport::render_run_transport(
+        &document,
+        Some(&route),
+        Some(&carrier),
+        Some("ghostlock"),
+        request.safe_mode,
+    )?;
+    Ok(CutResult {
+        json,
+        device: device_key,
+        route,
+        carrier,
+        lock_source,
+    })
+}
+
+fn check_release(document: &Node, release: &str) -> Result<()> {
+    match member(document, "release") {
+        Some(Node::Str(text)) if text == release => Ok(()),
+        Some(Node::Str(text)) => Err(ExtractError::new(format!(
+            "wrong_image: profile release {text} does not match running kernel {release}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The run choices a caller may force instead of prompting (answers supplied
+/// on the command line or by a UI); `None` leaves the question to the
+/// prompter.
+#[derive(Default, Clone, Copy)]
+pub struct GhostlockChoiceInputs<'a> {
+    pub route: Option<&'a str>,
+    pub carrier: Option<&'a str>,
+    pub lock_source: Option<&'a str>,
+}
+
+/// Select the route, carrier and lock source for a GhostLock document and
+/// apply the lock-source document edits (anchor/scratch nulling). Shared by
+/// the legacy `--resolve-profile` cut and `--cut-run`.
+pub fn choose_ghostlock_choices(
+    document: &mut Node,
+    inputs: GhostlockChoiceInputs<'_>,
+    interactive: bool,
+    prompter: &mut dyn Prompter,
+) -> Result<(String, String, String)> {
     /* Route choices: every declared non-null syscall branch with its carriers. */
-    let ghostlock = member(&document, "ghostlock").expect("checked above");
+    let ghostlock = member(document, "ghostlock").ok_or_else(|| {
+        ExtractError::new("this profile has no GhostLock block")
+    })?;
     let syscalls = member(ghostlock, "syscalls");
     let mut routes: Vec<(String, Vec<String>)> = Vec::new();
     for name in SYSCALLS {
@@ -247,7 +380,7 @@ pub fn resolve_profile_node(
         .as_deref()
         .and_then(|name| routes.iter().position(|(route, _)| route == name))
         .unwrap_or(0);
-    let route_index = if let Some(forced) = request.route.as_deref() {
+    let route_index = if let Some(forced) = inputs.route {
         routes
             .iter()
             .position(|(route, _)| route == forced)
@@ -261,7 +394,7 @@ pub fn resolve_profile_node(
                         .join(", ")
                 ))
             })?
-    } else if routes.len() > 1 && request.interactive {
+    } else if routes.len() > 1 && interactive {
         let labels: Vec<String> = routes
             .iter()
             .map(|(route, carriers)| format!("{route} [{}]", carriers.join(", ")))
@@ -277,7 +410,7 @@ pub fn resolve_profile_node(
         .iter()
         .position(|carrier| carrier == "native")
         .unwrap_or(0);
-    let carrier_index = if let Some(forced) = request.carrier.as_deref() {
+    let carrier_index = if let Some(forced) = inputs.carrier {
         carriers
             .iter()
             .position(|carrier| carrier == forced)
@@ -287,7 +420,7 @@ pub fn resolve_profile_node(
                     carriers.join(", ")
                 ))
             })?
-    } else if carriers.len() > 1 && request.interactive {
+    } else if carriers.len() > 1 && interactive {
         prompter.choose(
             &format!("Select carrier for {route}:"),
             carriers,
@@ -299,7 +432,9 @@ pub fn resolve_profile_node(
     let carrier = carriers[carrier_index].clone();
 
     /* Lock source: the placements the document can express for this route. */
-    let ghostlock = member(&document, "ghostlock").expect("checked above");
+    let ghostlock = member(document, "ghostlock").ok_or_else(|| {
+        ExtractError::new("this profile has no GhostLock block")
+    })?;
     let anchor = member(ghostlock, "anchor");
     let (anchor_present, scratch_present) = match anchor {
         Some(Node::Obj(entries)) => {
@@ -324,7 +459,7 @@ pub fn resolve_profile_node(
     };
     let lock_source = if lock_options.is_empty() {
         String::new()
-    } else if let Some(forced) = request.lock_source.as_deref() {
+    } else if let Some(forced) = inputs.lock_source {
         if !lock_options.contains(&forced) {
             return Err(ExtractError::new(format!(
                 "lock source {forced} is not available for {route} (available: {})",
@@ -332,7 +467,7 @@ pub fn resolve_profile_node(
             )));
         }
         forced.to_string()
-    } else if lock_options.len() > 1 && request.interactive {
+    } else if lock_options.len() > 1 && interactive {
         let labels: Vec<String> = lock_options
             .iter()
             .map(|option| match *option {
@@ -350,30 +485,427 @@ pub fn resolve_profile_node(
     };
     match lock_source.as_str() {
         "anchor_page" => {
-            if let Some(Node::Obj(entries)) = member_mut(&mut document, "ghostlock")
+            if let Some(Node::Obj(entries)) = member_mut(document, "ghostlock")
                 .and_then(|ghostlock| member_mut(ghostlock, "anchor"))
             {
                 set_member_entries(entries, "scratch", Node::Null);
             }
         }
         "page" => {
-            if let Some(ghostlock) = member_mut(&mut document, "ghostlock") {
+            if let Some(ghostlock) = member_mut(document, "ghostlock") {
                 set_member(ghostlock, "anchor", Node::Null);
             }
         }
         _ => {}
     }
+    Ok((route, carrier, lock_source))
+}
 
-    let json = transport::render_run_transport(
+/// The backend operations of the run contract, in the order a document may
+/// select them.
+pub const OPERATIONS: &[&str] = &["ghostlock", "dirtyfrag", "dirtyfrag_stage", "timer", "timer_kdp"];
+
+/// The backend artifact each operation runs on (the APK jniLib name).
+pub fn backend_for_mode(mode: &str) -> Option<&'static str> {
+    match mode {
+        "ghostlock" | "dirtyfrag" | "dirtyfrag_stage" => Some("libghostlock.so"),
+        "timer" | "timer_kdp" => Some("libtimer.so"),
+        _ => None,
+    }
+}
+
+/// The runner-filled runtime context (`work` in the run document): the paths a
+/// backend receives instead of the old env/argv carriers.
+#[derive(Clone, Debug, Default)]
+pub struct WorkPaths {
+    pub dir: String,
+    pub debug: Option<String>,
+    pub ksu_log: Option<String>,
+    pub run_dir: Option<String>,
+    pub tuning: Option<String>,
+    pub guard_assets: Option<String>,
+}
+
+/// The run-cut request: the profile cut plus the run envelope.
+pub struct CutRunRequest {
+    pub release: String,
+    pub devices: Vec<String>,
+    pub soc_family: String,
+    /// Pipeline names the caller accepts (empty = the whole ladder plus timer
+    /// when its block is supported).
+    pub allowed_pipelines: Vec<String>,
+    /// Explicit operation (`ghostlock`, `dirtyfrag`, `dirtyfrag_stage`,
+    /// `timer`, `timer_kdp`); must be offered by the document and allowed.
+    pub mode: Option<String>,
+    pub endgame: String,
+    pub route: Option<String>,
+    pub carrier: Option<String>,
+    pub lock_source: Option<String>,
+    pub safe_mode: bool,
+    pub interactive: bool,
+    pub stage_plan: Option<String>,
+    pub stage_variant: String,
+    pub work: Option<WorkPaths>,
+    pub status_record: bool,
+}
+
+impl CutRunRequest {
+    pub fn new(release: String, devices: Vec<String>, soc_family: String) -> Self {
+        Self {
+            release,
+            devices,
+            soc_family,
+            allowed_pipelines: Vec::new(),
+            mode: None,
+            endgame: "handoff".to_string(),
+            route: None,
+            carrier: None,
+            lock_source: None,
+            safe_mode: false,
+            interactive: true,
+            stage_plan: None,
+            stage_variant: "full".to_string(),
+            work: None,
+            status_record: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CutRunResult {
+    pub json: String,
+    pub device: Option<String>,
+    pub pipeline: String,
+    pub mode: String,
+    pub backend: String,
+    pub endgame: String,
+    pub route: String,
+    pub carrier: String,
+    pub lock_source: String,
+}
+
+fn allowed_pipeline(request: &CutRunRequest, pipeline: &str) -> bool {
+    request.allowed_pipelines.is_empty()
+        || request.allowed_pipelines.iter().any(|name| name == pipeline)
+}
+
+fn pipeline_runnable(pipeline: &str, timer_supported: bool) -> bool {
+    match pipeline {
+        "timer" => timer_supported,
+        "ghostlock" | "dirtyfrag" | "module" => true,
+        _ => false,
+    }
+}
+
+fn validate_mode_rules(mode: &str, kdp: bool, request: &CutRunRequest) -> Result<()> {
+    if mode == "timer" && kdp {
+        return Err(ExtractError::new(
+            "this KDP profile's timer runs as timer_kdp (kernel.kdp = true)",
+        ));
+    }
+    if mode == "timer_kdp" && !kdp {
+        return Err(ExtractError::new(
+            "timer_kdp requires a KDP profile (kernel.kdp = true)",
+        ));
+    }
+    if mode == "dirtyfrag_stage" {
+        if request.stage_plan.as_deref().unwrap_or("").trim().is_empty() {
+            return Err(ExtractError::new(
+                "mode dirtyfrag_stage requires --stage-plan <path>",
+            ));
+        }
+        if !matches!(request.stage_variant.as_str(), "full" | "noshell" | "noscript") {
+            return Err(ExtractError::new(format!(
+                "unknown stage variant {} (full|noshell|noscript)",
+                request.stage_variant
+            )));
+        }
+    } else if request.stage_plan.is_some() {
+        return Err(ExtractError::new(
+            "--stage-plan applies only to mode dirtyfrag_stage",
+        ));
+    }
+    if request.endgame == "shell" && !matches!(mode, "ghostlock" | "timer" | "timer_kdp") {
+        return Err(ExtractError::new(format!(
+            "endgame=shell is available for ghostlock, timer and timer_kdp (not {mode})"
+        )));
+    }
+    if !matches!(mode, "ghostlock" | "dirtyfrag")
+        && (request.route.is_some() || request.carrier.is_some() || request.lock_source.is_some())
+    {
+        return Err(ExtractError::new(
+            "--route, --carrier and --lock-source apply only to the ghostlock and dirtyfrag operations",
+        ));
+    }
+    Ok(())
+}
+
+/// Parse [path] and cut it into the run-contract document.
+pub fn cut_run_file(
+    path: &Path,
+    include_dir: Option<&Path>,
+    request: &CutRunRequest,
+    prompter: &mut dyn Prompter,
+) -> Result<CutRunResult> {
+    let node = hocon::parse_profile_file(path, include_dir)?;
+    cut_run_node(node, request, prompter)
+}
+
+/// Cut one parsed profile (object or array of entries) into the run-contract
+/// document: validate, select the pipeline/operation, ask the choices for the
+/// selected pipeline, render the canonical JSON with the run envelope.
+pub fn cut_run_node(
+    node: Node,
+    request: &CutRunRequest,
+    prompter: &mut dyn Prompter,
+) -> Result<CutRunResult> {
+    if !matches!(request.endgame.as_str(), "handoff" | "shell") {
+        return Err(ExtractError::new(format!(
+            "unknown endgame {} (handoff|shell)",
+            request.endgame
+        )));
+    }
+    let mut document = select_entry(node, &request.release)?;
+    check_release(&document, &request.release)?;
+    let kdp = matches!(
+        member(&document, "kernel").and_then(|kernel| member(kernel, "kdp")),
+        Some(Node::Bool(true))
+    );
+    let device_key = transport::reduce_devices(&mut document, &request.devices)?;
+    transport::fill_execution(&mut document, &request.devices)?;
+    let devices: Vec<String> = device_key.iter().cloned().collect();
+    let report = validate::verify_document(
         &document,
-        Some(&route),
-        Some(&carrier),
-        Some("ghostlock"),
+        true,
+        Some(request.soc_family.as_str()),
+        &devices,
+    );
+    if !report.errors.is_empty() {
+        let detail = report
+            .errors
+            .iter()
+            .map(|error| format!("  {error}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(ExtractError::new(format!(
+            "profile validation failed:\n{detail}"
+        )));
+    }
+    let order = report.pipeline_order.clone();
+
+    /* The viable pipelines: the profile's ladder filtered to the caller's
+     * allowed set, plus the timer engine whenever its block is supported
+     * (the app's route picker offers it beside a GhostLock ladder too). */
+    let mut viable: Vec<String> = Vec::new();
+    for pipeline in &order {
+        if !allowed_pipeline(request, pipeline)
+            || !pipeline_runnable(pipeline, report.timer_supported)
+        {
+            continue;
+        }
+        if !viable.iter().any(|name| name == pipeline) {
+            viable.push(pipeline.clone());
+        }
+    }
+    if allowed_pipeline(request, "timer")
+        && report.timer_supported
+        && !viable.iter().any(|name| name == "timer")
+    {
+        viable.push("timer".to_string());
+    }
+
+    let (mode, pipeline) = if let Some(mode) = request.mode.as_deref() {
+        if backend_for_mode(mode).is_none() {
+            return Err(ExtractError::new(format!(
+                "unknown --mode {mode} (operations: {})",
+                OPERATIONS.join(", ")
+            )));
+        }
+        let (chosen, available) = match mode {
+            "ghostlock" => (
+                "ghostlock",
+                order.iter().any(|name| name == "ghostlock")
+                    && allowed_pipeline(request, "ghostlock"),
+            ),
+            "dirtyfrag" => (
+                "dirtyfrag",
+                order.iter().any(|name| name == "dirtyfrag")
+                    && allowed_pipeline(request, "dirtyfrag"),
+            ),
+            "dirtyfrag_stage" => {
+                if order.iter().any(|name| name == "module")
+                    && allowed_pipeline(request, "module")
+                {
+                    ("module", true)
+                } else if order.iter().any(|name| name == "dirtyfrag")
+                    && allowed_pipeline(request, "dirtyfrag")
+                {
+                    ("dirtyfrag", true)
+                } else {
+                    ("", false)
+                }
+            }
+            "timer" | "timer_kdp" => (
+                "timer",
+                allowed_pipeline(request, "timer") && report.timer_supported,
+            ),
+            _ => ("", false),
+        };
+        if !available {
+            let explained: Vec<String> = order
+                .iter()
+                .map(|name| {
+                    let why = if !allowed_pipeline(request, name) {
+                        "not allowed here"
+                    } else if name == "timer" && !report.timer_supported {
+                        "timer block incomplete"
+                    } else {
+                        "not this operation"
+                    };
+                    format!("{name} ({why})")
+                })
+                .collect();
+            return Err(ExtractError::new(format!(
+                "--mode {mode} is not available for this profile: ladder [{}]{}",
+                explained.join(", "),
+                if order.is_empty() { " (empty)" } else { "" }
+            )));
+        }
+        validate_mode_rules(mode, kdp, request)?;
+        (mode.to_string(), chosen.to_string())
+    } else {
+        if viable.is_empty() {
+            if order.is_empty() {
+                return Err(ExtractError::new(
+                    "the profile declares no runnable pipeline",
+                ));
+            }
+            let explained: Vec<String> = order
+                .iter()
+                .map(|name| {
+                    let why = if !allowed_pipeline(request, name) {
+                        "not allowed here"
+                    } else if name == "timer" && !report.timer_supported {
+                        "timer block incomplete"
+                    } else {
+                        "not runnable"
+                    };
+                    format!("{name} ({why})")
+                })
+                .collect();
+            return Err(ExtractError::new(format!(
+                "no pipeline in this profile is runnable here: {}",
+                explained.join(", ")
+            )));
+        }
+        let chosen = if viable.len() > 1 && request.interactive {
+            prompter.choose("Select pipeline:", &viable, 0)?
+        } else {
+            0
+        };
+        let pipeline = viable[chosen].clone();
+        let mode = match pipeline.as_str() {
+            "ghostlock" => "ghostlock".to_string(),
+            "dirtyfrag" => "dirtyfrag".to_string(),
+            "module" => {
+                return Err(ExtractError::new(
+                    "the module pipeline runs as a two-step chain: pass --mode dirtyfrag_stage --stage-plan <plan>",
+                ))
+            }
+            "timer" => {
+                if kdp {
+                    "timer_kdp".to_string()
+                } else {
+                    "timer".to_string()
+                }
+            }
+            other => return Err(ExtractError::new(format!("unknown pipeline {other}"))),
+        };
+        validate_mode_rules(&mode, kdp, request)?;
+        (mode, pipeline)
+    };
+
+    let backend = backend_for_mode(&mode).expect("validated mode");
+    let mut route = String::new();
+    let mut carrier = String::new();
+    let mut lock_source = String::new();
+    if matches!(mode.as_str(), "ghostlock" | "dirtyfrag") {
+        let (chosen_route, chosen_carrier, chosen_lock) = choose_ghostlock_choices(
+            &mut document,
+            GhostlockChoiceInputs {
+                route: request.route.as_deref(),
+                carrier: request.carrier.as_deref(),
+                lock_source: request.lock_source.as_deref(),
+            },
+            request.interactive,
+            prompter,
+        )?;
+        route = chosen_route;
+        carrier = chosen_carrier;
+        lock_source = chosen_lock;
+    }
+
+    let mut envelope: Vec<(String, Node)> = Vec::new();
+    envelope.push(("backend".to_string(), Node::Str(backend.to_string())));
+    envelope.push(("status_record".to_string(), Node::Bool(request.status_record)));
+    if let Some(work) = &request.work {
+        let leaf = |value: &Option<String>| match value {
+            Some(text) => Node::Str(text.clone()),
+            None => Node::Null,
+        };
+        envelope.push((
+            "work".to_string(),
+            Node::Obj(vec![
+                ("dir".to_string(), Node::Str(work.dir.clone())),
+                ("debug".to_string(), leaf(&work.debug)),
+                ("ksu_log".to_string(), leaf(&work.ksu_log)),
+                ("run_dir".to_string(), leaf(&work.run_dir)),
+                ("tuning".to_string(), leaf(&work.tuning)),
+                ("guard_assets".to_string(), leaf(&work.guard_assets)),
+            ]),
+        ));
+    }
+    if mode == "dirtyfrag_stage" {
+        envelope.push((
+            "stage".to_string(),
+            Node::Obj(vec![
+                (
+                    "plan".to_string(),
+                    Node::Str(request.stage_plan.clone().unwrap_or_default()),
+                ),
+                (
+                    "variant".to_string(),
+                    Node::Str(request.stage_variant.clone()),
+                ),
+            ]),
+        ));
+    }
+    let route_opt = if route.is_empty() {
+        None
+    } else {
+        Some(route.as_str())
+    };
+    let carrier_opt = if carrier.is_empty() {
+        None
+    } else {
+        Some(carrier.as_str())
+    };
+    let json = transport::render_run_document(
+        &document,
+        route_opt,
+        carrier_opt,
+        &mode,
         request.safe_mode,
+        Some(request.endgame.as_str()),
+        &envelope,
     )?;
-    Ok(CutResult {
+    Ok(CutRunResult {
         json,
         device: device_key,
+        pipeline,
+        mode,
+        backend: backend.to_string(),
+        endgame: request.endgame.clone(),
         route,
         carrier,
         lock_source,
@@ -572,5 +1104,235 @@ mod tests {
             count += 1;
         }
         assert!(count > 50, "only {count} profiles parsed");
+    }
+
+    fn timer_only_profile() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/kernel_profiles/\
+                   5.15.194-android13-8-00038-g853eb7b6b965-ab15936612.conf")
+    }
+
+    fn timer_request() -> CutRunRequest {
+        let mut request = CutRunRequest::new(
+            "5.15.194-android13-8-00038-g853eb7b6b965-ab15936612".to_string(),
+            vec!["dny-nx9".to_string()],
+            "qcom".to_string(),
+        );
+        request.interactive = false;
+        request
+    }
+
+    fn diting_run_request() -> CutRunRequest {
+        let mut request = CutRunRequest::new(
+            "5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284".to_string(),
+            vec!["diting".to_string()],
+            "qcom".to_string(),
+        );
+        request.interactive = false;
+        request
+    }
+
+    #[test]
+    fn cut_run_timer_only_profile_selects_the_timer_backend() {
+        let result = cut_run_file(
+            &timer_only_profile(),
+            None,
+            &timer_request(),
+            &mut DefaultPrompter,
+        )
+        .unwrap();
+        assert_eq!(result.pipeline, "timer");
+        assert_eq!(result.mode, "timer");
+        assert_eq!(result.backend, "libtimer.so");
+        assert_eq!(result.endgame, "handoff");
+        assert_eq!(result.route, "");
+        let node = serde_json::from_str::<serde_json::Value>(&result.json).unwrap();
+        assert_eq!(node["mode"], "timer");
+        assert_eq!(node["backend"], "libtimer.so");
+        assert_eq!(node["endgame"], "handoff");
+        assert_eq!(node["safe_mode"], false);
+        assert_eq!(node["ghostlock"], serde_json::Value::Null);
+        assert!(node["timer"].is_object());
+        assert!(node.get("handoff").is_none());
+        assert!(node.get("stage").is_none());
+    }
+
+    #[test]
+    fn cut_run_timer_shell_endgame_carries_no_handoff() {
+        let mut request = timer_request();
+        request.endgame = "shell".to_string();
+        let result = cut_run_file(
+            &timer_only_profile(),
+            None,
+            &request,
+            &mut DefaultPrompter,
+        )
+        .unwrap();
+        assert_eq!(result.endgame, "shell");
+        let node = serde_json::from_str::<serde_json::Value>(&result.json).unwrap();
+        assert_eq!(node["endgame"], "shell");
+        assert!(node.get("handoff").is_none());
+    }
+
+    #[test]
+    fn cut_run_allowed_pipelines_filter_the_ladder() {
+        /* The diting ladder is dirtyfrag first, then ghostlock. The CLI passes
+         * ghostlock+timer: the timer engine is offered beside the ladder. */
+        let mut request = diting_run_request();
+        request.allowed_pipelines = vec!["ghostlock".to_string(), "timer".to_string()];
+        let result = cut_run_file(&repo_profile(), None, &request, &mut DefaultPrompter).unwrap();
+        assert_eq!(result.pipeline, "ghostlock");
+        assert_eq!(result.mode, "ghostlock");
+        assert_eq!(result.backend, "libghostlock.so");
+        assert_eq!(result.route, "select_stack");
+
+        let mut ghostlock_only = diting_run_request();
+        ghostlock_only.allowed_pipelines = vec!["ghostlock".to_string()];
+        let result =
+            cut_run_file(&repo_profile(), None, &ghostlock_only, &mut DefaultPrompter).unwrap();
+        assert_eq!(result.pipeline, "ghostlock");
+
+        /* Nothing allowed that the ladder offers: refused with the reason. */
+        let mut none = timer_request();
+        none.allowed_pipelines = vec!["ghostlock".to_string()];
+        let err = cut_run_file(&timer_only_profile(), None, &none, &mut DefaultPrompter)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no pipeline in this profile is runnable"), "{err}");
+        assert!(err.contains("timer (not allowed here)"), "{err}");
+    }
+
+    #[test]
+    fn cut_run_explicit_mode_and_stage() {
+        let mut request = diting_run_request();
+        request.allowed_pipelines = vec!["dirtyfrag".to_string(), "ghostlock".to_string()];
+        request.mode = Some("ghostlock".to_string());
+        let result = cut_run_file(&repo_profile(), None, &request, &mut DefaultPrompter).unwrap();
+        assert_eq!(result.mode, "ghostlock");
+        assert_eq!(result.pipeline, "ghostlock");
+
+        /* dirtyfrag_stage requires a plan and emits the stage block. */
+        let mut stage = diting_run_request();
+        stage.allowed_pipelines = vec!["dirtyfrag".to_string(), "ghostlock".to_string()];
+        stage.mode = Some("dirtyfrag_stage".to_string());
+        let err = cut_run_file(&repo_profile(), None, &stage, &mut DefaultPrompter)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--stage-plan"), "{err}");
+        stage.stage_plan = Some("/work/dirtyfrag-plan.json".to_string());
+        let result = cut_run_file(&repo_profile(), None, &stage, &mut DefaultPrompter).unwrap();
+        assert_eq!(result.mode, "dirtyfrag_stage");
+        assert_eq!(result.pipeline, "dirtyfrag");
+        assert_eq!(result.backend, "libghostlock.so");
+        let node = serde_json::from_str::<serde_json::Value>(&result.json).unwrap();
+        assert_eq!(node["stage"]["plan"], "/work/dirtyfrag-plan.json");
+        assert_eq!(node["stage"]["variant"], "full");
+
+        /* KDP rules: timer needs timer_kdp on a KDP document. */
+        let mut kdp = timer_request();
+        kdp.mode = Some("timer_kdp".to_string());
+        let err = cut_run_file(&timer_only_profile(), None, &kdp, &mut DefaultPrompter)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timer_kdp requires a KDP profile"), "{err}");
+
+        /* endgame=shell is refused on a step without a shell. */
+        let mut stage_shell = diting_run_request();
+        stage_shell.mode = Some("dirtyfrag_stage".to_string());
+        stage_shell.stage_plan = Some("/work/plan.json".to_string());
+        stage_shell.endgame = "shell".to_string();
+        let err = cut_run_file(&repo_profile(), None, &stage_shell, &mut DefaultPrompter)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("endgame=shell is available for"), "{err}");
+    }
+
+    #[test]
+    fn cut_run_emits_work_and_status_record() {
+        let mut request = timer_request();
+        request.work = Some(WorkPaths {
+            dir: "/data/local/tmp/ghostlock-app/work".to_string(),
+            debug: Some("/data/local/tmp/ghostlock-app/work/debug".to_string()),
+            ksu_log: Some("/data/local/tmp/ghostlock-app/work/ksu.log".to_string()),
+            run_dir: None,
+            tuning: None,
+            guard_assets: Some("/data/local/tmp/ghostlock-app/work/guard-helper".to_string()),
+        });
+        request.status_record = true;
+        let result = cut_run_file(
+            &timer_only_profile(),
+            None,
+            &request,
+            &mut DefaultPrompter,
+        )
+        .unwrap();
+        let node = serde_json::from_str::<serde_json::Value>(&result.json).unwrap();
+        assert_eq!(node["work"]["dir"], "/data/local/tmp/ghostlock-app/work");
+        assert_eq!(node["work"]["run_dir"], serde_json::Value::Null);
+        assert_eq!(
+            node["work"]["guard_assets"],
+            "/data/local/tmp/ghostlock-app/work/guard-helper"
+        );
+        assert_eq!(node["status_record"], true);
+    }
+
+    #[test]
+    fn json_prompter_speaks_the_ask_protocol() {
+        let mut input = std::io::Cursor::new(b"{\"id\":1,\"index\":1}\n{\"id\":2,\"choice\":\"timer\"}\n".to_vec());
+        let mut output = Vec::new();
+        {
+            let mut prompter = JsonPrompter::new(&mut input, &mut output);
+            let options = vec!["ghostlock".to_string(), "timer".to_string()];
+            assert_eq!(prompter.choose("Select pipeline:", &options, 0).unwrap(), 1);
+            assert_eq!(prompter.choose("Select pipeline again:", &options, 0).unwrap(), 1);
+        }
+        let lines: Vec<&str> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let frame: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(frame["type"], "ask");
+        assert_eq!(frame["id"], 1);
+        assert_eq!(frame["kind"], "choose");
+        assert_eq!(frame["options"][0], "ghostlock");
+        assert_eq!(frame["default"], 0);
+    }
+
+    #[test]
+    fn cut_run_prompts_for_the_pipeline_when_several_are_allowed() {
+        let mut request = diting_run_request();
+        request.allowed_pipelines = vec!["ghostlock".to_string(), "timer".to_string()];
+        request.interactive = true;
+        let mut input = std::io::Cursor::new(b"{\"id\":1,\"index\":1}\n".to_vec());
+        let mut output = Vec::new();
+        let result = {
+            let mut prompter = JsonPrompter::new(&mut input, &mut output);
+            cut_run_file(&repo_profile(), None, &request, &mut prompter).unwrap()
+        };
+        assert_eq!(result.pipeline, "timer");
+        assert_eq!(result.mode, "timer");
+        assert_eq!(result.backend, "libtimer.so");
+        let text = std::str::from_utf8(&output).unwrap();
+        assert!(text.contains("Select pipeline:"), "{text}");
+    }
+
+    #[test]
+    fn cut_run_ghostlock_matches_the_legacy_cut_minus_the_envelope() {
+        let mut legacy = request();
+        legacy.carrier = Some("native".to_string());
+        let old = resolve_profile_file(&repo_profile(), None, &legacy, &mut DefaultPrompter)
+            .unwrap();
+        let mut request = diting_run_request();
+        request.allowed_pipelines = vec!["ghostlock".to_string()];
+        request.mode = Some("ghostlock".to_string());
+        request.carrier = Some("native".to_string());
+        let new = cut_run_file(&repo_profile(), None, &request, &mut DefaultPrompter).unwrap();
+        let old_value: serde_json::Value = serde_json::from_str(&old.json).unwrap();
+        let mut new_value: serde_json::Value = serde_json::from_str(&new.json).unwrap();
+        for key in ["backend", "endgame", "status_record", "work", "stage"] {
+            new_value.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(old_value, new_value);
     }
 }

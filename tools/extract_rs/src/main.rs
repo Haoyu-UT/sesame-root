@@ -56,7 +56,7 @@ use ghostlock_extract::vendor_boot::{
 #[command(
     name = "ghostlock-extract",
     about = "Extract GhostLock kernel offsets from boot.img / arm64 Image / payload.bin / OTA URL",
-    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract --resolve-profile profile.conf --out transport.json\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
+    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract --resolve-profile profile.conf --out transport.json\n  ghostlock-extract --cut-run profile.conf --allow-pipeline ghostlock --out run.json\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
 )]
 struct Cli {
     /// boot.img, raw arm64 Image, gzip Image, payload.bin, OTA ZIP, or http(s) OTA URL
@@ -274,6 +274,64 @@ struct Cli {
     /// (default: the profile's own directory)
     #[arg(long, value_name = "DIR")]
     include_dir: Option<PathBuf>,
+    /// cut a v4 profile into the run-contract document (run.json) for any
+    /// pipeline: validate, select the pipeline/operation, ask the choices and
+    /// render the canonical JSON with the run envelope (`mode`, `endgame`,
+    /// `backend`, `work`, `stage`, `status_record`)
+    #[arg(long, value_name = "PROFILE")]
+    cut_run: Option<PathBuf>,
+    /// pipeline allowed by --cut-run (repeatable: ghostlock, dirtyfrag, module,
+    /// timer); omitted = the whole ladder plus the timer engine when supported
+    #[arg(long = "allow-pipeline", value_name = "PIPELINE")]
+    allow_pipeline: Vec<String>,
+    /// operation for --cut-run: ghostlock, dirtyfrag, dirtyfrag_stage, timer or
+    /// timer_kdp; must be offered by the profile and allowed
+    #[arg(long, value_name = "MODE")]
+    mode: Option<String>,
+    /// endgame for --cut-run: handoff (default) or shell (no manager; SELinux
+    /// stays permissive with the repaired policy until reboot)
+    #[arg(long, value_parser = ["handoff", "shell"], default_value = "handoff")]
+    endgame: String,
+    /// kernel release --cut-run cuts for (default: the running kernel)
+    #[arg(long, value_name = "UNAME")]
+    release: Option<String>,
+    /// --cut-run: carrier answer (native|compat) for the ghostlock/dirtyfrag steps
+    #[arg(long)]
+    carrier: Option<String>,
+    /// --cut-run: lock source answer (page_free|anchor_page|page)
+    #[arg(long, value_name = "SOURCE")]
+    lock_source: Option<String>,
+    /// --cut-run: the page-cache stage plan (mode dirtyfrag_stage)
+    #[arg(long, value_name = "PATH")]
+    stage_plan: Option<String>,
+    /// --cut-run: stage variant (default full)
+    #[arg(long, value_parser = ["full", "noshell", "noscript"], default_value = "full")]
+    stage_variant: String,
+    /// --cut-run: write safe_mode = true in the run document
+    #[arg(long)]
+    safe_mode: bool,
+    /// --cut-run: run work directory (the `work.dir` leaf)
+    #[arg(long, value_name = "DIR")]
+    run_work_dir: Option<String>,
+    /// --cut-run: kernel-log debug directory (the `work.debug` leaf)
+    #[arg(long, value_name = "DIR")]
+    run_debug_dir: Option<String>,
+    /// --cut-run: per-run KSU log path (the `work.ksu_log` leaf)
+    #[arg(long, value_name = "PATH")]
+    run_ksu_log: Option<String>,
+    /// --cut-run: run output folder (the `work.run_dir` leaf)
+    #[arg(long, value_name = "DIR")]
+    run_output_dir: Option<String>,
+    /// --cut-run: lab tuning file (the `work.tuning` leaf)
+    #[arg(long, value_name = "PATH")]
+    run_tuning: Option<String>,
+    /// --cut-run: staged vendor-guard helper directory (the
+    /// `work.guard_assets` leaf)
+    #[arg(long, value_name = "DIR")]
+    guard_assets: Option<String>,
+    /// --cut-run: enable the status-record channel
+    #[arg(long)]
+    status_record: bool,
     /// interactive prompt protocol: text (terminal menus on stderr, answers on
     /// stdin) or json (one JSON object per line on stdout, answers on stdin)
     #[arg(long, value_parser = ["text", "json"], default_value = "text")]
@@ -4526,6 +4584,8 @@ fn run_resolve_profile(cli: &Cli) -> Result<i32> {
         .unwrap_or_else(|| "unknown".to_string());
     let mut request = cut::CutRequest::new(release.clone(), devices, soc_family);
     request.route = cli.route.clone();
+    request.carrier = cli.carrier.clone();
+    request.lock_source = cli.lock_source.clone();
     let stdin = std::io::stdin();
     let stderr = std::io::stderr();
     let mut reader = stdin.lock();
@@ -4555,6 +4615,94 @@ fn run_resolve_profile(cli: &Cli) -> Result<i32> {
         std::fs::write(out, result.json.as_bytes())
             .map_err(|err| ExtractError::new(format!("{}: {err}", out.display())))?;
         eprintln!("info: transport document written to {}", out.display());
+    } else {
+        print!("{}", result.json);
+    }
+    Ok(0)
+}
+
+/// `--cut-run`: cut a v4 profile into the run-contract document (run.json)
+/// for any pipeline: validate, select the pipeline/operation, ask the choices
+/// for it and render the canonical JSON with the run envelope.
+fn run_cut_run(cli: &Cli) -> Result<i32> {
+    let path = cli
+        .cut_run
+        .as_ref()
+        .ok_or_else(|| ExtractError::new("--cut-run requires a profile path"))?;
+    let release = match cli.release.as_deref() {
+        Some(release) => release.to_string(),
+        None => running_kernel_release().ok_or_else(|| {
+            ExtractError::new("cannot determine the running kernel release (pass --release)")
+        })?,
+    };
+    let mut devices = if let Some(device) = cli.device.as_deref() {
+        vec![device.to_string()]
+    } else {
+        detect_device_candidates_props()
+    };
+    for alias in &cli.device_aliases {
+        if !devices.iter().any(|name| name == alias) {
+            devices.push(alias.clone());
+        }
+    }
+    let soc_family = cli
+        .soc_family
+        .clone()
+        .or_else(detect_soc_family_props)
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut request = cut::CutRunRequest::new(release.clone(), devices, soc_family);
+    request.allowed_pipelines = cli.allow_pipeline.clone();
+    request.mode = cli.mode.clone();
+    request.endgame = cli.endgame.clone();
+    request.route = cli.route.clone();
+    request.carrier = cli.carrier.clone();
+    request.lock_source = cli.lock_source.clone();
+    request.safe_mode = cli.safe_mode;
+    request.stage_plan = cli.stage_plan.clone();
+    request.stage_variant = cli.stage_variant.clone();
+    request.status_record = cli.status_record;
+    request.work = cli.run_work_dir.as_deref().map(|dir| cut::WorkPaths {
+        dir: dir.to_string(),
+        debug: cli.run_debug_dir.clone(),
+        ksu_log: cli.run_ksu_log.clone(),
+        run_dir: cli.run_output_dir.clone(),
+        tuning: cli.run_tuning.clone(),
+        guard_assets: cli.guard_assets.clone(),
+    });
+    let result = if cli.interactive_protocol == "json" {
+        if cli.out.is_none() {
+            return Err(ExtractError::new("--interactive-protocol json requires --out"));
+        }
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut reader = stdin.lock();
+        let mut writer = stdout.lock();
+        let mut prompter = cut::JsonPrompter::new(&mut reader, &mut writer);
+        cut::cut_run_file(path, cli.include_dir.as_deref(), &request, &mut prompter)?
+    } else {
+        let stdin = std::io::stdin();
+        let stderr = std::io::stderr();
+        let mut reader = stdin.lock();
+        let mut writer = stderr.lock();
+        let mut prompter = cut::TerminalPrompter::new(&mut reader, &mut writer);
+        cut::cut_run_file(path, cli.include_dir.as_deref(), &request, &mut prompter)?
+    };
+    eprintln!(
+        "info: run cut: release={} device={} pipeline={} mode={} backend={} endgame={} route={} carrier={} lock_source={}",
+        release,
+        result.device.as_deref().unwrap_or("(none)"),
+        result.pipeline,
+        result.mode,
+        result.backend,
+        result.endgame,
+        if result.route.is_empty() { "(none)" } else { result.route.as_str() },
+        if result.carrier.is_empty() { "(none)" } else { result.carrier.as_str() },
+        if result.lock_source.is_empty() { "(none)" } else { result.lock_source.as_str() },
+    );
+    if let Some(out) = &cli.out {
+        std::fs::write(out, result.json.as_bytes())
+            .map_err(|err| ExtractError::new(format!("{}: {err}", out.display())))?;
+        eprintln!("info: run document written to {}", out.display());
     } else {
         print!("{}", result.json);
     }
@@ -4643,15 +4791,25 @@ fn main() {
         std::process::exit(2);
     }
     if cli.verify_profile.is_some()
+        && (cli.interactive || cli.resolve_profile.is_some() || cli.cut_run.is_some() || cli.image.is_some())
+    {
+        eprintln!(
+            "error: --verify-profile cannot be combined with an image, --interactive, --resolve-profile or --cut-run"
+        );
+        std::process::exit(2);
+    }
+    if cli.cut_run.is_some()
         && (cli.interactive || cli.resolve_profile.is_some() || cli.image.is_some())
     {
         eprintln!(
-            "error: --verify-profile cannot be combined with an image, --interactive or --resolve-profile"
+            "error: --cut-run cannot be combined with an image, --interactive or --resolve-profile"
         );
         std::process::exit(2);
     }
     let outcome = if let Some(path) = cli.verify_profile.as_deref() {
         run_verify_profile(&cli, path)
+    } else if cli.cut_run.is_some() {
+        run_cut_run(&cli)
     } else if cli.resolve_profile.is_some() {
         run_resolve_profile(&cli)
     } else if cli.interactive {

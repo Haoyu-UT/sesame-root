@@ -594,6 +594,56 @@ pub fn render_run_transport(
     Ok(render_canonical_json(&resolved))
 }
 
+/// Render a run-contract document: the resolved profile tree plus the run
+/// envelope. When the document carries a `ghostlock` block, the selected
+/// syscall/carrier are pinned and its execution block is normalized for the
+/// route; `mode`, `safe_mode`, `endgame` and the envelope pairs are written as
+/// top-level keys. A document without a `ghostlock` block (timer-only) renders
+/// unchanged apart from the envelope.
+pub fn render_run_document(
+    document: &Node,
+    route: Option<&str>,
+    carrier: Option<&str>,
+    mode: &str,
+    safe_mode: bool,
+    endgame: Option<&str>,
+    envelope: &[(String, Node)],
+) -> Result<String> {
+    let mut resolved = document.clone();
+    if let Some(ghostlock) = member_mut(&mut resolved, "ghostlock") {
+        if matches!(ghostlock, Node::Obj(_)) {
+            let syscall = match route {
+                Some(name) => Some(name.to_string()),
+                None => match member(ghostlock, "syscall") {
+                    Some(Node::Str(name)) => Some(name.clone()),
+                    _ => None,
+                },
+            };
+            if let Some(name) = route {
+                set_member(ghostlock, "syscall", Node::Str(name.to_string()));
+            }
+            if let Some(name) = carrier {
+                set_member(ghostlock, "carrier", Node::Str(name.to_string()));
+            }
+            if let Some(execution) = member(ghostlock, "execution") {
+                if matches!(execution, Node::Obj(_)) {
+                    let normalized = normalize_execution(execution, syscall.as_deref());
+                    set_member(ghostlock, "execution", normalized);
+                }
+            }
+        }
+    }
+    set_member(&mut resolved, "mode", Node::Str(mode.to_string()));
+    set_member(&mut resolved, "safe_mode", Node::Bool(safe_mode));
+    if let Some(endgame) = endgame {
+        set_member(&mut resolved, "endgame", Node::Str(endgame.to_string()));
+    }
+    for (key, value) in envelope {
+        set_member(&mut resolved, key, value.clone());
+    }
+    Ok(render_canonical_json(&resolved))
+}
+
 /// Render the canonical transport JSON exactly like `ProfileDocument.renderJson`:
 /// sorted object keys, two-space indent, Kotlin escaping, large integers as
 /// `"0x..."` strings, trailing newline.
