@@ -92,6 +92,9 @@ Decisions aligned with the operator (2026-12-28):
   entirely.
 - **All backend CLIs get one contract** so any backend is called the same way. Callers never build
   engine-specific argv/env.
+- **Vendor-guard neutralisation is not a user option** (2026-12-28): `hooks_defend` neutralisation,
+  SecureGuard `sgpatch` and the per-KMI helper modules are automatic, runner-staged behaviour —
+  no CLI flag and no UI control for them.
 - **Same shape as the two earlier refactors** (one extractor/one document; one verifier): one
   owner, thin callers, no mirrors; one document for every engine.
 
@@ -121,7 +124,7 @@ flowchart TD
     EG{"endgame"} -- handoff --> HO
     EG -- shell --> RUN
     HO["3. resolve handoff<br/>ghostlock-extract --resolve-handoff<br/>KSU scan + KMI rule + Magisk · prompt on >1<br/>→ stage targets"] --> RUN
-    RUN["run.json<br/>mode · endgame · handoff.targets · work/vrko/guard ·<br/>resolved profile blocks · backend"] --> DIS
+    RUN["run.json<br/>mode · endgame · handoff.targets · work/vrko ·<br/>resolved profile blocks · backend"] --> DIS
     DIS["4. dispatch<br/>exec the run.json backend"] -- libghostlock.so --> G["--run run.json<br/>mode: ghostlock | dirtyfrag | dirtyfrag_stage"]
     DIS -- libtimer.so --> T["--run run.json<br/>mode: timer | timer_kdp"]
     G --> RES["GLKVERDICT 1 code (stderr)<br/>human log (stdout)"]
@@ -156,8 +159,8 @@ validator.
   `--device`/`--device-alias`/`--soc-family` (defaults detected as today);
 - answers: `--mode <operation|pipeline>`, `--route`, `--carrier`, `--lock-source`,
   `--endgame handoff|shell`, `--safe-mode`, `--allow-pipeline <name>` (repeatable; the CLI passes
-  `ghostlock,timer`), and the pass-through run fields of §3.4 (`--vr-tag-clear`,
-  `--guard-neutralise`, `--status-record`);
+  `ghostlock,timer`); no flags for the vendor-guard or runtime fields of §3.4 — those are
+  runner-filled, never user options;
 - unanswered questions go to the prompter: terminal stdin/stderr by default, or
   `--interactive-protocol json` (the existing line protocol generation uses; extended to the cut)
   when the GUI drives it. `--out <run.json>` (or stdout when there are no prompts).
@@ -255,12 +258,23 @@ with the new keys):
 | `mode` (existing) | operation: `ghostlock` \| `dirtyfrag` \| `dirtyfrag_stage` \| `timer` \| `timer_kdp` | JSON mode→1/2 + timer positional mode; `--w1-only` |
 | `endgame` | `handoff` (default when absent) \| `shell` | `GHOSTLOCK_ROOT_SHELL`, positional `shell` |
 | `handoff` | `{ "targets": [ { "kind": "ksu"\|"magisk", "package": "...", "source": "<staged path>", "kmi": "<kmi>"\|null } ] }` | `GHOSTLOCK_HANDOFF_TARGETS`/sidecar, `--handoff-targets <file>` |
-| `work` | `{ "dir", "debug", "ksu_log", "run_dir", "tuning" }` (nullable leaves) | `GHOSTLOCK_HOME/TMPDIR/HOME/RUN_DIR/KSU_LOG`, `--dump-kernel-log`, `--tuning` |
-| `vrko` | `{ "tag_clear": "auto"\|"on"\|"off", "selinux_block": "<wire>"\|null }` | `GHOSTLOCK_VRKO_*`, `--vr-tag-clear` |
-| `guard` | `{ "neutralise": "auto"\|"on"\|"off", "tracepoint": bool, "helper_dir": "<path>"\|null }` | `--guard-neutralise*`, `--guard-helper-dir` |
+| `work` | `{ "dir", "debug", "ksu_log", "run_dir", "tuning", "guard_assets" }` (nullable leaves; `guard_assets` is the runner-staged vendor-guard helper dir) | `GHOSTLOCK_HOME/TMPDIR/HOME/RUN_DIR/KSU_LOG`, `--dump-kernel-log`, `--tuning`, `GHOSTLOCK_GUARD_HELPER_DIR`, `GHOSTLOCK_SGPATCH_DIR` |
+| `vrko` | `{ "tag_clear": "auto"\|"on"\|"off", "selinux_block": "<wire>"\|null }` (runner-filled: the app passes its existing user setting, the CLI `auto` — not a CLI option) | `GHOSTLOCK_VRKO_*`, `--vr-tag-clear` |
 | `stage` | `{ "plan": "<path>", "variant": "full"\|"noshell"\|"noscript" }` | `--dirtyfrag <plan> --dirtyfrag-mode` (mode `dirtyfrag_stage`) |
-| `status_record` | bool | `--enable-status-record` |
+| `status_record` | bool (runner-filled) | `--enable-status-record` |
 | `backend` | `libghostlock.so` \| `libtimer.so` — written by the cut from its one operation table | the dispatcher's if-chains |
+
+**Vendor-guard neutralisation is internal, not an option.** The behaviour is automatic and the
+same for every user: the `hooks_defend` neutraliser runs on its `auto` gate (the shell-domain
+parent reads `/proc/modules` and `/sys/module/hooks_defend`; an armed guard requires the
+guard-capable endgame and fails closed), `sgpatch_load` gates itself on the guard's
+presence/armed state and the per-KMI asset, and the tracepoint target is included when the vr.ko
+suite is present. The run preparer stages the bundled per-KMI helper assets
+(`vgo-helper-<kmi>.ko`, `sgpatch-<kmi>.ko`) from the app assets (GUI) or the unpacked APK assets
+(CLI) into `work.guard_assets`; an absent asset selects the backend's fallback (primitive writes
+or skip), never a user choice. Bench-only overrides (`GHOSTLOCK_SGPATCH_FORCE`, forced off, the
+tracepoint toggle) leave the contract — guard development invokes the raw lab flags in its own
+tests.
 
 Existing keys (`schema_version`, `release`, `devices`, `kernel`, `ghostlock`, `timer`, `safe_mode`)
 are unchanged. `mode` keeps its name and string-typed value; `json_profile.cpp::map_mode` and
@@ -317,8 +331,8 @@ sh execute.sh [--shell] [--endgame handoff|shell] <profile.conf>
 - `dirtyfrag` and `module` pipelines (IpSecManager transform/encap socket/SPI, `DirtyfragPlan.build`,
   `BundledModule.stage`, ROM preflight/probe/DB);
 - `MeasuredProfileStore`, profile layers merge, preferences;
-- Shizuku service, screen/cpuset/anchor preflight, guard probes (kptr/tracefs), the status-record
-  log protocol and CarrierSelectionProtocol handling;
+- Shizuku service, screen/cpuset/anchor preflight, preflight probes (kptr/tracefs), the
+  status-record log protocol and CarrierSelectionProtocol handling;
 - diagnostic operations (`probe`, `leak`, `ids`, `--probe-stride`) — still invoked by their current
   entry points; they are not part of the `--run` contract in this change.
 
@@ -418,6 +432,8 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
    (recommended) and can be added as `endgame=probe` later.
 7. Delete `--ghostlock-app-call` (stdin profile frame) in the switch batch (recommended; replaced
    by `--run <file>`).
+8. Vendor-guard options are not exposed (operator decision, 2026-12-28): no CLI flags or UI for
+   `hooks_defend`/`sgpatch`; the contract carries only the runner-filled defaults and asset dirs.
 
 ## 9. Non-goals
 
