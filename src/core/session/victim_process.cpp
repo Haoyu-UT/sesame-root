@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <termios.h>
 #include <cstring>
 
@@ -76,10 +77,18 @@ namespace ghostlock::session::victim {
     /* rooted exits kfree the static init_cred (w2 stores it with no
  * get_cred). park forever, oom_score_adj -1000 so lmkd skips us. */
     static void park_child_process_forever(void) {
-        support::UniqueFd adj(open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC));
-        if (adj.valid()) {
-            const char value[] = "-1000";
-            (void) write(adj.get(), value, sizeof(value) - 1);
+        {
+            support::UniqueFd adj(open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC));
+            if (adj.valid()) {
+                const char value[] = "-1000";
+                (void) write(adj.get(), value, sizeof(value) - 1);
+            }
+        }
+        /* A parked victim must outlive the run without holding caller sockets
+         * or route fd-backup descriptors open: otherwise the caller's adb
+         * session never sees EOF on its socket after the native parent exits. */
+        if (syscall(SYS_close_range, 0U, ~0U, 0U) != 0) {
+            for (int32_t fd = 0; fd < 4096; fd++) (void) close(fd);
         }
         for (;;) pause();
     }
@@ -154,6 +163,8 @@ namespace ghostlock::session::victim {
         if (blocked) (void) sigprocmask(SIG_SETMASK, &old, nullptr);
     }
 
+    static void close_shell_io_fds_for_victim(void);
+
     static void child_main(VictimContext &p) {
         /* W2b (vr.ko clear) and W3 (seccomp clear) each zero this task's
          * thread_info.flags word, which on arm64 also clears TIF_TAGGED_ADDR
@@ -166,6 +177,7 @@ namespace ghostlock::session::victim {
         p.cmd_write.reset();
         p.uid_read.reset();
         p.pty_master.reset();
+        close_shell_io_fds_for_victim();
         setpgid(0, 0); /* own group; the parent kills the whole tree on timeout */
         fcntl(p.uid_write.get(), F_SETFD, FD_CLOEXEC); /* keep the probe pipe out of the
                                           * root shell / ksud chain */
@@ -632,7 +644,7 @@ namespace ghostlock::session::victim {
         return 0;
     }
 
-    static void relay_write_all(int32_t fd, const char *data, size_t len) {
+    static bool relay_write_all(int32_t fd, const char *data, size_t len) {
         size_t off = 0;
         while (off < len) {
             const ssize_t n = write(fd, data + off, len - off);
@@ -641,8 +653,9 @@ namespace ghostlock::session::victim {
                 continue;
             }
             if (n < 0 && errno == EINTR) continue;
-            break;
+            return false;
         }
+        return true;
     }
 
     /* Root-shell debug arm: relay the pty master to the caller's terminal
@@ -650,29 +663,83 @@ namespace ghostlock::session::victim {
      * until the interactive shell closes the slave. The outer terminal goes
      * raw so the inner pty owns echo, line editing and signal keys; the
      * session is also transcribed to <home>/root-shell.log. */
-    int32_t run_root_shell_relay(VictimContext &p) {
-        if (!p.pty_master.valid()) return 1;
-        int32_t in_fd = STDIN_FILENO;
-        int32_t out_fd = STDOUT_FILENO;
-        bool own_tty = false;
-        const int32_t tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
-        if (tty >= 0) {
-            in_fd = tty;
-            out_fd = tty;
-            own_tty = true;
-        } else {
-            const char *out_env = getenv("GHOSTLOCK_SHELL_OUT_FD");
-            if (out_env != nullptr && out_env[0] != '\0') {
-                const int32_t candidate = atoi(out_env);
-                if (candidate >= 3 && fcntl(candidate, F_GETFD) >= 0) out_fd = candidate;
+    void pin_root_shell_io_fds(void) {
+        if (getenv("GHOSTLOCK_SHELL_IN_FD") == nullptr &&
+            getenv("GHOSTLOCK_SHELL_OUT_FD") == nullptr) return;
+        if (getenv("GHOSTLOCK_SHELL_PIN_DONE") != nullptr) return;
+        setenv("GHOSTLOCK_SHELL_PIN_DONE", "1", 1);
+        for (const char *name : {"GHOSTLOCK_SHELL_IN_FD", "GHOSTLOCK_SHELL_OUT_FD"}) {
+            const char *raw = getenv(name);
+            if (raw == nullptr || raw[0] == '\0') continue;
+            const int32_t src = atoi(raw);
+            if (src < 3) continue;
+            const int32_t hi = fcntl(src, F_DUPFD_CLOEXEC, 2048);
+            if (hi >= 0) {
+                char num[16] = {};
+                snprintf(num, sizeof(num), "%d", hi);
+                setenv(name, num, 1);
+                /* Drop the low copy so a later fork does not hold it open. */
+                close(src);
             }
         }
+    }
+
+    /* Forked victims must not keep the relay's socket/tty copies: a parked
+     * victim outlives the run and holding them keeps host adb from seeing EOF. */
+    static void close_shell_io_fds_for_victim(void) {
+        if (getenv("GHOSTLOCK_SHELL_PIN_DONE") == nullptr) return;
+        for (const char *name : {"GHOSTLOCK_SHELL_IN_FD", "GHOSTLOCK_SHELL_OUT_FD"}) {
+            const char *raw = getenv(name);
+            if (raw == nullptr || raw[0] == '\0') continue;
+            const int32_t fd = atoi(raw);
+            if (fd >= 3) close(fd);
+        }
+    }
+
+    static int32_t resolve_shell_io_fd(const char *env_name, int32_t fallback, bool for_input) {
+        const char *raw = getenv(env_name);
+        int32_t fd = fallback;
+        if (raw != nullptr && raw[0] != '\0') {
+            const int32_t candidate = atoi(raw);
+            if (candidate >= 3 && fcntl(candidate, F_GETFD) >= 0) fd = candidate;
+        }
+        if (for_input) {
+            char link[64] = {};
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+            char target[128] = {};
+            const ssize_t n = readlink(link, target, sizeof(target) - 1);
+            if (n > 0) {
+                target[n] = '\0';
+                if (strcmp(target, "/dev/null") == 0) return -1;
+            }
+        }
+        return fd;
+    }
+
+    int32_t run_root_shell_relay(VictimContext &p) {
+        if (!p.pty_master.valid()) return 1;
+        int32_t in_fd = resolve_shell_io_fd("GHOSTLOCK_SHELL_IN_FD", STDIN_FILENO, true);
+        int32_t out_fd = resolve_shell_io_fd("GHOSTLOCK_SHELL_OUT_FD", STDOUT_FILENO, false);
+        if (out_fd < 0) out_fd = STDOUT_FILENO;
+        int32_t tty = -1;
+        if (in_fd < 0 || !isatty(out_fd)) {
+            const int32_t opened = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+            if (opened >= 0) {
+                tty = opened;
+                if (in_fd < 0) in_fd = tty;
+                if (!isatty(out_fd)) out_fd = tty;
+            }
+        }
+        const bool own_tty = tty >= 0;
+        /* A null/closed input must never stop the master->output pump: watch it
+         * only while open, and drop it from poll on EOF. */
+        int32_t in_poll_fd = in_fd;
         struct termios saved{};
         bool raw_set = false;
-        if (tcgetattr(in_fd, &saved) == 0) {
+        if (in_poll_fd >= 0 && isatty(in_poll_fd) && tcgetattr(in_poll_fd, &saved) == 0) {
             struct termios raw = saved;
             cfmakeraw(&raw);
-            if (tcsetattr(in_fd, TCSANOW, &raw) == 0) raw_set = true;
+            if (tcsetattr(in_poll_fd, TCSANOW, &raw) == 0) raw_set = true;
         }
         struct winsize ws{};
         if (ioctl(out_fd, TIOCGWINSZ, &ws) != 0 || ws.ws_row == 0) {
@@ -686,14 +753,16 @@ namespace ghostlock::session::victim {
                 config::runtime_config_snapshot().home_dir + "/root-shell.log";
         support::UniqueFd logf(open(log_path.c_str(),
                                     O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
-        pr_info("root shell: relay started log=%s\n", log_path.c_str());
+        pr_info("root shell: relay started log=%s in_fd=%d out_fd=%d\n",
+                log_path.c_str(), in_poll_fd, out_fd);
         struct pollfd fds[2] = {
             {.fd = p.pty_master.get(), .events = POLLIN, .revents = 0},
-            {.fd = in_fd, .events = POLLIN, .revents = 0},
+            {.fd = in_poll_fd, .events = POLLIN, .revents = 0},
         };
         char buf[4096];
         int32_t rc = 0;
         for (;;) {
+            fds[1].fd = in_poll_fd;
             const int32_t ready = poll(fds, 2, 200);
             if (ready < 0) {
                 if (errno == EINTR) continue;
@@ -712,14 +781,29 @@ namespace ghostlock::session::victim {
             if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
                 const ssize_t n = read(p.pty_master.get(), buf, sizeof(buf));
                 if (n <= 0) break; /* EIO once every slave copy is closed */
-                relay_write_all(out_fd, buf, static_cast<size_t>(n));
+                if (!relay_write_all(out_fd, buf, static_cast<size_t>(n))) {
+                    rc = 1;
+                    break;
+                }
                 if (logf.valid())
                     relay_write_all(logf.get(), buf, static_cast<size_t>(n));
             }
-            if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                const ssize_t n = read(in_fd, buf, sizeof(buf));
-                if (n <= 0) break; /* caller terminal closed */
-                relay_write_all(p.pty_master.get(), buf, static_cast<size_t>(n));
+            if (in_poll_fd >= 0 &&
+                (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                const ssize_t n = read(in_poll_fd, buf, sizeof(buf));
+                if (n == 0) {
+                    in_poll_fd = -1; /* stdin EOF: keep draining the pty */
+                    continue;
+                }
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    in_poll_fd = -1;
+                    continue;
+                }
+                if (!relay_write_all(p.pty_master.get(), buf, static_cast<size_t>(n))) {
+                    rc = 1;
+                    break;
+                }
                 if (logf.valid())
                     relay_write_all(logf.get(), buf, static_cast<size_t>(n));
             }

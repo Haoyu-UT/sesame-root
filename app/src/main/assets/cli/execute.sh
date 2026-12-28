@@ -196,12 +196,12 @@ if [ "$BACKEND" = "libghostlock.so" ]; then
         printf 'Shell transcript: %s/root-shell.log  Native log: %s\n' "$WORK" "$LOG"
         printf 'Running GhostLock root shell (log: %s)\n' "$LOG"
         set +e
-        # Save the caller's terminal on fd 3 before stdout goes to the log; the
-        # native relay prefers /dev/tty and falls back to this fd when no tty is
-        # attached (e.g. a piped adb shell).
-        GHOSTLOCK_SHELL_OUT_FD=3 "$RUNNER" --run "$RUN" 3>&1 >> "$LOG" 2>&1 &
-        GHOST_PID=$!
-        wait "$GHOST_PID"
+        # Run in the foreground: Android sh points a background job's fd 0 at
+        # /dev/null BEFORE applying 3<&0, so `&` would save /dev/null here.
+        # Save the caller's stdin/stdout on fds 3 and 4 before stdout goes to
+        # the log; the native relay falls back to these fds when no
+        # controlling terminal is attached (piped/socket adb shell).
+        GHOSTLOCK_SHELL_IN_FD=3 GHOSTLOCK_SHELL_OUT_FD=4 "$RUNNER" --run "$RUN" 3<&0 4>&1 >> "$LOG" 2>&1
         RC=$?
         set -e
     else

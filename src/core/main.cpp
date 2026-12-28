@@ -20,6 +20,7 @@
 #include "support/run_state.hpp"
 #include "route/orchestrator.hpp"
 #include "session/dirtyfrag_stage.hpp"
+#include "session/victim_process.hpp"
 #include "session/run_document.hpp"
 
 #include <array>
@@ -45,6 +46,7 @@ static void emit_verdict(int code) {
 }
 
 int main(int argc, char **argv) {
+    session::victim::pin_root_shell_io_fds();
     bool run_requested = false;
     session::RunDocument run_document;
     /* Line-buffer stdout: the launcher redirects it to the run log file, and a
