@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod apk_zip;
 pub mod anchor;
 pub mod boot;
 pub mod btf;
@@ -13,6 +14,7 @@ pub mod error;
 pub mod fact;
 pub mod family;
 pub mod fdt;
+pub mod handoff;
 pub mod hocon;
 pub mod ikconfig;
 pub mod interactive;

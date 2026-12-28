@@ -2,7 +2,6 @@ package com.sesame.app.data
 
 import android.content.Context
 import android.content.pm.PackageInfo
-import com.sesame.app.domain.model.RootManager
 import java.io.File
 import java.util.zip.ZipFile
 
@@ -17,8 +16,8 @@ import java.util.zip.ZipFile
  * script runs as the init shell and can read it (the same directory already
  * receives the script's own log).
  *
- * Detection ([detect]) is separate from staging ([stage]): staging deletes
- * and rewrites its destination, so it belongs to the selected manager only.
+ * Detection lives in the shared handoff resolver (`HandoffOracle`); this
+ * object only stages the selected manager's binaries.
  */
 object MagiskStage {
     /** The official manager first, then the common alpha fork. */
@@ -36,36 +35,6 @@ object MagiskStage {
     private val REQUIRED = setOf("magisk", "magiskinit", "magiskpolicy")
 
     data class Staged(val packageName: String, val dir: File)
-
-    /**
-     * Every installed manager of the supported packages, in [PACKAGES] order.
-     * A row is emitted for each installed package; [RootManager.Magisk.missing]
-     * names the required libs neither the native dir nor the APK carries.
-     * Read-only: nothing is extracted or written here.
-     */
-    fun detect(context: Context): List<RootManager.Magisk> {
-        val pm = context.packageManager
-        val found = ArrayList<RootManager.Magisk>(PACKAGES.size)
-        for (pkg in PACKAGES) {
-            val info = runCatching { pm.getPackageInfo(pkg, 0) }.getOrNull() ?: continue
-            val app = info.applicationInfo ?: continue
-            val nativeDir = app.nativeLibraryDir
-            val apk = File(app.sourceDir)
-            val missing = REQUIRED.filter { name ->
-                val lib = nativeLib(name)
-                val extracted = nativeDir?.let { File(it, lib).isFile } ?: false
-                !extracted && !apkHas(apk, "lib/arm64-v8a/$lib")
-            }.toSet()
-            found += RootManager.Magisk(
-                packageName = pkg,
-                label = runCatching { app.loadLabel(pm).toString() }.getOrDefault(pkg),
-                nativeLibDir = nativeDir,
-                apkPath = apk.absolutePath,
-                missing = missing,
-            )
-        }
-        return found
-    }
 
     /** The installed manager whose binaries [stage] would copy, or null. */
     fun installed(context: Context): String? = managerInfo(context)?.packageName
@@ -111,14 +80,6 @@ object MagiskStage {
         if (!staged.containsAll(REQUIRED)) return null
         return Staged(info.packageName, dest)
     }
-
-    /** The APK member name staging would read for a required binary. */
-    private fun nativeLib(name: String): String =
-        NATIVE.firstOrNull { it.first == name }?.second ?: "lib$name.so"
-
-    private fun apkHas(apk: File, member: String): Boolean = runCatching {
-        ZipFile(apk).use { zip -> zip.getEntry(member) != null }
-    }.getOrDefault(false)
 
     private fun unzipMember(apk: File, member: String, out: File): Boolean = runCatching {
         ZipFile(apk).use { zip ->

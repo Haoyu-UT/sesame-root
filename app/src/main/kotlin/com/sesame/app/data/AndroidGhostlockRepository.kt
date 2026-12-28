@@ -184,19 +184,13 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
      * not start a run); the KMI rule is the run's own static one.
      */
     override suspend fun managerCandidates(): List<RootManagerCandidate> = withContext(Dispatchers.IO) {
-        val ksu = runCatching { ManagerScanner.scan(appContext).candidates }
-            .getOrDefault(emptyList())
-        val magisk = runCatching { MagiskStage.detect(appContext) }.getOrDefault(emptyList())
         val release = System.getProperty("os.version", "").orEmpty()
-        HandoffResolver.choices(
-            HandoffResolver.resolve(
-                release,
-                ksu,
-                ManagerScanner.currentKmi(release),
-                magisk,
-                selectedManagerPackage(),
-            ),
-        )
+        val plan = runCatching {
+            HandoffOracle.scan(appContext, release, selectedManagerPackage()).resolution
+        }.getOrElse {
+            HandoffResolution(emptyList(), emptyList())
+        }
+        HandoffResolver.choices(plan)
     }
 
     override fun appListPermission(): AppListPermissionState =
@@ -1000,32 +994,25 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             if (!useShizuku) {
                 anchorFailure()?.let { return@withContext PreflightResult.Blocked(it) }
             }
+            val release = System.getProperty("os.version", "").orEmpty()
+            val stored = selectedManagerPackage()
             val scan = try {
-                ManagerScanner.scan(appContext)
+                HandoffOracle.scan(appContext, release, stored)
             } catch (error: Throwable) {
-                Log.w(LogTag, "handoff: KSU detector failed", error)
+                Log.w(LogTag, "handoff: resolver failed", error)
                 return@withContext PreflightResult.Blocked(PreflightFailure.NO_ROOT_MANAGER)
             }
-            val ksu = scan.candidates
             val audit = scan.visibility
-            val magisk = try {
-                MagiskStage.detect(appContext)
-            } catch (error: Throwable) {
-                Log.w(LogTag, "handoff: Magisk detector failed", error)
-                return@withContext PreflightResult.Blocked(PreflightFailure.NO_ROOT_MANAGER)
-            }
             /* The device's KMI, derived with KSU's own parser (uname, then the
              * vendor module's vermagic) — no exec. The candidates' KMI asset
              * lists come from the same scan that found them. */
-            val release = System.getProperty("os.version", "").orEmpty()
-            val currentKmi = ManagerScanner.currentKmi(release)
+            val currentKmi = scan.currentKmi
             Log.i(
                 LogTag,
                 "handoff: kmi=${currentKmi.value} source=${currentKmi.source}" +
                     (currentKmi.failure?.let { " failure=$it" } ?: ""),
             )
-            val stored = selectedManagerPackage()
-            val plan = HandoffResolver.resolve(release, ksu, currentKmi, magisk, stored)
+            val plan = scan.resolution
             /* A stored choice is a preference, not an exclusion: an
              * installed-but-infeasible choice is kept and logged; only a
              * vanished package is cleared (deliberately stricter than the

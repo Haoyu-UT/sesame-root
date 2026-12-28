@@ -33,6 +33,8 @@ import com.sesame.app.domain.model.PreflightFailure
 import com.sesame.app.domain.model.PreflightResult
 import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
+import com.sesame.app.data.HandoffOracle
+import com.sesame.app.domain.model.RootManager
 import com.sesame.app.domain.model.RootManagerCandidate
 import com.sesame.app.domain.model.CrashEvidenceInfo
 import com.sesame.app.domain.model.ExtractAnswer
@@ -2329,12 +2331,12 @@ class GhostlockViewModel(
             }
             try {
                 val release = System.getProperty("os.version", "").orEmpty()
-                val current = ManagerScanner.currentKmi(release)
+                val scan = HandoffOracle.scan(application, release, null)
+                val current = scan.currentKmi
                 record(
                     "release=$release current=${current.value} source=${current.source} " +
                         "failure=${current.failure}",
                 )
-                val scan = ManagerScanner.scan(application)
                 val audit = scan.visibility
                 record("visibility: ${audit.summary()}")
                 record(
@@ -2345,16 +2347,26 @@ class GhostlockViewModel(
                     "visibility: declaredSeen=${audit.declaredSeen} " +
                         "probedInstalled=${audit.probedInstalled}",
                 )
-                val candidates = scan.candidates
-                if (candidates.isEmpty()) record("no candidates")
-                for (candidate in candidates) {
+                val verdicts = scan.resolution.verdicts
+                if (verdicts.isEmpty()) record("no candidates")
+                for (verdict in verdicts) {
+                    val manager = verdict.manager
+                    val path = when (manager) {
+                        is RootManager.Ksu -> manager.ksudPath
+                        is RootManager.Magisk -> manager.nativeLibDir.orEmpty()
+                    }
+                    val kmis = (manager as? RootManager.Ksu)?.kmis.orEmpty()
+                    val suitable = when (manager) {
+                        is RootManager.Ksu -> manager.suitable
+                        is RootManager.Magisk ->
+                            verdict.state == com.sesame.app.domain.model.HandoffState.FEASIBLE
+                    }
                     record(
-                        "${candidate.packageName} ${candidate.path} " +
-                            "suitable=${candidate.suitable} ${candidate.verdict}",
+                        "${manager.packageName} $path suitable=$suitable ${verdict.reason}",
                     )
                     record(
-                        "  kmi provides=${candidate.kmis} " +
-                            "member=${current.value != null && current.value in candidate.kmis}",
+                        "  kmi provides=$kmis " +
+                            "member=${current.value != null && current.value in kmis}",
                     )
                 }
             } catch (error: CancellationException) {

@@ -22,6 +22,7 @@ use ghostlock_extract::error::{ExtractError, Result};
 use ghostlock_extract::fact;
 use ghostlock_extract::family;
 use ghostlock_extract::fdt::{recover_kernel_phys_load, recover_kernel_phys_load_from_uefi};
+use ghostlock_extract::handoff;
 use ghostlock_extract::hocon;
 use ghostlock_extract::ikconfig;
 use ghostlock_extract::interactive;
@@ -56,7 +57,7 @@ use ghostlock_extract::vendor_boot::{
 #[command(
     name = "ghostlock-extract",
     about = "Extract GhostLock kernel offsets from boot.img / arm64 Image / payload.bin / OTA URL",
-    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract --resolve-profile profile.conf --out transport.json\n  ghostlock-extract --cut-run profile.conf --allow-pipeline ghostlock --out run.json\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
+    after_help = "examples:\n  ghostlock-extract boot.img --format conf --out profile.conf\n  ghostlock-extract --resolve-profile profile.conf --out transport.json\n  ghostlock-extract --cut-run profile.conf --allow-pipeline ghostlock --out run.json\n  ghostlock-extract --resolve-handoff manifest.json --out handoff.json\n  ghostlock-extract boot.img --interactive --out profile.conf\n  ghostlock-extract boot.img --interactive\n  ghostlock-extract boot.img --format json --out offsets.json\n  ghostlock-extract https://host/payload.bin --format json --out offsets.json\nWhen --kallsyms is omitted, the embedded kallsyms table is recovered from the kernel image itself (no root needed); on a rooted phone /proc/kallsyms is used first.\n--interactive implies --format conf and prompts (stderr/stdin) for a missing device codename, the SoC family when unresolved, missing sidecar images, the lock plan/source, the slab stride and (terminal mode, without --out) the output path; --lang auto|en|zh-CN sets the terminal prompt language; --interactive-protocol json speaks one JSON object per line (questions on stdout, answers on stdin) for a UI frontend and requires --out."
 )]
 struct Cli {
     /// boot.img, raw arm64 Image, gzip Image, payload.bin, OTA ZIP, or http(s) OTA URL
@@ -274,6 +275,17 @@ struct Cli {
     /// (default: the profile's own directory)
     #[arg(long, value_name = "DIR")]
     include_dir: Option<PathBuf>,
+    /// resolve the root-manager handoff from a package manifest (JSON;
+    /// '-' reads stdin): scan the payloads, derive the device KMI, apply the
+    /// feasibility rules and print the report JSON (verdicts + ordered
+    /// feasible targets); prompts between feasible targets when there is no
+    /// stored choice
+    #[arg(long, value_name = "MANIFEST")]
+    resolve_handoff: Option<PathBuf>,
+    /// never prompt (--resolve-handoff without a stored choice keeps the
+    /// detector order; a UI front end applies its own picker)
+    #[arg(long)]
+    no_prompt: bool,
     /// cut a v4 profile into the run-contract document (run.json) for any
     /// pipeline: validate, select the pipeline/operation, ask the choices and
     /// render the canonical JSON with the run envelope (`mode`, `endgame`,
@@ -4621,6 +4633,52 @@ fn run_resolve_profile(cli: &Cli) -> Result<i32> {
     Ok(0)
 }
 
+/// `--resolve-handoff`: resolve the root-manager handoff from a package
+/// manifest (the front end's package/APK listing): scan the payloads, derive
+/// the device KMI, apply the feasibility rules and print the report.
+fn run_resolve_handoff(cli: &Cli) -> Result<i32> {
+    let path = cli
+        .resolve_handoff
+        .as_ref()
+        .ok_or_else(|| ExtractError::new("--resolve-handoff requires a manifest path"))?;
+    let text = if path == Path::new("-") {
+        use std::io::Read;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|err| ExtractError::new(format!("stdin: {err}")))?;
+        text
+    } else {
+        std::fs::read_to_string(path)
+            .map_err(|err| ExtractError::new(format!("{}: {err}", path.display())))?
+    };
+    let mut manifest = handoff::parse_manifest(&text)?;
+    if let Some(release) = cli.release.as_deref() {
+        manifest.release = release.to_string();
+    }
+    let report = if cli.interactive_protocol == "json" {
+        if cli.out.is_none() {
+            return Err(ExtractError::new("--interactive-protocol json requires --out"));
+        }
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut reader = stdin.lock();
+        let mut writer = stdout.lock();
+        let mut prompter = cut::JsonPrompter::new(&mut reader, &mut writer);
+        handoff::resolve_manifest(&manifest, &mut prompter, !cli.no_prompt)?
+    } else {
+        let stdin = std::io::stdin();
+        let stderr = std::io::stderr();
+        let mut reader = stdin.lock();
+        let mut writer = stderr.lock();
+        let mut prompter = cut::TerminalPrompter::new(&mut reader, &mut writer);
+        handoff::resolve_manifest(&manifest, &mut prompter, !cli.no_prompt)?
+    };
+    let json = handoff::report_json(&report)?;
+    emit_output(cli, &json)?;
+    Ok(0)
+}
+
 /// `--cut-run`: cut a v4 profile into the run-contract document (run.json)
 /// for any pipeline: validate, select the pipeline/operation, ask the choices
 /// for it and render the canonical JSON with the run envelope.
@@ -4791,23 +4849,33 @@ fn main() {
         std::process::exit(2);
     }
     if cli.verify_profile.is_some()
-        && (cli.interactive || cli.resolve_profile.is_some() || cli.cut_run.is_some() || cli.image.is_some())
+        && (cli.interactive
+            || cli.resolve_profile.is_some()
+            || cli.cut_run.is_some()
+            || cli.resolve_handoff.is_some()
+            || cli.image.is_some())
     {
         eprintln!(
-            "error: --verify-profile cannot be combined with an image, --interactive, --resolve-profile or --cut-run"
+            "error: --verify-profile cannot be combined with an image, --interactive, --resolve-profile, --cut-run or --resolve-handoff"
         );
         std::process::exit(2);
     }
-    if cli.cut_run.is_some()
+    if (cli.cut_run.is_some() || cli.resolve_handoff.is_some())
         && (cli.interactive || cli.resolve_profile.is_some() || cli.image.is_some())
     {
         eprintln!(
-            "error: --cut-run cannot be combined with an image, --interactive or --resolve-profile"
+            "error: --cut-run and --resolve-handoff cannot be combined with an image, --interactive or --resolve-profile"
         );
+        std::process::exit(2);
+    }
+    if cli.cut_run.is_some() && cli.resolve_handoff.is_some() {
+        eprintln!("error: --cut-run and --resolve-handoff are separate commands");
         std::process::exit(2);
     }
     let outcome = if let Some(path) = cli.verify_profile.as_deref() {
         run_verify_profile(&cli, path)
+    } else if cli.resolve_handoff.is_some() {
+        run_resolve_handoff(&cli)
     } else if cli.cut_run.is_some() {
         run_cut_run(&cli)
     } else if cli.resolve_profile.is_some() {

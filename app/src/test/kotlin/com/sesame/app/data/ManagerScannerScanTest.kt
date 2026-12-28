@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -21,16 +20,19 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * Covers the platform-facing scan(): package enumeration, the self/system
- * filters, the executable-shape prefilter, the token scan, and the static KMI
- * asset-name list (no exec anywhere — the preflight never runs a manager
- * binary).
+ * The platform-facing half of the handoff detection: the package manifest the
+ * scanner hands to the shared resolver (probe-first enumeration, the self and
+ * system filters) and the visibility audit. The payload/KMI rules live in the
+ * extractor and are covered by its tests; the end-to-end cases here cross the
+ * manifest into `ghostlock-extract --resolve-handoff` and back.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class ManagerScannerScanTest {
     private lateinit var app: Application
     private lateinit var pm: PackageManager
+
+    private val release = "5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284"
 
     @Before
     fun setUp() {
@@ -102,56 +104,73 @@ class ManagerScannerScanTest {
         )
     }
 
+    private fun manifestPackages(manifest: String): List<String> {
+        val root = HoconSupport.parseValue(manifest).asValueMap() ?: error("manifest not an object")
+        return root["packages"].asValueList().orEmpty()
+            .mapNotNull { (it.asValueMap()?.get("name") as? String) }
+    }
+
     @Test
-    fun `scan keeps a user-installed ksud candidate and drops self and system apps`() {
+    fun `the manifest keeps a user-installed manager and drops self and system apps`() {
         install("com.example.manager", system = false, ksud = true)
         install("com.sesame.app", system = false, ksud = true)
         install("com.android.settings", system = true, ksud = true)
 
-        val result = ManagerScanner.scan(app).candidates
+        val scan = ManagerScanner.scan(app, release, null)
+        assertEquals(listOf("com.example.manager"), manifestPackages(scan.manifest))
 
-        assertEquals(listOf("com.example.manager"), result.map { it.packageName })
-        val candidate = result.single()
-        assertTrue(candidate.lateLoadToken)
-        assertTrue(candidate.allowShellToken)
-        assertTrue(candidate.suitable)
-        /* The asset names KSU's own list is built from — the susfs guard and the
-         * bare parser regex must not enter it. */
-        assertEquals(listOf("android12-5.10", "android15-6.6"), candidate.kmis)
+        val result = HandoffOracle.scan(app, release, null)
+        val verdict = result.resolution.feasible.single()
+        assertEquals("com.example.manager", verdict.manager.packageName)
+        val manager = verdict.manager as com.sesame.app.domain.model.RootManager.Ksu
+        assertTrue(manager.suitable)
+        assertEquals(listOf("android12-5.10", "android15-6.6"), manager.kmis)
+        assertEquals("android12-5.10", verdict.kmi)
+        assertEquals("android12-5.10", result.currentKmi.value)
     }
 
     @Test
-    fun `scan includes a builtin manager installed as a system app`() {
+    fun `the manifest includes a builtin manager installed as a system app`() {
         install("me.weishu.kernelsu", system = true, ksud = true)
-        val result = ManagerScanner.scan(app).candidates
-        assertEquals(listOf("me.weishu.kernelsu"), result.map { it.packageName })
-        assertTrue(result.single().builtin)
+        val scan = ManagerScanner.scan(app, release, null)
+        assertEquals(listOf("me.weishu.kernelsu"), manifestPackages(scan.manifest))
+        val result = HandoffOracle.scan(app, release, null)
+        assertEquals("me.weishu.kernelsu", result.resolution.feasible.single().manager.packageName)
     }
 
     @Test
-    fun `scan admits a manager that answers supported-kmis but carries no assets`() {
-        install("com.example.thin", system = false, ksud = true, elf = fakeKsudElf(assets = false, supportedKmis = true))
-        val candidate = ManagerScanner.scan(app).candidates.single()
-        assertTrue(candidate.suitable)
-        assertTrue(candidate.kmis.isEmpty())
-        assertEquals("static late-load candidate, no KMI assets", candidate.verdict)
+    fun `a manager that answers supported-kmis but carries no assets resolves through the mirror`() {
+        install(
+            "com.example.thin",
+            system = false,
+            ksud = true,
+            elf = fakeKsudElf(assets = false, supportedKmis = true),
+        )
+        val result = HandoffOracle.scan(app, release, null)
+        val verdict = result.resolution.feasible.single()
+        val manager = verdict.manager as com.sesame.app.domain.model.RootManager.Ksu
+        assertTrue(manager.suitable)
+        assertTrue(manager.kmis.isEmpty())
+        assertEquals("release mirror (no KMI assets): android12-5.10", verdict.reason)
     }
 
     @Test
-    fun `scan rejects the exploit native's script tokens as a manager`() {
+    fun `the exploit native's script tokens are a row, never a choice`() {
         /* Our own embedded handoff script carries `late-load`, `--allow-shell`
          * and `kernelsu.ko`, but no KMI assets and no `supported-kmis`: it is a
          * row, never a choice. */
         install("com.example.exploit", system = false, ksud = true, elf = fakeKsudElf(assets = false))
-        val candidate = ManagerScanner.scan(app).candidates.single()
-        assertFalse(candidate.suitable)
-        assertEquals("not suitable", candidate.verdict)
+        val result = HandoffOracle.scan(app, release, null)
+        assertTrue(result.resolution.feasible.isEmpty())
+        assertEquals("not suitable", result.resolution.verdicts.single().reason)
+        assertFalse(result.resolution.verdicts.single().state == com.sesame.app.domain.model.HandoffState.FEASIBLE)
     }
 
     @Test
-    fun `scan ignores packages without an executable-shaped lib`() {
+    fun `packages without an executable-shaped lib produce no row`() {
         install("com.example.plain", system = false, ksud = false)
-        assertTrue(ManagerScanner.scan(app).candidates.isEmpty())
+        val result = HandoffOracle.scan(app, release, null)
+        assertTrue(result.resolution.verdicts.isEmpty())
     }
 
     /* ---- the probe-first / visibility path --------------------------------- */
@@ -202,9 +221,12 @@ class ManagerScannerScanTest {
             probes = mapOf("com.resukisu.resukisu" to manager),
             enumerated = listOf(packageInfo("com.sesame.app")),
         )
-        val scan = ManagerScanner.scan(source)
-        assertEquals(listOf("com.resukisu.resukisu"), scan.candidates.map { it.packageName })
-        assertTrue(scan.candidates.single().suitable)
+        val scan = ManagerScanner.scan(source, release, null)
+        val result = HandoffOracle.resolveManifest(scan.manifest)
+        assertEquals(
+            listOf("com.resukisu.resukisu"),
+            result.resolution.feasible.map { it.manager.packageName },
+        )
         assertEquals(1, scan.visibility.enumerationCount)
         assertTrue(scan.visibility.possiblyFiltered)
     }
@@ -219,7 +241,7 @@ class ManagerScannerScanTest {
                 packageInfo("com.example.other", system = false),
             ),
         )
-        val scan = ManagerScanner.scan(source)
+        val scan = ManagerScanner.scan(source, release, null)
         assertEquals(1, scan.visibility.canaryCount)
         assertTrue(scan.visibility.provenUnfiltered)
         assertFalse(scan.visibility.possiblyFiltered)
@@ -281,10 +303,12 @@ class ManagerScannerScanTest {
             probes = mapOf("com.sukisu.ultra" to manager),
             enumerated = listOf(manager),
         )
-        val scan = ManagerScanner.scan(source)
-        val candidate = scan.candidates.single()
-        assertTrue(candidate.suitable)
-        assertTrue(candidate.path!!.contains("!/lib/arm64-v8a/libksud.so"))
+        val scan = ManagerScanner.scan(source, release, null)
+        val result = HandoffOracle.resolveManifest(scan.manifest)
+        val verdict = result.resolution.feasible.single()
+        val ksu = verdict.manager as com.sesame.app.domain.model.RootManager.Ksu
+        assertTrue(ksu.suitable)
+        assertTrue(ksu.ksudPath.contains("!/lib/arm64-v8a/libksud.so"))
         assertTrue(scan.visibility.declaredSeen.contains("com.sukisu.ultra"))
     }
 
@@ -296,10 +320,12 @@ class ManagerScannerScanTest {
             probes = mapOf("com.sukisu.ultra" to manager),
             enumerated = listOf(manager),
         )
-        val scan = ManagerScanner.scan(source)
-        val candidate = scan.candidates.single()
-        assertNull(candidate.path)
-        assertFalse(candidate.suitable)
-        assertTrue(candidate.verdict.startsWith("installed;"))
+        val scan = ManagerScanner.scan(source, release, null)
+        val result = HandoffOracle.resolveManifest(scan.manifest)
+        assertTrue(result.resolution.feasible.isEmpty())
+        val row = result.resolution.verdicts.single()
+        assertTrue(row.manager is com.sesame.app.domain.model.RootManager.Ksu)
+        assertFalse((row.manager as com.sesame.app.domain.model.RootManager.Ksu).suitable)
+        assertTrue(row.reason.startsWith("installed;"))
     }
 }

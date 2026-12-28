@@ -35,7 +35,7 @@ sealed interface RootManager {
         val ksudPath: String,
         /** The `<kmi>_kernelsu.ko` asset names the payload carries (may be empty). */
         val kmis: List<String>,
-        /** `ManagerScanner.Candidate.suitable` — the candidacy gate. */
+        /** The resolver's suitability gate (shared core). */
         val suitable: Boolean,
     ) : RootManager {
         override val kind: HandoffKind get() = HandoffKind.KSU
