@@ -47,6 +47,7 @@ class ProfileResolverTest {
         "panic_on_warn" to "0x1fd0000", "root_user" to "0x2001000",
         "init_user_ns" to "0x2000000", "init_ucounts" to "0x2003000",
         "init_groups" to "0x2002000", "sig_enforce" to "0x245dc60",
+        "kptr_restrict" to "0x278cde8",
     )
 
     private fun kernel() = valueMapOf(

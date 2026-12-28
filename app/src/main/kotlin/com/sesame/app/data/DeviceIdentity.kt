@@ -36,6 +36,19 @@ internal object DeviceIdentity {
         ""
     }
 
+    /** True on a vivo/iQOO phone (`Build.MANUFACTURER`, `Build.BRAND` or their
+     * system properties). These devices load the vivo hooks_defend guard, so
+     * the guard-neutralising routes need the `kptr_restrict` offset. */
+    fun isVivo(): Boolean = listOf(
+        Build.MANUFACTURER,
+        Build.BRAND,
+        systemProperty("ro.product.manufacturer"),
+        systemProperty("ro.product.brand"),
+    ).any { value ->
+        val lower = value?.trim()?.lowercase() ?: return@any false
+        lower == "vivo" || lower.contains("iqoo")
+    }
+
     /** The fallback identities, in priority order. */
     fun aliases(): List<String> = listOf(
         systemProperty("ro.product.vendor.device"),

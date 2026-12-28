@@ -380,14 +380,19 @@ fn kernel(input: &DocumentInput<'_>) -> Node {
     ] {
         symbols.push((key, Node::Null));
     }
-    /* Optional: needed only when the vivo hooks_defend guard is armed and
-     * kptr_restrict is 2, so omit it when the image lacks the symbol (older
-     * fixtures and profiles stay byte-identical). */
-    if let Some(Some(offset)) = facts.symbols.get("off_kptr_restrict") {
-        if *offset != 0 {
-            symbols.push(("kptr_restrict", hex(*offset)));
-        }
-    }
+    /* Always stated like sig_enforce: the guard-neutralising routes (timer,
+     * GhostLock) cannot know the runtime kptr_restrict value statically, so
+     * they assume it is active and must state the offset the neutraliser
+     * clears. null when the image has no usable symbol; the verifier refuses
+     * a guard-neutralising profile that does not carry a non-zero offset. */
+    let kptr_restrict = facts
+        .symbols
+        .get("off_kptr_restrict")
+        .and_then(|value| *value)
+        .filter(|offset| *offset != 0)
+        .map(hex)
+        .unwrap_or(Node::Null);
+    symbols.push(("kptr_restrict", kptr_restrict));
 
     let mut task = Vec::new();
     for (macro_name, key) in CONF_TASK_FIELDS {

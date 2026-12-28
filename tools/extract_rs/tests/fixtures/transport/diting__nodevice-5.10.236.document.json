@@ -20,7 +20,8 @@
       "root_user": "0x27af5e0",
       "init_user_ns": "0x27af678",
       "init_ucounts": null,
-      "init_groups": "0x27b0b08"
+      "init_groups": "0x27b0b08",
+      "kptr_restrict": "0x278cde8"
     },
     "struct": {
       "task": {

@@ -1519,6 +1519,16 @@ pub fn pipeline_order(document: &Node) -> Vec<String> {
     }
 }
 
+/// The pipelines that run the vivo `hooks_defend` neutraliser
+/// (`--guard-neutralise=auto`): the timer pipeline and the GhostLock
+/// pipeline. The module (DirtyFrag) pipeline does not neutralise the guard.
+/// Only a vivo target needs the `kptr_restrict` offset for them.
+fn guard_neutralising(document: &Node) -> bool {
+    pipeline_order(document)
+        .iter()
+        .any(|name| name == "timer" || name == "ghostlock")
+}
+
 /// Mirrors `ProfileResolver.requiresW1(pipelineOrder(document))` for the
 /// generated shape: module-only and timer-only documents never spray.
 pub fn requires_w1(document: &Node) -> bool {
@@ -1800,8 +1810,9 @@ pub fn verify_document(
     require_stride: bool,
     soc_family: Option<&str>,
     devices: &[String],
+    vivo: bool,
 ) -> VerifyReport {
-    let mut errors = validate_core(document, require_stride);
+    let mut errors = validate_core(document, require_stride, vivo);
     validate_device_selection(document, devices, &mut errors);
     if let Some(family) = soc_family {
         validate_platform_pair_devices(document, devices, family, &mut errors);
@@ -1818,7 +1829,7 @@ pub fn verify_document(
     }
 }
 
-fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> {
+fn validate_core(document: &Node, require_stride: bool, vivo: bool) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     validate_top(document, &mut errors);
     if !errors.is_empty() {
@@ -1850,6 +1861,32 @@ fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> 
         block(document, "timer", "timer", &mut errors)
     };
     validate_timer_block(timer, &mut errors);
+    /* The guard-neutralising routes (timer, GhostLock) run the vivo
+     * hooks_defend neutraliser with --guard-neutralise=auto. The runtime
+     * kptr_restrict value is unknown statically, so a vivo target must
+     * assume it is active and carry the offset the neutraliser clears:
+     * without the information the run cannot neutralise on a
+     * kptr_restrict=2 ROM. Non-vivo targets never have the guard, so they
+     * are exempt. */
+    if vivo && guard_neutralising(document) {
+        let kptr = kernel
+            .and_then(|kernel| member(kernel, "symbols"))
+            .and_then(|symbols| member(symbols, "kptr_restrict"));
+        let message = match kptr {
+            None | Some(Node::Null) => Some("missing"),
+            Some(node) if unsigned(Some(node)).is_none() => None, /* reported by validate_kernel */
+            Some(node) if unsigned(Some(node)) == Some(0) => Some("must be a non-zero address"),
+            Some(_) => None,
+        };
+        if let Some(message) = message {
+            errors.push(ValidationError::new(
+                "kernel.symbols.kptr_restrict",
+                format!(
+                    "{message}: the guard-neutralising route needs the kptr_restrict offset"
+                ),
+            ));
+        }
+    }
     /* The engines' `umh` copies are one image-derived fact: when both state
      * it, they must agree. The effective `timer` block is used so a KDP image
      * whose KDP-safe timer facts are incomplete is treated as having no timer
@@ -1929,8 +1966,18 @@ mod tests {
         soc_family: &str,
         device: Option<&str>,
     ) -> Vec<ValidationError> {
+        errors_for_target(document, require_stride, soc_family, device, false)
+    }
+
+    fn errors_for_target(
+        document: &Node,
+        require_stride: bool,
+        soc_family: &str,
+        device: Option<&str>,
+        vivo: bool,
+    ) -> Vec<ValidationError> {
         let devices: Vec<String> = device.map(|name| vec![name.to_string()]).unwrap_or_default();
-        verify_document(document, require_stride, Some(soc_family), &devices).errors
+        verify_document(document, require_stride, Some(soc_family), &devices, vivo).errors
     }
 
     #[test]
@@ -1956,6 +2003,89 @@ mod tests {
         crate::document::set_stride(&mut with_stride, 960);
         let errors = errors_for(&with_stride, true, "qcom", Some("diting"));
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    fn replace_kptr_restrict(document: &mut Node, value: Option<Node>) {
+        if let Node::Obj(entries) = document {
+            if let Some((_, Node::Obj(kernel))) =
+                entries.iter_mut().find(|(key, _)| key == "kernel")
+            {
+                if let Some((_, Node::Obj(symbols))) =
+                    kernel.iter_mut().find(|(key, _)| key == "symbols")
+                {
+                    symbols.retain(|(key, _)| key != "kptr_restrict");
+                    if let Some(value) = value {
+                        symbols.push(("kptr_restrict".to_string(), value));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_vivo_guard_neutralising_document_requires_kptr_restrict() {
+        let base = parse_fixture("diting__5.10.236.document.json");
+        let errors = errors_for_target(&base, false, "qcom", Some("diting"), true);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let mut null = base.clone();
+        replace_kptr_restrict(&mut null, Some(Node::Null));
+        let errors = errors_for_target(&null, false, "qcom", Some("diting"), true);
+        assert!(
+            errors.iter().any(|error| error.path == "kernel.symbols.kptr_restrict"),
+            "{errors:?}"
+        );
+
+        let mut zero = base.clone();
+        replace_kptr_restrict(&mut zero, Some(Node::Str("0x0".into())));
+        let errors = errors_for_target(&zero, false, "qcom", Some("diting"), true);
+        assert!(
+            errors.iter().any(|error| error.path == "kernel.symbols.kptr_restrict"),
+            "{errors:?}"
+        );
+
+        let mut absent = base.clone();
+        replace_kptr_restrict(&mut absent, None);
+        let errors = errors_for_target(&absent, false, "qcom", Some("diting"), true);
+        assert!(
+            errors.iter().any(|error| error.path == "kernel.symbols.kptr_restrict"),
+            "{errors:?}"
+        );
+        /* A non-vivo target has no hooks_defend guard and is exempt. */
+        let errors = errors_for_target(&absent, false, "qcom", Some("diting"), false);
+        assert!(
+            !errors.iter().any(|error| error.path == "kernel.symbols.kptr_restrict"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_module_pipeline_document_does_not_require_kptr_restrict() {
+        let document = Node::from_json(&serde_json::json!({
+            "schema_version": 4,
+            "release": "5.4.233-qgki-gbb70cde46897",
+            "devices": null,
+            "kernel": {
+                "image_base": null, "symbols": null, "struct": null, "heap": null,
+                "dirtyfrag": "unknown", "kdp": false
+            },
+            "ghostlock": {
+                "syscall": null, "carrier": null, "anchor": null, "syscalls": null,
+                "module": {
+                    "asset": "modules/5.4.233-qgki-gbb70cde46897.ko",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "crcs": {"module_layout": "0x4e974a74"}
+                },
+                "execution": null
+            },
+            "timer": null
+        }));
+        assert_eq!(pipeline_order(&document), vec!["module".to_string()]);
+        let errors = errors_for_target(&document, false, "qcom", None, true);
+        assert!(
+            !errors.iter().any(|error| error.path == "kernel.symbols.kptr_restrict"),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -2228,11 +2358,11 @@ mod tests {
         let mut document = parse_fixture("diting__5.10.236.document.json");
         crate::document::set_stride(&mut document, 960);
         let devices = vec!["diting".to_string()];
-        let report = verify_document(&document, true, None, &devices);
+        let report = verify_document(&document, true, None, &devices, false);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.requires_w1);
         assert!(!report.pipeline_order.is_empty());
-        let report = verify_document(&document, true, Some("mtk"), &devices);
+        let report = verify_document(&document, true, Some("mtk"), &devices, false);
         assert!(
             report
                 .errors
@@ -2241,7 +2371,7 @@ mod tests {
             "{:?}",
             report.errors
         );
-        let report = verify_document(&document, true, Some("qcom"), &["other".to_string()]);
+        let report = verify_document(&document, true, Some("qcom"), &["other".to_string()], false);
         assert!(
             report
                 .errors

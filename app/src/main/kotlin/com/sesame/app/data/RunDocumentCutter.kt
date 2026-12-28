@@ -41,6 +41,8 @@ internal object RunDocumentCutter {
          * (the Shizuku service process may not read SystemProperties). */
         val deviceCandidates: List<String> = deviceCandidates(),
         val socFamily: String? = socFamily().takeIf { it != "unknown" },
+        /** vivo/iQOO phone: guard-neutralising routes require kptr_restrict. */
+        val vivo: Boolean = DeviceIdentity.isVivo(),
     )
 
     /** Cut a resolved v4 document (canonical JSON) into a run document. */
@@ -64,6 +66,7 @@ internal object RunDocumentCutter {
         if (options.statusRecord) command += "--status-record"
         options.handoffTargetsFile?.let { command += listOf("--handoff-targets-file", it) }
         addDeviceArgs(command, options.release, options.deviceCandidates, options.socFamily)
+        if (options.vivo) command += "--vivo"
         options.work?.let { addWorkArgs(command, it) }
         command += listOf("--out", outFile.absolutePath)
         run(command, documentJson)

@@ -378,37 +378,6 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
     }
 
     /**
-     * Pre-flight probe for the timer route's vivo hooks_defend neutraliser.
-     * Runs as shell uid (the same domain the timer parent uses): checks
-     * `/proc/modules` / `/sys/module/hooks_defend` and reads
-     * `/proc/sys/kernel/kptr_restrict`. Returns a one-line answer; never
-     * throws.
-     */
-    override fun probeGuardRuntime(): String {
-        if (Process.myUid() != Process.SHELL_UID) {
-            return "guard=unknown kptr_restrict=unreadable"
-        }
-        val modules = runCatching { File("/proc/modules").readText() }.getOrNull()
-        val sysfs = File("/sys/module/hooks_defend").exists()
-        val present: Boolean? = when {
-            modules != null -> modules.lineSequence().any {
-                it.substringBefore(' ').trim() == "hooks_defend"
-            } || sysfs
-            sysfs -> true
-            else -> null
-        }
-        val kptr = runCatching {
-            File("/proc/sys/kernel/kptr_restrict").readText().trim().toIntOrNull()
-        }.getOrNull()
-        val guard = when (present) {
-            true -> "present"
-            false -> "absent"
-            null -> "unknown"
-        }
-        return "guard=$guard kptr_restrict=${kptr?.toString() ?: "unreadable"}"
-    }
-
-    /**
      * The timer route (CVE-2026-98260). The tool is a standalone static
      * executable shipped as `libtimer.so`; it is copied out, given the
      * canonical profile document, and run as the shell. The endgame is

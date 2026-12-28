@@ -1745,7 +1745,10 @@ mod tests {
                 || key == "ghostlock.syscall"
                 || key == "ghostlock.carrier"
                 || key == "schema_version"
-                || key == "kernel.symbols.sig_enforce";
+                || key == "kernel.symbols.sig_enforce"
+                /* The fixture predates the field; the generator always states
+                 * it like sig_enforce. */
+                || key == "kernel.symbols.kptr_restrict";
             if skip {
                 continue;
             }

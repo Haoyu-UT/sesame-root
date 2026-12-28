@@ -265,6 +265,11 @@ struct Cli {
     /// (the generation flow's probe frame)
     #[arg(long)]
     allow_null_stride: bool,
+    /// the target device is a vivo/iQOO phone: the guard-neutralising routes
+    /// (timer, GhostLock) require the `kptr_restrict` offset because the
+    /// runtime sysctl value is unknowable statically
+    #[arg(long)]
+    vivo: bool,
     /// directory searched for `include` targets of --cut-run
     /// (default: the profile's own directory)
     #[arg(long, value_name = "DIR")]
@@ -2529,7 +2534,7 @@ fn build_timer_only_profile(
             document::set_stride(&mut node, value);
         }
         let devices: Vec<String> = cli.device.iter().cloned().collect();
-        let errors = validate::verify_document(&node, true, Some(soc_family), &devices).errors;
+        let errors = validate::verify_document(&node, true, Some(soc_family), &devices, cli.vivo).errors;
         if !errors.is_empty() {
             return Err(ExtractError::new(format!(
                 "generated profile failed validation:\n{}",
@@ -3630,6 +3635,7 @@ fn build_conf_profile(
         true,
         Some(soc_family),
         &devices,
+        cli.vivo,
     )
     .errors;
     if interactive_session.is_some() {
@@ -4775,6 +4781,7 @@ fn run_cut_run(cli: &Cli) -> Result<i32> {
         .or_else(detect_soc_family_props)
         .unwrap_or_else(|| "unknown".to_string());
     let mut request = cut::CutRunRequest::new(release.clone(), devices, soc_family);
+    request.vivo = cli.vivo;
     request.allowed_pipelines = cli.allow_pipeline.clone();
     request.mode = cli.mode.clone();
     request.endgame = cli.endgame.clone();
@@ -4884,6 +4891,7 @@ fn run_verify_profile(cli: &Cli, path: &Path) -> Result<i32> {
         !cli.allow_null_stride,
         cli.soc_family.as_deref(),
         &devices,
+        cli.vivo,
     );
     let output = if cli.format == "json" {
         let errors: Vec<serde_json::Value> = report

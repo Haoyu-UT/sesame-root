@@ -1701,6 +1701,12 @@ class GhostlockViewModel(
         val snapshot = kernelSnapshot ?: return
         val config = resolvedProfile
         if (config == null || !config.hasProfile || config.invalidPaths.isNotEmpty()) {
+            if (config != null && config.hasProfile &&
+                "kernel.symbols.kptr_restrict" in config.invalidPaths
+            ) {
+                showNotice(R.string.preflight_kptr_title, R.string.preflight_kptr_missing)
+                return
+            }
             if (beginOperation()) {
                 appendLog(
                     when {
@@ -2118,10 +2124,6 @@ class GhostlockViewModel(
             PreflightFailure.TRACEFS_DENIED -> {
                 title = R.string.preflight_tracefs_title
                 message = R.string.preflight_tracefs_message
-            }
-            PreflightFailure.KPTR_RESTRICT_SYMBOL_MISSING -> {
-                title = R.string.preflight_kptr_title
-                message = R.string.preflight_kptr_missing
             }
         }
         showNotice(title, message)

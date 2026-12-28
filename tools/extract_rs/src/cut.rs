@@ -183,6 +183,9 @@ pub struct CutRequest {
     /// vendor/bootimage aliases).
     pub devices: Vec<String>,
     pub soc_family: String,
+    /// The target is a vivo/iQOO phone (guard-neutralising routes need the
+    /// kptr_restrict offset).
+    pub vivo: bool,
     pub route: Option<String>,
     pub carrier: Option<String>,
     pub lock_source: Option<String>,
@@ -200,6 +203,7 @@ impl CutRequest {
             release,
             devices,
             soc_family,
+            vivo: false,
             route: None,
             carrier: None,
             lock_source: None,
@@ -274,6 +278,7 @@ pub fn resolve_profile_node(
         true,
         Some(request.soc_family.as_str()),
         &devices,
+        request.vivo,
     )
     .errors;
     if !errors.is_empty() {
@@ -639,6 +644,9 @@ pub struct CutRunRequest {
     pub release: String,
     pub devices: Vec<String>,
     pub soc_family: String,
+    /// The target is a vivo/iQOO phone (guard-neutralising routes need the
+    /// kptr_restrict offset).
+    pub vivo: bool,
     /// Pipeline names the caller accepts (empty = the whole ladder plus timer
     /// when its block is supported).
     pub allowed_pipelines: Vec<String>,
@@ -665,6 +673,7 @@ impl CutRunRequest {
             release,
             devices,
             soc_family,
+            vivo: false,
             allowed_pipelines: Vec::new(),
             mode: None,
             endgame: "handoff".to_string(),
@@ -793,6 +802,7 @@ pub fn cut_run_node(
         true,
         Some(request.soc_family.as_str()),
         &devices,
+        request.vivo,
     );
     if !report.errors.is_empty() {
         let detail = report
@@ -1104,6 +1114,7 @@ mod tests {
             release: "5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284".to_string(),
             devices: vec!["diting".to_string()],
             soc_family: "qcom".to_string(),
+            vivo: false,
             route: None,
             carrier: None,
             lock_source: None,

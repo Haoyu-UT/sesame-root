@@ -168,6 +168,7 @@
       "init_task": "0x276bf00",
       "init_ucounts": null,
       "init_user_ns": "0x277f488",
+      "kptr_restrict": "0x275cd30",
       "loggers_0_1": "0x27612e0",
       "nf_logger": "0x27613a8",
       "panic_on_warn": "0x2759dc0",

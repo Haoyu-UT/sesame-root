@@ -146,22 +146,27 @@ and the timer call it; the guard driver's child/parent halves remain unchanged.
 - **kptr_restrict window (implemented 2026-12-25).** `bpf_kallsyms_lookup_name`
   is gated by `kallsyms_show_value(current_cred())`; QEMU boots at 0
   (CAP_SYSLOG passes), while retail kptr_restrict=2 rejects everyone.  The
-  optional profile symbol `kernel.symbols.kptr_restrict` (extracted from the
-  Image when present; older profiles omit it) resolves `kptr_restrict + slide`.
+  profile symbol `kernel.symbols.kptr_restrict` (always stated by the extractor,
+  `null` when the Image has no usable symbol) resolves `kptr_restrict + slide`.
+  The runtime sysctl value is userspace-set and unknowable statically, so on
+  a vivo/iQOO target (`--vivo`) the guard-neutralising routes (timer,
+  GhostLock) assume it is active and the static verifier refuses any such
+  profile without a non-zero offset. Non-vivo targets never load the guard
+  and are exempt.
   The child tries `hd_lookup("modules")`; on `-EPERM` it sends
   `HD_MSG_NEED_KPTR`, the parent plants zero at that target with `stage_write`
   and acks, and the child retries immediately (no hooked `/proc` open in
   between).  On QEMU with kptr=2 the guard logs `kpkon_store krsaved=2`, the
   extra plant lands, the 9-target plan verifies, and KernelSU late-loads;
   a profile without the symbol fails closed with a clear message.
-- **Pre-flight (implemented 2026-12-25).**  `GhostlockRepository.preflight`
-  (timer and GhostLock routes, via the shell-UID Shizuku `probeGuardRuntime()`
-  probe) reads
-  `/proc/modules`/`/sys/module/hooks_defend` and
-  `/proc/sys/kernel/kptr_restrict`; when the guard is present and kptr_restrict
-  is 2 (or unreadable), a profile without the optional symbol is refused with
-  `KPTR_RESTRICT_SYMBOL_MISSING` and a re-derive prompt.  The unit test
-  `KptrRestrictPreflightTest` pins the decision/parser.
+- **Static requirement (2026-12-28).**  The kptr_restrict pre-flight probe and
+  its `KPTR_RESTRICT_SYMBOL_MISSING` refusal were removed: `validate.rs` now
+  refuses every vivo-targeted timer/GhostLock profile that lacks a non-zero
+  `kernel.symbols.kptr_restrict` offset (`--vivo`; the app passes it from the
+  phone's manufacturer, the ship tool from the store meta / hand-finished
+  table), so a stale golden fails verification, the ship tool and the app
+  before any run starts (the app shows the regenerate-profile notice when the
+  verifier reports that field).
 - **Cost.** 9 sequential UAF plants. The QEMU gate at 2 GiB OOMed during the
   8th/9th plant (guest memory pressure, not a kernel fault); 4 GiB passed.
   The earlier public runner's early-load ordering (neutralise the 3 load-gate

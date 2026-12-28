@@ -12,6 +12,9 @@ data class VerifyOptions(
     val devices: List<String> = emptyList(),
     /** False only for the generation flow's probe frame. */
     val requireStride: Boolean = true,
+    /** The target device is a vivo/iQOO phone: the guard-neutralising routes
+     *  (timer, GhostLock) require the `kptr_restrict` offset. */
+    val vivo: Boolean = false,
 )
 
 /** The extractor's `--verify-profile` answer. */
@@ -72,6 +75,7 @@ object ProfileVerification {
             }
         }
         if (!options.requireStride) command += "--allow-null-stride"
+        if (options.vivo) command += "--vivo"
         val process = ProcessBuilder(command).start()
         process.outputStream.use { stream ->
             stream.write(ProfileDocument.renderJson(document).toByteArray(Charsets.UTF_8))

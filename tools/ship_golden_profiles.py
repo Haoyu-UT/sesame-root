@@ -280,7 +280,8 @@ def resolve_extractor(explicit=None):
     return path
 
 
-def verify_profile(extractor, text, soc_family=None, devices=(), require_stride=True):
+def verify_profile(extractor, text, soc_family=None, devices=(), require_stride=True,
+                   vivo=False):
     """Run the extractor's unified `--verify-profile` command on HOCON or JSON
     text and return its JSON report."""
     args = [extractor, "--verify-profile", "-", "--format", "json"]
@@ -293,6 +294,8 @@ def verify_profile(extractor, text, soc_family=None, devices=(), require_stride=
             args += ["--device-alias", device]
     if not require_stride:
         args += ["--allow-null-stride"]
+    if vivo:
+        args += ["--vivo"]
     proc = subprocess.run(args, input=text, capture_output=True, text=True)
     if proc.returncode not in (0, 1):
         raise RuntimeError(
@@ -306,22 +309,33 @@ def verify_profile(extractor, text, soc_family=None, devices=(), require_stride=
         ) from error
 
 
-def verify_document(extractor, document, soc_family=None, devices=(), require_stride=True):
+def verify_document(extractor, document, soc_family=None, devices=(), require_stride=True,
+                    vivo=False):
     return verify_profile(
         extractor,
         json.dumps(document),
         soc_family=soc_family,
         devices=devices,
         require_stride=require_stride,
+        vivo=vivo,
     )
 
 
-def verify_asset(extractor, path, soc_family=None, devices=(), require_stride=True):
+def verify_asset(extractor, path, soc_family=None, devices=(), require_stride=True,
+                 vivo=False):
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
     return verify_profile(
-        extractor, text, soc_family=soc_family, devices=devices, require_stride=require_stride,
+        extractor, text, soc_family=soc_family, devices=devices,
+        require_stride=require_stride, vivo=vivo,
     )
+
+
+def entry_is_vivo(meta):
+    """Whether the store entry targets a vivo/iQOO phone (the only devices
+    that load the hooks_defend guard and need kptr_restrict neutralisation)."""
+    text = " ".join(str(meta.get(key, "")) for key in ("kind", "source"))
+    return re.search(r"vivo|iqoo", text, re.IGNORECASE) is not None
 
 
 def verification_errors(release, report):
@@ -346,7 +360,7 @@ def profile_conf_problems(extractor, store):
         meta = parse_meta(directory) if os.path.isfile(meta_path) else {}
         family = soc_family_of(meta, directory) if meta else None
         devices = entry_devices(meta, directory) if meta else []
-        report = verify_asset(extractor, path, family, devices)
+        report = verify_asset(extractor, path, family, devices, vivo=entry_is_vivo(meta))
         for error in report.get("errors", []):
             problems.append(
                 f"{os.path.relpath(path, store)}: {error.get('path')}: {error.get('message')}"
@@ -384,7 +398,8 @@ HAND_FINISHED_ASSETS = {
     },
     "6.1.145-android14-11-g74d1702dab4d-ab14669069": {
         "soc_family": "unverified",
-        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
+        "vivo": True,
+        "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified; vivo T4 / iQOO 12; kptr_restrict derived from the iQOO 12 boot.img supplied in upstream issue #123 (sha256 258fd7c9…)",
     },
     "6.1.145-android14-11-g09f1c0074ad7-ab14226177": {
         "soc_family": "unverified",
@@ -397,10 +412,6 @@ HAND_FINISHED_ASSETS = {
     "6.1.145-android14-11-g9b69cc399ae1-ab14819715": {
         "soc_family": "unverified",
         "note": "upstream 6.1 tcp_zerocopy profile, device-less; unverified",
-    },
-    "5.10.246-android12-9-00032-gc8d19ae79d9f-ab15925918": {
-        "soc_family": "qcom",
-        "note": "issue #10 app-generated timer-only profile (schema 3 migrated to 4); device-confirmed 2026-12-09; no boot.img in hand, so hand-finished instead of a store entry",
     },
 }
 
@@ -628,8 +639,10 @@ def validate(entry, extractor):
     )
     entry["feasible_pipelines"] = feasible_pipelines(options)
     entry["soc_family"] = soc_family_of(entry["meta"], entry["directory"])
+    entry["vivo"] = entry_is_vivo(entry["meta"])
     entry["verify"] = verify_document(
         extractor, compose_document(entry) or {}, entry["soc_family"], devices,
+        vivo=entry["vivo"],
     )
     entry["requires_w1"] = bool(entry["verify"].get("requires_w1"))
     return entry
@@ -668,7 +681,9 @@ def index_coverage_problems(extractor, assets_dir, index_pairs, shipped_releases
             family = None if spec["soc_family"] == "unverified" else spec["soc_family"]
             path = os.path.join(assets_dir, file_name)
             try:
-                report = verify_asset(extractor, path, soc_family=family)
+                report = verify_asset(
+                    extractor, path, soc_family=family, vivo=spec.get("vivo", False)
+                )
             except OSError:
                 problems.append(f"{release}: hand-finished asset unreadable")
                 continue
@@ -995,7 +1010,8 @@ def main():
                 continue
             try:
                 asset_report = verify_asset(
-                    extractor, asset_path, entry["soc_family"], entry["devices"]
+                    extractor, asset_path, entry["soc_family"], entry["devices"],
+                    vivo=entry["vivo"],
                 )
             except Exception as error:  # noqa: BLE001
                 entry["reasons"] = [f"asset verification failed: {error}"]

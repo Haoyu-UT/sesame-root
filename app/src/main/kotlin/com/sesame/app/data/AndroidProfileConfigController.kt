@@ -71,6 +71,8 @@ internal class AndroidProfileConfigController(
      * load must come from xbl_config/uefi. Injectable so host tests pin it.
      */
     private val socName: String = DeviceIdentity.socName(),
+    /** vivo/iQOO phone: guard-neutralising routes require `kptr_restrict`. */
+    private val vivoDevice: Boolean = DeviceIdentity.isVivo(),
     /** Pins the source for an editor session; null follows the stored choice. */
     forcedSelection: ProfileSelection? = null,
 ) : ProfileConfigController {
@@ -92,6 +94,7 @@ internal class AndroidProfileConfigController(
                 socFamily = socFamilyOf(socName),
                 devices = deviceCandidates,
                 requireStride = requireStride,
+                vivo = vivoDevice,
             ),
         )
 
@@ -158,7 +161,6 @@ internal class AndroidProfileConfigController(
             module = module,
             invalidPaths = invalidPaths,
             slideLeak = ProfileResolver.hasSlideLeak(full),
-            hasKptrRestrictSymbol = ProfileResolver.hasKptrRestrictSymbol(full),
         )
     }
 
