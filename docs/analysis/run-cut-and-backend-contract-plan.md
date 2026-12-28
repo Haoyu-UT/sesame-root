@@ -288,11 +288,13 @@ operation/endgame fields).
 
 **Per-backend translation** is a thin front end mapping the document onto each backend's existing
 internal config; no attack code changes. `mode` → timer internal endgame: `timer` + `handoff` =
-the current `fake` mode, `timer_kdp` + `handoff` = `kdp`, and `timer`/`timer_kdp` + `shell` = the
+the current `fake` mode, `timer_kdp` + `handoff` = `kdp`, and `timer` + `shell` = the
 fake endgame with a shell arm in the stage script: after the fake path's pointer SELinux write
 and the stage script's policy repair it runs `exec /system/bin/sh -i` instead of `handoff_run`,
 never restores enforcing, and the parent stays parked as the fake-cred holder (reporting its
-verdict record when the shell exits). The non-fake real-cred `shell` positional mode is retired:
+verdict record when the shell exits). `timer_kdp` + `shell` is refused: the KDP endgame runs
+through the detached UMH helper and has no interactive terminal. The non-fake real-cred `shell`
+positional mode is retired:
 it leaves SELinux enforcing in the `u:r:shell:s0` domain, so uid 0 alone does not make it a
 usable shell. GhostLock: `ghostlock` = full chain, `dirtyfrag` = W1-only, `dirtyfrag_stage` =
 the `--dirtyfrag <plan>` stage; `shell` is the existing root-shell relay (policy repaired,
@@ -439,7 +441,8 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
    duplicated in the app and `execute.sh`.
 4. **Decided (2026-12-28):** timer `shell` runs through the fake endgame with a shell arm in the
    stage script, so both engines leave SELinux permissive with the repaired policy until reboot;
-   the non-fake real-cred `shell` positional mode is retired.
+   `timer_kdp` + `shell` is refused (the KDP endgame runs through the detached UMH helper); the
+   non-fake real-cred `shell` positional mode is retired.
 5. `module` in the CLI: refuse (recommended, bundled-only + app staging); add only if a CLI module
    flow is ever needed.
 6. Diagnostics (`probe`/`leak`/`ids`/`--probe-stride`) stay outside `--run` in this change

@@ -41,6 +41,7 @@ CXX_SRCS := \
   core/route/compat_carrier.cpp \
   core/memory/payload_builder.cpp \
   core/session/runtime_config.cpp \
+  core/session/run_document.cpp \
   core/session/cpu_select.cpp \
   core/profile/json_profile.cpp \
   core/support/util.cpp \
@@ -223,7 +224,8 @@ NATIVE_HOST_TESTS := \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
-  carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test guard_driver_test
+  carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test guard_driver_test \
+  run_document_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -324,6 +326,11 @@ $(HOST_BUILD_DIR)/route_status_test: core/tests/route_status_test.cpp core/route
 $(HOST_BUILD_DIR)/runtime_time_test: core/tests/runtime_time_test.cpp core/support/time.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore $< -o $@
+
+$(HOST_BUILD_DIR)/run_document_test: core/tests/run_document_test.cpp core/session/run_document.cpp core/session/run_document.hpp core/profile/json.c core/profile/json.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/run_document_test_json.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/run_document_test.cpp core/session/run_document.cpp $(HOST_BUILD_DIR)/run_document_test_json.o -o $@
 
 $(HOST_BUILD_DIR)/runtime_config_test: core/tests/runtime_config_test.cpp core/session/runtime_config.h core/vrko/vrko_tag.c core/vrko/vrko_tag.h
 	@mkdir -p $(HOST_BUILD_DIR)

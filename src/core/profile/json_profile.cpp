@@ -242,6 +242,9 @@ namespace ghostlock::json_profile {
         const char *const kTopKeys[] = {
             "schema_version", "release", "mode",        "safe_mode",
             "devices",        "kernel",  "ghostlock",   "timer",
+            /* The run contract's envelope (--run): read by run_document.cpp. */
+            "backend",        "endgame", "work",        "handoff",
+            "stage",          "status_record",
         };
         const char *const kKernelKeys[] = {
             "image_base", "symbols", "struct", "heap", "dirtyfrag", "kdp",

@@ -625,9 +625,9 @@ fn validate_mode_rules(mode: &str, kdp: bool, request: &CutRunRequest) -> Result
             "--stage-plan applies only to mode dirtyfrag_stage",
         ));
     }
-    if request.endgame == "shell" && !matches!(mode, "ghostlock" | "timer" | "timer_kdp") {
+    if request.endgame == "shell" && !matches!(mode, "ghostlock" | "timer") {
         return Err(ExtractError::new(format!(
-            "endgame=shell is available for ghostlock, timer and timer_kdp (not {mode})"
+            "endgame=shell is available for ghostlock and timer (not {mode})"
         )));
     }
     if !matches!(mode, "ghostlock" | "dirtyfrag")

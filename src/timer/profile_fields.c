@@ -99,6 +99,9 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
     static const char *const top_keys[] = {
         "schema_version", "release", "mode", "safe_mode",
         "devices",        "kernel",  "ghostlock", "timer",
+        /* The run contract's envelope (--run). */
+        "backend",        "endgame", "work",        "handoff",
+        "stage",          "status_record",
     };
     static const char *const timer_keys[] = {
         "trigger", "match_bits", "sites", "object_size", "task_alloc_size",
