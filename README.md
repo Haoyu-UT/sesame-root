@@ -215,10 +215,17 @@ the quotes if it contains parentheses (for example
    kernel or build (the extractor warns when the image release differs from
    the running kernel).
 
-### 3. Run GhostLock with the generated profile
+### 3. Run with the generated profile
 
-`execute.sh` runs the direct GhostLock chain (a profile with a `ghostlock`
-block; timer-only profiles are driven through the app/Shizuku).
+`execute.sh` validates the profile, cuts the selected pipeline into a run
+document and starts the backend it names. Both pipelines work from the CLI:
+GhostLock and the timer route (timer-only profiles included). For a handoff run
+it resolves the installed root manager (a KernelSU-family manager with a
+late-load `ksud`, or Magisk), prompts when more than one is feasible, and
+stages the chosen payload for this shell. `--shell` (or `--endgame shell`)
+skips the manager handoff and drops to an interactive uid-0 shell after the
+SELinux repair; SELinux stays permissive until reboot, so run it from an
+interactive `adb shell`.
 
 1. If the profile was generated on another machine, push it to the phone
    (when generated on this device it is already at this path):
@@ -227,20 +234,10 @@ block; timer-only profiles are driven through the app/Shizuku).
    adb push profile.conf /data/local/tmp/sesame/profile.conf
    ```
 
-2. If no KernelSU-family manager app is installed, push a late-load-capable
-   `ksud` to `/data/local/tmp/ksud` (the script checks
-   `/data/local/tmp/sesame/work/ksud` first):
-
-   ```sh
-   unzip -p <manager.apk> lib/arm64-v8a/libksud.so > ksud
-   adb push ksud /data/local/tmp/ksud
-   adb shell chmod 755 /data/local/tmp/ksud
-   ```
-
-   The manager APK does not need to be installed; its `libksud.so` must support
-   `late-load --kmi ... --allow-shell` and carry the `_kernelsu.ko` for the
-   device's KMI. When `execute.sh` prompts for the KernelSU ksud path, press
-   Enter to accept `/data/local/tmp/ksud` (or enter another executable path).
+2. Install a supported root manager app if none is installed: a KernelSU-family
+   manager whose `libksud.so` supports `late-load --kmi ... --allow-shell` and
+   carries the `_kernelsu.ko` for the device's KMI, or Magisk. The script reads
+   the installed packages itself; there is no separate ksud path prompt.
 
 3. Open an interactive shell and run it:
 
@@ -250,10 +247,16 @@ block; timer-only profiles are driven through the app/Shizuku).
    sh assets/cli/execute.sh /data/local/tmp/sesame/profile.conf
    ```
 
-4. On success the script prints `handoff: ok` and `GhostLock exited code=0`;
-   `su` works until the next reboot. Logs are written to
-   `/data/local/tmp/sesame/work/execute.log` and kernel debug output under
-   `/data/local/tmp/sesame/work/debug/`.
+   Pass `--shell` after `execute.sh` for the root-shell endgame. Route, carrier
+   and lock-source choices are prompted when the profile offers more than one;
+   `--route`, `--carrier`, `--lock-source` and `--mode` pass the same answers as
+   flags.
+
+4. On success a handoff run prints `handoff: ok` and exits with code 0; `su`
+   works until the next reboot. A timer run prints `timer verdict=0` (the timer
+   stays parked until reboot; code 2 means a parked failure, 4 a layout loss, 5
+   a timing miss). Logs are written to `/data/local/tmp/sesame/work/execute.log`
+   and kernel debug output under `/data/local/tmp/sesame/work/debug/`.
 
 Delete `/data/local/tmp/sesame` when you no longer need the CLI bundle.
 

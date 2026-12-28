@@ -10,12 +10,13 @@ KernelSU 模块加载。内核按精确 `uname -r` 匹配 HOCON profile，未匹
 | --------- | ------------------- | ------------------------------------------------------------------------------------------ |
 | Android   | `app/`              | Kotlin/Compose UI、HOCON profile 解析/合并/覆盖、Shizuku UserService、日志                 |
 | Native    | `src/core/`         | C++23 攻击 runtime，产物 `build/native/ghostlock`                                          |
-| Extractor | `tools/extract_rs/` | Rust；boot.img / OTA / URL → `--format conf`（flatten GLK profile）/ `--format json`（v1） |
+| Extractor | `tools/extract_rs/` | Rust；镜像/OTA/URL → profile；`--verify-profile`（校验）、`--cut-run`（切 run 文档）、`--resolve-handoff`（交接解析） |
 
-- Native 不是 JNI：`libghostlock.so` 是可执行 ELF，由 Kotlin `ProcessBuilder` 启动。
-  CLI：`--ghostlock-app-call`（stdin GLK1）/ `--load-prebuilt-profile <bin>`
-  （无参数的 v1 `offsets.json` 入口已移除）。入口细节见
-  `docs/analysis/native-entrypoint-plan.md`（git 历史）。
+- Native 不是 JNI：`libghostlock.so` / `libtimer.so` 是可执行 ELF，由 Kotlin
+  `ProcessBuilder` 或 CLI 以 `--run <run.json>` 启动（统一 run 契约：mode /
+  endgame / backend / work / handoff / stage / status_record；stderr 记录
+  `GLKVERDICT 1 <code>`）。`--load-prebuilt-profile <json>` 仅供 QEMU 台架。
+  设计与迁移见 `docs/analysis/run-cut-and-backend-contract-plan.md`。
 - 内置 profile 在 `app/src/main/assets/kernel_profiles/`：`index.conf` 索引、
   `<uname-r>.conf` 每 release 一份、`execution-*.conf` 公共/分 route 调参、
   `credential-6x.conf`、`kernelsnitch-6x.conf`。格式为 HOCON（支持 `include`）。

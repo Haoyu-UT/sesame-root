@@ -1,6 +1,6 @@
 # Run cut, shared handoff resolution, and the backend run contract — plan
 
-**Status:** approved 2026-12-28; implementation started (batches in §6).
+**Status:** implemented 2026-12-28 (batches 1–6; host gates green; device gates pending).
 **Level:** L — run-envelope format (transport document), cross Native↔Kotlin contract, extractor
 CLI, handoff resolution ownership.
 
@@ -265,7 +265,7 @@ with the new keys):
 | `endgame` | `handoff` (default when absent) \| `shell` | `GHOSTLOCK_ROOT_SHELL`, positional `shell` |
 | `handoff` | `{ "targets": [ { "kind": "ksu"\|"magisk", "package": "...", "source": "<staged path>", "kmi": "<kmi>"\|null } ] }` | `GHOSTLOCK_HANDOFF_TARGETS`/sidecar, `--handoff-targets <file>` |
 | `work` | `{ "dir", "debug", "ksu_log", "run_dir", "tuning", "guard_assets" }` (nullable leaves; `guard_assets` is the runner-staged vendor-guard helper dir) | `GHOSTLOCK_HOME/TMPDIR/HOME/RUN_DIR/KSU_LOG`, `--dump-kernel-log`, `--tuning`, `GHOSTLOCK_GUARD_HELPER_DIR`, `GHOSTLOCK_SGPATCH_DIR` |
-| `stage` | `{ "plan": "<path>", "variant": "full"\|"noshell"\|"noscript" }` | `--dirtyfrag <plan> --dirtyfrag-mode` (mode `dirtyfrag_stage`) |
+| `stage` | `{ "plan": "<path>", "variant": "full"\|"noshell"\|"noscript"\|"aux-install"\|"laterestore" }` | `--dirtyfrag <plan> --dirtyfrag-mode` (mode `dirtyfrag_stage`; `aux-install` is the app-only module pipeline first step, `laterestore` the debug diagnostic) |
 | `status_record` | bool (runner-filled) | `--enable-status-record` |
 | `backend` | `libghostlock.so` \| `libtimer.so` — written by the cut from its one operation table | the dispatcher's if-chains |
 
@@ -462,3 +462,28 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
 - No changes to attack internals, root-script contents (each backend keeps its own script writer)
   or the handoff scripts' behaviour — only the inputs come from the run document.
 - No unification of the timer and GhostLock engines; the contract sits at the boundary.
+
+## 10. Implementation notes (2026-12-28)
+
+- `stage.variant` gains `aux-install` (the module pipeline's app-only first step) and
+  `laterestore` (the debug-only DirtyFrag diagnostic) so the module pipeline runs under the
+  run contract instead of the deleted `--dirtyfrag` flags.
+- The app-only module pipeline keeps `GHOSTLOCK_MODULE_KO` in the child environment: it is the
+  staged switch module whose `.modinfo` the root script reads for the end-of-run unload, and the
+  module pipeline is outside the CLI contract.
+- Raw lab inputs retained for the QEMU harness only: `GHOSTLOCK_VRKO_TAG_CLEAR` /
+  `GHOSTLOCK_VRKO_SELINUX_BLOCK` (ghostlock) and `--vr-tag-clear` (timer). No app, service or CLI
+  caller sets them; both backends use Auto by default, and the run document carries no vr.ko
+  field.
+- `--load-prebuilt-profile <json>` remains for the QEMU harness (`scripts/qemu-ghostlock-full*`);
+  no product caller uses it. The stride-probe diagnostic now writes a minimal run envelope and
+  invokes `--run <run.json> --probe-stride`.
+- Host gate record: extractor tests (322 lib + CLI integration) green; `:profile-core:test` and
+  `:app:testDebugUnitTest` green (337 tests); `tools/test_execute_cli.py` (stub-backend scripted
+  tests of `execute.sh`: timer/goldlock shell endgames, no-manager refusal, one manager, prompt
+  pass-through) all pass; `:app:assembleDebug` builds; `make -C src ghostlock`,
+  `timer`, `lint-tidy`, `native-host-tests` green; `cmp_disasm.py` against pre-change `9cf807ec`:
+  instruction counts unchanged for all five present targets (owner 181, waiter 446, consumer 495,
+  do_kernel5 386, do_one_write 211); the verdict FAIL is the known missing-symbol control
+  (`run_main_route_threads`, `multicast_*_worker` absent in both binaries). `ship_golden_profiles.py
+  --check` clean. Device gates (§5.2) remain open.

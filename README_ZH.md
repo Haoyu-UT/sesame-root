@@ -183,10 +183,15 @@ APK 内也附带命令行前端，无需打开 App 界面即可生成配置并�
    配置针对当前运行的内核测量，请勿用于其他内核或系统版本
    （镜像 release 与本机内核不一致时提取器会给出警告）。
 
-### 3. 使用生成的配置运行 GhostLock
+### 3. 使用生成的配置运行
 
-`execute.sh` 用于直接运行 GhostLock 链路（需要包含 `ghostlock` 块的配置；
-仅定时器配置仍通过 App/Shizuku 运行）。
+`execute.sh` 会校验配置、把选中的链路切分为运行文档，并启动文档指定的后端。
+CLI 同时支持 GhostLock 与定时器链路（包括仅定时器的配置）。交接模式下，脚本
+会从已安装的应用中解析可用的 root 管理器（支持 late-load 的 KernelSU 系列
+管理器，或 Magisk）；有多个可用目标时会提示选择，并为当前 shell 准备好所选
+载荷。`--shell`（或 `--endgame shell`）会跳过管理器交接，在 SELinux 修复后
+进入交互式 uid-0 shell；SELinux 在重启前保持 permissive，请在交互式
+`adb shell` 中运行。
 
 1. 如配置是在另一台电脑上生成的，请推送到手机（在本机生成时已在此路径）：
 
@@ -194,20 +199,10 @@ APK 内也附带命令行前端，无需打开 App 界面即可生成配置并�
    adb push profile.conf /data/local/tmp/sesame/profile.conf
    ```
 
-2. 若手机上未安装 KernelSU 系列管理器 App，请把支持 late-load 的 `ksud`
-   推送到 `/data/local/tmp/ksud`（脚本会先检查
-   `/data/local/tmp/sesame/work/ksud`）：
-
-   ```sh
-   unzip -p <manager.apk> lib/arm64-v8a/libksud.so > ksud
-   adb push ksud /data/local/tmp/ksud
-   adb shell chmod 755 /data/local/tmp/ksud
-   ```
-
-   无需安装该管理器 APK；其 `libksud.so` 必须支持
-   `late-load --kmi ... --allow-shell`，并内嵌当前内核 KMI 对应的
-   `_kernelsu.ko`。`execute.sh` 提示输入 KernelSU ksud 路径时，直接回车使用
-   `/data/local/tmp/ksud`（或输入其他可执行路径）。
+2. 若手机上没有安装受支持的 root 管理器 App，请先安装：其 `libksud.so`
+   需支持 `late-load --kmi ... --allow-shell` 并内嵌当前内核 KMI 对应的
+   `_kernelsu.ko` 的 KernelSU 系列管理器，或 Magisk。脚本会自行读取已安装的
+   应用包，不再提示输入 ksud 路径。
 
 3. 进入交互式 shell 并运行：
 
@@ -217,8 +212,13 @@ APK 内也附带命令行前端，无需打开 App 界面即可生成配置并�
    sh assets/cli/execute.sh /data/local/tmp/sesame/profile.conf
    ```
 
-4. 成功后脚本会输出 `handoff: ok` 和 `GhostLock exited code=0`；
-   `su` 在下次重启前可用。日志位于
+   需要 root shell 结局时在 `execute.sh` 后加 `--shell`。配置提供多个可选项时，
+   脚本会提示选择路线、载体与锁来源；也可以用 `--route`、`--carrier`、
+   `--lock-source` 与 `--mode` 直接给出答案。
+
+4. 交接运行成功时会输出 `handoff: ok` 且退出码为 0；`su` 在下次重启前可用。
+   定时器运行会输出 `timer verdict=0`（工具在下次重启前保持驻留；退出码 2 表示
+   驻留失败，4 表示布局丢失，5 表示时序未命中）。日志位于
    `/data/local/tmp/sesame/work/execute.log`，内核调试输出位于
    `/data/local/tmp/sesame/work/debug/`。
 
