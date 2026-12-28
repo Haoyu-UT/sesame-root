@@ -6529,6 +6529,13 @@ static unsigned long long leak_cred(unsigned char *raw,
                     av[n++] = (char *)"--profile";
                     av[n++] = (char *)g_profile_path;
                 }
+                if (g_run_mode)
+                {
+                    /* The run contract's stage script lives in the run work
+                     * dir; the child re-execs and loses the parsed run doc. */
+                    av[n++] = (char *)"--stage-script";
+                    av[n++] = g_stage_script;
+                }
                 if (g_guard_neutralise)
                 {
                     if (g_guard_neutralise_auto)
@@ -7505,6 +7512,17 @@ static int timer_main(int argc, char **argv)
         {
             profile_path = argv[argi] + 10;
             argi++;
+            continue;
+        }
+        if (!strcmp(argv[argi], "--stage-script") && argi + 1 < argc)
+        {
+            /* Internal (run-contract wait child): the parent already wrote
+             * the stage script and its sidecar; the re-exec'd child must run
+             * that path, not the legacy default. */
+            if (strlen(argv[argi + 1]) < sizeof g_stage_script)
+                snprintf(g_stage_script, sizeof g_stage_script, "%s",
+                         argv[argi + 1]);
+            argi += 2;
             continue;
         }
         if (!strcmp(argv[argi], "--tuning") && argi + 1 < argc)
