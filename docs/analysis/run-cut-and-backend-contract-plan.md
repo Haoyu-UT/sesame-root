@@ -95,6 +95,9 @@ Decisions aligned with the operator (2026-12-28):
 - **Vendor-guard neutralisation is not a user option** (2026-12-28): `hooks_defend` neutralisation,
   SecureGuard `sgpatch` and the per-KMI helper modules are automatic, runner-staged behaviour —
   no CLI flag and no UI control for them.
+- **vr.ko is not a user option either** (2026-12-28): the GUI's vr.ko anti-root countermeasures
+  screen and its two stored preferences (`vr_ko_tag_clear`, `vrko_selinux_block`) are removed in
+  this change; the app and the CLI always pass `auto`, and the native keeps its Auto resolution.
 - **Same shape as the two earlier refactors** (one extractor/one document; one verifier): one
   owner, thin callers, no mirrors; one document for every engine.
 
@@ -259,7 +262,7 @@ with the new keys):
 | `endgame` | `handoff` (default when absent) \| `shell` | `GHOSTLOCK_ROOT_SHELL`, positional `shell` |
 | `handoff` | `{ "targets": [ { "kind": "ksu"\|"magisk", "package": "...", "source": "<staged path>", "kmi": "<kmi>"\|null } ] }` | `GHOSTLOCK_HANDOFF_TARGETS`/sidecar, `--handoff-targets <file>` |
 | `work` | `{ "dir", "debug", "ksu_log", "run_dir", "tuning", "guard_assets" }` (nullable leaves; `guard_assets` is the runner-staged vendor-guard helper dir) | `GHOSTLOCK_HOME/TMPDIR/HOME/RUN_DIR/KSU_LOG`, `--dump-kernel-log`, `--tuning`, `GHOSTLOCK_GUARD_HELPER_DIR`, `GHOSTLOCK_SGPATCH_DIR` |
-| `vrko` | `{ "tag_clear": "auto"\|"on"\|"off", "selinux_block": "<wire>"\|null }` (runner-filled: the app passes its existing user setting, the CLI `auto` — not a CLI option) | `GHOSTLOCK_VRKO_*`, `--vr-tag-clear` |
+| `vrko` | `{ "tag_clear": "auto", "selinux_block": "auto" }` (runner-filled; fixed to `auto` — no CLI flag and no GUI option) | `GHOSTLOCK_VRKO_*`, `--vr-tag-clear` |
 | `stage` | `{ "plan": "<path>", "variant": "full"\|"noshell"\|"noscript" }` | `--dirtyfrag <plan> --dirtyfrag-mode` (mode `dirtyfrag_stage`) |
 | `status_record` | bool (runner-filled) | `--enable-status-record` |
 | `backend` | `libghostlock.so` \| `libtimer.so` — written by the cut from its one operation table | the dispatcher's if-chains |
@@ -395,7 +398,9 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
    front-end manifests; port the Kotlin tests; CLI prompt rules.
 5. **Switch callers, delete old paths.** App: `ProcessBuilder` → `backend --run run.json`
    (`--ghostlock-app-call` stdin frame, `--w1-only`, `--dirtyfrag` flags, env handoff,
-   `GHOSTLOCK_ROOT_SHELL`, `renderTimerDocument`, `runTimerBlocking` whitelist removed). CLI:
+   `GHOSTLOCK_ROOT_SHELL`, `renderTimerDocument`, `runTimerBlocking` whitelist removed); the GUI
+   vr.ko options screen and its preferences are removed and the app passes `auto` (done ahead of
+   this batch, 2026-12-28). CLI:
    `execute.sh` → cut → resolver → `backend --run` (`detect_ksud`, `--resolve-profile` removed).
    `ProfileTransport` remains only where export still needs it, with a parity test.
 6. **Docs.** `execute.sh` usage, `AGENTS.md` entrypoint section, README/CLI notes.
@@ -434,6 +439,8 @@ Fresh boot per run on the diting (`5.10.236`, has both a GhostLock and a timer r
    by `--run <file>`).
 8. Vendor-guard options are not exposed (operator decision, 2026-12-28): no CLI flags or UI for
    `hooks_defend`/`sgpatch`; the contract carries only the runner-filled defaults and asset dirs.
+   vr.ko follows the same rule: its GUI options screen and preferences are removed in this
+   change and both front ends pass `auto`.
 
 ## 9. Non-goals
 
