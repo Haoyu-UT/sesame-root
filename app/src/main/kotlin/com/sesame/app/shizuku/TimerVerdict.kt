@@ -29,8 +29,13 @@ internal object TimerVerdict {
      * planting anything. */
     const val LayoutLost = 4
 
-    /** The run never reached the tool (Shizuku not ready or the UserService failed). */
+    /** The run never reached the tool for a local preflight reason (e.g. no profile). */
     const val NotStarted = -2
+
+    /** Shizuku is not running or its UserService never connected. The tool never
+     * ran and the boot is clean (PrefTimerAttemptBoot must be cleared). Negative
+     * and disjoint from native GLKVERDICT codes (0..5). */
+    const val ShizukuUnavailable = -3
 
     /**
      * A hold-short timing miss that could not be resolved: the tool's

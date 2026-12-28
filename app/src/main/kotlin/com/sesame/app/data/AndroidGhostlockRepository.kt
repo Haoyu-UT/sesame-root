@@ -1182,7 +1182,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                 archivedLog,
             )
         }
-        if (code == TimerVerdict.NotStarted) {
+        if (code == TimerVerdict.NotStarted || code == TimerVerdict.ShizukuUnavailable) {
             /* Shizuku was not ready / the tool never launched: the boot is
              * clean again (no parked process to hold a page or zombies). */
             runCatching { preferences.edit { remove(PrefTimerAttemptBoot) } }
