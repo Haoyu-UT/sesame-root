@@ -192,8 +192,14 @@ void pipe_rw_trace_off(struct pipe_rw *p)
     (void) p;
 }
 
+int umh_core_host_restorable(const struct umh_core_facts *f)
+{
+    (void) f;
+    return 0;
+}
+
 int umh_core_queue(const struct umh_core_io *io,
-                   const struct umh_core_facts *f, uint64_t text_base,
+                   struct umh_core_facts *f, uint64_t text_base,
                    uint64_t path, uint64_t arg0, uint64_t arg1, uint64_t arg2,
                    uint64_t argv_alias, uint64_t comp_alias,
                    uint64_t envp_alias)
@@ -211,12 +217,13 @@ int umh_core_queue(const struct umh_core_io *io,
     return -1;
 }
 
-void umh_core_restore(const struct umh_core_io *io,
-                      const struct umh_core_facts *f, uint64_t text_base)
+int umh_core_restore(const struct umh_core_io *io,
+                     struct umh_core_facts *f, uint64_t text_base)
 {
     (void) io;
     (void) f;
     (void) text_base;
+    return 0;
 }
 
 } // extern "C"

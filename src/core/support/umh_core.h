@@ -40,10 +40,16 @@ struct umh_core_host {
     /* Image offset of the static work item (subprocess_info starts here). */
     uint64_t symbol;
     uint8_t restorable;
-    /* Original field values (image offsets; 0 = NULL) and which fields the
-     * profile states (an absent original is not restorable). */
+    /* Original field values and which fields are known. Before queueing:
+     * image offsets (0 = NULL) from the profile. umh_core_queue() overwrites
+     * original[] with the LIVE qwords read via read64 before touching the
+     * host and sets live_originals=1, so restore writes exact bits back. */
     uint8_t has[UMH_FIELD_COUNT];
     uint64_t original[UMH_FIELD_COUNT];
+    /* Internal state maintained by umh_core_queue/restore; zero-init by
+     * callers (memset / {}). queued=1 once any host field may be modified. */
+    uint8_t live_originals;
+    uint8_t queued;
 };
 
 struct umh_core_facts {
@@ -63,15 +69,28 @@ struct umh_core_facts {
 /* Patch the host item. `path`/`arg0..2` are the kernel addresses the helper
  * reads its strings from; the argv array and completion live at argv_alias /
  * comp_alias and envp_alias is the envp pointer (0 = NULL, the pty wrapper
- * shape). Returns 0 when every store read back; -1 otherwise. */
-int umh_core_queue(const struct umh_core_io *io, const struct umh_core_facts *f,
+ * shape).
+ * Fail-closed before any host write: refuses hosts whose restorable flag or
+ * has[] say a field cannot be restored, or whose live original qwords cannot
+ * all be read via read64 (returns -2 = refused before any write).
+ * Returns 0 when every store read back; -1 on a patch write failure (with
+ * host.queued=1 so restore still writes back the live originals). */
+/* Non-zero when profile says every overwritten field has a restorable original. */
+int umh_core_host_restorable(const struct umh_core_facts *f);
+
+int umh_core_queue(const struct umh_core_io *io, struct umh_core_facts *f,
                    uint64_t text_base, uint64_t path, uint64_t arg0,
                    uint64_t arg1, uint64_t arg2, uint64_t argv_alias,
                    uint64_t comp_alias, uint64_t envp_alias);
 
-/* Best-effort restore of every field the profile carries an original for. */
-void umh_core_restore(const struct umh_core_io *io,
-                      const struct umh_core_facts *f, uint64_t text_base);
+/* Restore every host field with write+readback verification. When queue
+ * captured live originals they are written back verbatim. Data fields are
+ * restored first and work.func LAST so the work item never runs with a new
+ * callback over half-restored fields. Attempts ALL fields even if one fails.
+ * Returns 0 when everything verified (or nothing was queued), -1 on any
+ * unverified restore (caller must not report clean success). */
+int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,
+                     uint64_t text_base);
 
 #ifdef __cplusplus
 }

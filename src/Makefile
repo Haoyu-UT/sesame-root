@@ -225,7 +225,7 @@ NATIVE_HOST_TESTS := \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
   carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test guard_driver_test \
-  run_document_test
+  run_document_test umh_core_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -331,6 +331,11 @@ $(HOST_BUILD_DIR)/run_document_test: core/tests/run_document_test.cpp core/sessi
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/run_document_test_json.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/run_document_test.cpp core/session/run_document.cpp $(HOST_BUILD_DIR)/run_document_test_json.o -o $@
+
+$(HOST_BUILD_DIR)/umh_core_test: core/tests/umh_core_test.cpp core/support/umh_core.c core/support/umh_core.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Wconversion -Wsign-conversion -Icore -c core/support/umh_core.c -o $(HOST_BUILD_DIR)/umh_core_test_core.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/umh_core_test.cpp $(HOST_BUILD_DIR)/umh_core_test_core.o -o $@
 
 $(HOST_BUILD_DIR)/runtime_config_test: core/tests/runtime_config_test.cpp core/session/runtime_config.h core/vrko/vrko_tag.c core/vrko/vrko_tag.h
 	@mkdir -p $(HOST_BUILD_DIR)
