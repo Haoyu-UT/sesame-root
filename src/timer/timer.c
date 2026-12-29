@@ -67,6 +67,7 @@
 #include "kbuilds.h"
 #include "profile_fields.h"
 #include "profile/json.h"
+#include "handoff/handoff_options.h"
 #include "support/cpu_alloc.h"
 #include "support/cpu_facts.h"
 #include "support/cpu_pin.h"
@@ -215,6 +216,8 @@ static char g_work_dir[512] = "/data/local/tmp";
 static char g_sgpatch_dir[512];
 static int g_run_mode;
 static int g_safe_mode;
+static char g_handoff_options_kv[1024] = "CLEAN_LATE_LOAD='0'\n";
+static char g_handoff_assets_dir[512];
 static int g_shell_endgame;
 static char g_run_targets[HANDOFF_MAX_TARGETS][HANDOFF_TARGET_MAX];
 static int g_run_target_count;
@@ -3700,11 +3703,11 @@ static void build_payload(unsigned char *buf, size_t off,
 }
 
 /*
- * The sidecar the shared handoff core reads (`$0.conf`): the target list the
+ * The parameter file the shared handoff core reads (`$0.conf`): the target list the
  * service staged, plus the parameters the core and its timer wrapper need.
  * The fake-cred child has a fixed envp[], so nothing can ride the environment.
  */
-static void write_handoff_sidecar(const char *script)
+static void write_handoff_param_file(const char *script)
 {
     char path[256];
     char lines[HANDOFF_MAX_TARGETS][HANDOFF_TARGET_MAX];
@@ -3759,6 +3762,11 @@ static void write_handoff_sidecar(const char *script)
     for (int i = 0; i < count; i++)
         fprintf(out, "%s\n", lines[i]);
     fprintf(out, "'\n");
+    if (!strchr(g_handoff_assets_dir, '\''))
+        fprintf(out, "HANDOFF_ASSETS_DIR='%s'\n", g_handoff_assets_dir);
+    else
+        fprintf(out, "HANDOFF_ASSETS_DIR=''\n");
+    fputs(g_handoff_options_kv, out);
     /* The SecureGuard patch directory the service staged (plan §17): the core's
      * sgpatch_load reads it; an unset or quote-bearing value is written empty,
      * where the core logs `staged=none` and continues. */
@@ -3849,7 +3857,7 @@ static void write_ksu_script(void)
     }
     fclose(out);
     (void)chmod(g_stage_script, 0755);
-    write_handoff_sidecar(g_stage_script);
+    write_handoff_param_file(g_stage_script);
     /* Pre-create the handoff log writable by both the fake-cred worker (root)
      * and this parent (shell uid), which reads it after the worker exits. */
     {
@@ -3877,7 +3885,7 @@ static int write_kdp_script(void)
     fputs("\nhandoff_run\n", out);
     fclose(out);
     (void)chmod(g_stage_script, 0755);
-    write_handoff_sidecar(g_stage_script);
+    write_handoff_param_file(g_stage_script);
     return 0;
 }
 
@@ -7115,6 +7123,7 @@ struct timer_run_doc
     char endgame[16];
     char work_dir[512];
     int has_work_dir;
+    char handoff_options_kv[1024];
     char guard_assets[512];
     char tuning[512];
     int target_count;
@@ -7176,6 +7185,7 @@ static int parse_timer_run_document(const char *path, struct timer_run_doc *out,
         err[0] = '\0';
     memset(out, 0, sizeof *out);
     snprintf(out->endgame, sizeof out->endgame, "handoff");
+    snprintf(out->handoff_options_kv, sizeof out->handoff_options_kv, "CLEAN_LATE_LOAD='0'\n");
     f = fopen(path, "rb");
     if (!f)
         return run_doc_fail(err, errlen, "run: cannot open %s (errno=%d)", path,
@@ -7301,7 +7311,7 @@ static int parse_timer_run_document(const char *path, struct timer_run_doc *out,
         v = gl_json_get(root, "handoff");
         if (v && v->type != GL_JSON_NULL)
         {
-            static const char *const hkeys[] = {"targets"};
+            static const char *const hkeys[] = {"targets", "options"};
             static const char *const tkeys[] = {"kind", "package", "source", "kmi"};
             const struct gl_json_value *targets;
 
@@ -7310,7 +7320,12 @@ static int parse_timer_run_document(const char *path, struct timer_run_doc *out,
                 run_doc_fail(err, errlen, "run: handoff is not an object");
                 break;
             }
-            if (gl_json_check_keys(v, hkeys, 1, "handoff", err, errlen) != 0)
+            if (gl_json_check_keys(v, hkeys, 2, "handoff", err, errlen) != 0)
+                break;
+            if (handoff_options_render_kv(gl_json_get(v, "options"),
+                                          out->handoff_options_kv,
+                                          sizeof out->handoff_options_kv,
+                                          err, errlen) != 0)
                 break;
             targets = gl_json_get(v, "targets");
             if (targets && targets->type != GL_JSON_NULL)
@@ -7676,6 +7691,8 @@ static int timer_main(int argc, char **argv)
             return 1;
         }
         g_run_mode = 1;
+        snprintf(g_handoff_options_kv, sizeof g_handoff_options_kv, "%s", rd.handoff_options_kv);
+        snprintf(g_handoff_assets_dir, sizeof g_handoff_assets_dir, "%s", rd.guard_assets);
         verdict_stderr = 1;
         profile_path = run_path;
         if (rd.has_work_dir)

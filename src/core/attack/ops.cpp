@@ -303,13 +303,15 @@ namespace ghostlock::attack {
      * process environment: the DirtyFrag init shell does not inherit ours and
      * the timer's fake-cred child has a fixed envp[]. `$0`-derived by the core.
      * Values here are the app's transport list already staged for this uid. */
-    void write_handoff_sidecar(void) {
+    void write_handoff_param_file(void) {
         const auto &cfg = config::runtime_config_snapshot();
         std::string text;
         text += "HOME_DIR=" + shell_quote(cfg.home_dir) + "\n";
         text += "LOG=" + shell_quote(cfg.ksu_log_path) + "\n";
         text += std::string("SAFE_MODE=") +
                 (session::g_exploit_session.profile.safe_mode() ? "1" : "0") + "\n";
+        text += "HANDOFF_ASSETS_DIR=" +
+                shell_quote(config::handoff_assets_dir_snapshot()) + "\n";
         text += "VRKO_SELINUX_BLOCK=" +
                 shell_quote(config::vr_ko_mode_name(cfg.vrko_selinux_block)) + "\n";
         text += "MODULE_PATH=" + shell_quote(cfg.module_path) + "\n";
@@ -322,14 +324,15 @@ namespace ghostlock::attack {
             targets += cfg.handoff_targets[i];
         }
         text += "TARGETS=" + shell_quote(targets) + "\n";
+        text += config::handoff_options_kv_snapshot();
         const std::string path = cfg.root_script_path + ".conf";
         support::UniqueFd fd(open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
         if (!fd.valid()) {
-            pr_warning("open handoff sidecar failed path=%s errno=%d\n", path.c_str(), errno);
+            pr_warning("open handoff param file failed path=%s errno=%d\n", path.c_str(), errno);
             return;
         }
         if (write(fd.get(), text.data(), text.size()) != static_cast<ssize_t>(text.size())) {
-            pr_warning("write handoff sidecar failed errno=%d\n", errno);
+            pr_warning("write handoff param file failed errno=%d\n", errno);
         }
     }
 
@@ -803,7 +806,7 @@ namespace ghostlock::attack {
         }
         sfd.reset();
         chmod((config::runtime_config_snapshot().root_script_path.c_str()), 0755);
-        write_handoff_sidecar();
+        write_handoff_param_file();
         pr_info("root script written path=%s bytes=%zu\n",
                 (config::runtime_config_snapshot().root_script_path.c_str()), out.size());
     }

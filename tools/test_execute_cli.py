@@ -339,6 +339,51 @@ def main() -> int:
             print(proc.stdout + proc.stderr)
             failures.append("handoff-two")
 
+        # 6. P3 --clean-late-load reaches handoff.options and survives stamp-run.
+        proc, obs, _ = run_case(
+            base,
+            "handoff-clean-late-load",
+            ["--clean-late-load", str(timer_profile)],
+            env={
+                "CLI_TEST_HANDOFF": "one",
+                "CLI_TEST_PM": f"me.weishu.kernelsu={apk}",
+            },
+        )
+        run = json.loads((base / "work/run.json").read_text())
+        ok = (
+            proc.returncode == 0
+            and run.get("handoff", {}).get("options", {}).get("clean_late_load") is True
+            and len(run.get("handoff", {}).get("targets", [])) >= 1
+        )
+        print(("PASS" if ok else "FAIL"), "--clean-late-load writes handoff.options.clean_late_load=true preserving targets")
+        if not ok:
+            print(proc.stdout + proc.stderr)
+            failures.append("handoff-clean-late-load")
+
+        # 7. --clean-late-load under --shell is ignored with a printed message.
+        proc, obs, _ = run_case(
+            base,
+            "shell-clean-late-load",
+            [
+                "--shell", "--clean-late-load",
+                "--mode", "ghostlock", "--route", "select_stack",
+                "--carrier", "native", "--lock-source", "page_free",
+                str(diting_profile),
+            ],
+            answers="yes\n",
+        )
+        run = json.loads((base / "work/run.json").read_text())
+        ok = (
+            proc.returncode == 0
+            and "clean-late-load: ignored with --shell" in (proc.stdout + proc.stderr)
+            and "options" not in run.get("handoff", {})
+            and "clean_late_load" not in run
+        )
+        print(("PASS" if ok else "FAIL"), "--clean-late-load ignored under --shell with message")
+        if not ok:
+            print(proc.stdout + proc.stderr)
+            failures.append("shell-clean-late-load")
+
     if failures:
         print("FAILED:", ", ".join(failures))
         return 1

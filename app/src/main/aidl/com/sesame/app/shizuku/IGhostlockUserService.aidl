@@ -51,4 +51,9 @@ interface IGhostlockUserService {
      * tracing_on, restoring the event/tracing state. Returns "ok" or a
      * one-line diagnostic. */
     String probeTracefs() = 9;
+
+    /* Generic handoff options channel: handoffOptionsJson is a JSON object of
+     * handoff option booleans (e.g. {"clean_late_load":true}), null for none.
+     * Separate transaction id so runExploit (= 2) wire format stays unchanged. */
+    void runExploitWithOptions(boolean safeMode, boolean anchorTrusted, in byte[] documentJson, @nullable String debugDir, in String[] targets, in String mode, @nullable String route, @nullable String carrier, @nullable String lockSource, @nullable String runDir, @nullable String handoffOptionsJson, IGhostlockCallback callback, IGhostlockStatusCallback statusCallback) = 10;
 }

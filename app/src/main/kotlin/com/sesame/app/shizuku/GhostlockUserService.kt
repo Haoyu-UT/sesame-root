@@ -162,7 +162,8 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         val dir = File(workDir, "guard-assets")
         val sgpatch = SgpatchAssets.stage(context, dir)
         val helper = GuardHelperAssets.stage(context, dir)
-        return if (sgpatch != null || helper != null) dir.absolutePath else null
+        val probe = com.sesame.app.data.stageSelprobeNativeLibrary(context, dir)
+        return if (sgpatch != null || helper != null || probe) dir.absolutePath else null
     }
 
     override fun runExploit(
@@ -176,6 +177,44 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         carrier: String?,
         lockSource: String?,
         runDir: String?,
+        callback: IGhostlockCallback,
+        statusCallback: IGhostlockStatusCallback,
+    ) = runExploitImpl(
+        safeMode, anchorTrusted, profileBlob, debugDir, targets, mode, route, carrier,
+        lockSource, runDir, handoffOptionsJson = null, callback = callback, statusCallback = statusCallback,
+    )
+
+    override fun runExploitWithOptions(
+        safeMode: Boolean,
+        anchorTrusted: Boolean,
+        profileBlob: ByteArray,
+        debugDir: String?,
+        targets: Array<String>,
+        mode: String,
+        route: String?,
+        carrier: String?,
+        lockSource: String?,
+        runDir: String?,
+        handoffOptionsJson: String?,
+        callback: IGhostlockCallback,
+        statusCallback: IGhostlockStatusCallback,
+    ) = runExploitImpl(
+        safeMode, anchorTrusted, profileBlob, debugDir, targets, mode, route, carrier,
+        lockSource, runDir, handoffOptionsJson = handoffOptionsJson, callback = callback, statusCallback = statusCallback,
+    )
+
+    private fun runExploitImpl(
+        safeMode: Boolean,
+        anchorTrusted: Boolean,
+        profileBlob: ByteArray,
+        debugDir: String?,
+        targets: Array<String>,
+        mode: String,
+        route: String?,
+        carrier: String?,
+        lockSource: String?,
+        runDir: String?,
+        handoffOptionsJson: String?,
         callback: IGhostlockCallback,
         statusCallback: IGhostlockStatusCallback,
     ) {
@@ -232,6 +271,7 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
                         carrier = carrier,
                         lockSource = lockSource,
                         safeMode = safeMode,
+                        handoffOptionsOverrideJson = handoffOptionsJson,
                         statusRecord = true,
                         work = RunDocumentCutter.Work(
                             dir = workDir.absolutePath,

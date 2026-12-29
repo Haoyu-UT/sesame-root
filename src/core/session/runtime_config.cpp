@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "common.h"
 #include "session/runtime_config.h"
 #include "session/cpu_select.h"
@@ -189,3 +190,24 @@ void ghostlock::config::RuntimeConfig::log() const {
     pr_info("handoff_targets=%zu module=%s module_ko=%s\n", handoff_targets.size(),
             module_path.c_str(), module_ko.c_str());
 }
+
+namespace ghostlock::config {
+static char g_handoff_options_kv[1024] = "CLEAN_LATE_LOAD='0'\n";
+static char g_handoff_assets_dir[512] = "";
+
+void set_handoff_options_kv(const std::string &kv, const std::string &assets_dir) {
+    snprintf(g_handoff_options_kv, sizeof(g_handoff_options_kv), "%s", kv.c_str());
+    if (g_handoff_options_kv[0] == '\0') {
+        snprintf(g_handoff_options_kv, sizeof(g_handoff_options_kv), "CLEAN_LATE_LOAD='0'\n");
+    }
+    snprintf(g_handoff_assets_dir, sizeof(g_handoff_assets_dir), "%s", assets_dir.c_str());
+}
+
+const char *handoff_options_kv_snapshot() noexcept {
+    return g_handoff_options_kv;
+}
+
+const char *handoff_assets_dir_snapshot() noexcept {
+    return g_handoff_assets_dir;
+}
+} // namespace ghostlock::config

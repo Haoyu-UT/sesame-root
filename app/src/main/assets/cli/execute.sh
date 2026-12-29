@@ -8,6 +8,7 @@ ghostlock_setup
 
 usage() {
     printf 'usage: sh %s [--shell] [--endgame handoff|shell] [--mode OPERATION]\n' "$0"
+    printf '       %s [--clean-late-load] (handoff endgame only)\n' "$0"
     printf '       %s [--route ROUTE] [--carrier CARRIER] [--lock-source LOCK]\n' "$0"
     printf '       %s <profile.conf>\n' "$0"
     printf 'Validates the profile, cuts the selected pipeline into run.json, resolves\n'
@@ -20,6 +21,7 @@ usage() {
 }
 
 MODE_SHELL=0
+CLEAN_LATE_LOAD_OPT=0
 ENDGAME=handoff
 PROFILE=""
 EXTRA_CUT=""
@@ -28,6 +30,7 @@ while [ "$#" -gt 0 ]; do
     case "$arg" in
         -h|--help) usage; exit 0 ;;
         --shell) ENDGAME=shell ;;
+        --clean-late-load) CLEAN_LATE_LOAD_OPT=1 ;;
         --endgame)
             [ "$#" -ge 2 ] || ghostlock_die "--endgame needs handoff|shell"
             ENDGAME="$2"
@@ -99,6 +102,13 @@ set -- --cut-run "$PROFILE" --include-dir "$ASSETS" \
     --out "$RUN"
 if [ "$HAS_GUARD" = 1 ]; then
     set -- "$@" --guard-assets "$GUARD_DIR"
+fi
+if [ "$CLEAN_LATE_LOAD_OPT" = 1 ] && [ "$MODE_SHELL" -eq 0 ]; then
+    set -- "$@" --handoff-opt clean_late_load=true
+else
+    if [ "$CLEAN_LATE_LOAD_OPT" = 1 ]; then
+        printf 'clean-late-load: ignored with --shell (no handoff runs in shell mode)\n'
+    fi
 fi
 # shellcheck disable=SC2086
 set -- "$@" $EXTRA_CUT

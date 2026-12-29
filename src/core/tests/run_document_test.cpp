@@ -119,6 +119,25 @@ int main() {
     if (!refused(R"({"mode":"dirtyfrag_stage","stage":{"plan":"/p","variant":"weird"}})", "bad variant")) return 1;
     if (!refused(R"({"mode":5})", "mode not a string")) return 1;
     if (!refused(R"({"mode":"ghostlock","work":{"debug":"/d"}})", "work without dir")) return 1;
+    if (!refused(R"({"mode":"ghostlock","handoff":{"options":{"clean_late_load":"yes"}}})", "non-bool handoff.options.clean_late_load")) return 1;
+    if (!refused(R"({"mode":"ghostlock","handoff":{"options":{"clean_late_load":1}}})", "integer handoff.options.clean_late_load")) return 1;
+    if (!refused(R"({"mode":"ghostlock","handoff":{"options":{"unknown":true}}})", "unknown handoff.options key")) return 1;
+    if (!refused(R"({"mode":"ghostlock","handoff":{"options":true}})", "non-object handoff.options")) return 1;
+    if (parse_text(R"({"mode":"ghostlock","handoff":{"options":{"clean_late_load":true}}})", &doc, &err) != 0 ||
+        doc.handoff_options_kv != "CLEAN_LATE_LOAD='1'\n") {
+        std::fprintf(stderr, "handoff.options.clean_late_load=true did not render '1': %s\n", doc.handoff_options_kv.c_str());
+        return 1;
+    }
+    if (parse_text(R"({"mode":"ghostlock","handoff":{"targets":[],"options":{"clean_late_load":false}}})", &doc, &err) != 0 ||
+        doc.handoff_options_kv != "CLEAN_LATE_LOAD='0'\n") {
+        std::fprintf(stderr, "handoff.options explicit false did not render '0'\n");
+        return 1;
+    }
+    if (parse_text(R"({"mode":"ghostlock"})", &doc, &err) != 0 ||
+        doc.handoff_options_kv != "CLEAN_LATE_LOAD='0'\n") {
+        std::fprintf(stderr, "absent handoff.options did not default false\n");
+        return 1;
+    }
 
     session::RunDocument missing;
     char message[256] = {};

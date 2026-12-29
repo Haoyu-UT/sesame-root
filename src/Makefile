@@ -20,7 +20,8 @@ endif
 C_SRCS := core/profile/json.c core/vrko/vrko_tag.c \
   core/support/cpu_alloc.c core/support/cpu_facts.c \
   core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c \
-  core/guard/hooks_defend.c core/guard/guard_driver.c
+  core/guard/hooks_defend.c core/guard/guard_driver.c \
+  core/handoff/handoff_options.c
 
 CXX_SRCS := \
   core/main.cpp \
@@ -73,15 +74,18 @@ HDRS := $(wildcard core/*.h core/*.hpp core/*/*.h core/*/*.hpp)
 # One real shell script carries the root-manager handoff for both binaries.
 # It is embedded as a C string at build time (never as a printf format, which
 # is where the venus KMI bug lived), and `sh -n` gates it before embedding.
-HANDOFF_SH := core/handoff/handoff.sh
+HANDOFF_SH := core/handoff/handoff.sh core/handoff/vendor/oplus.sh core/handoff/vendor/honor.sh
 HANDOFF_HDR := $(NATIVE_BUILD_DIR)/handoff_script.h
 
 $(HANDOFF_HDR): $(HANDOFF_SH) Makefile
 	@mkdir -p $(dir $@)
-	@sh -n $(HANDOFF_SH) || { echo "handoff.sh: syntax error"; exit 1; }
+	@for f in $(HANDOFF_SH); do sh -n $$f || { echo "$$f: syntax error"; exit 1; }; done
+	@cat $(HANDOFF_SH) > $(HANDOFF_HDR).combined.sh
+	@sh -n $(HANDOFF_HDR).combined.sh || { echo "combined handoff script: syntax error"; exit 1; }
 	@{ printf 'static const char kHandoffScript[] =\n'; \
-	   sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/  "/' -e 's/$$/\\n"/' $(HANDOFF_SH); \
+	   sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/  "/' -e 's/$$/\\n"/' $(HANDOFF_HDR).combined.sh; \
 	   printf ';\n'; } > $@
+	@rm -f $(HANDOFF_HDR).combined.sh
 
 # --- compat carrier helper (AArch32) ---------------------------------------
 # A static armv7 executable shipped as libghostlock32.so beside the arm64
@@ -143,17 +147,30 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c core/guard/hooks_defend.c core/guard/guard_driver.c
+TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c core/guard/hooks_defend.c core/guard/guard_driver.c core/handoff/handoff_options.c
 TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h core/support/kernel_write.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h core/guard/guard_driver.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
-.PHONY: all ghostlock dfprobe timer clean product
+.PHONY: all ghostlock dfprobe timer selprobe clean product
 
 all: ghostlock
 
 ghostlock: $(GHOSTLOCK_BIN)
 
 timer: $(TIMER_BIN)
+
+# Freestanding static selinuxfs transaction probe (P4) — shipped under
+# lib/arm64-v8a/libselprobe.so and exec'd by root handoff; no libc, ~2 ms start.
+SELPROBE_SRC := core/handoff/selprobe.c
+SELPROBE_BIN := $(NATIVE_BUILD_DIR)/selprobe
+
+selprobe: $(SELPROBE_BIN)
+
+$(SELPROBE_BIN): $(SELPROBE_SRC) Makefile
+	@echo "Using NDK compiler for selprobe: $(NDK_CC)"
+	@mkdir -p $(dir $@)
+	$(NDK_CC) -O2 -ffreestanding -fno-builtin -Wall -Wextra -fno-stack-protector -fno-pie -c -o $(NATIVE_BUILD_DIR)/selprobe.o $(SELPROBE_SRC)
+	$(NDK_CC) -nostdlib -static -fno-pie -o $@ $(NATIVE_BUILD_DIR)/selprobe.o
 
 $(TIMER_BIN): $(TIMER_SRC) $(TIMER_HDR) $(HANDOFF_HDR) Makefile
 	@echo "Using timer compiler: $(TIMER_CC)"
@@ -225,7 +242,7 @@ NATIVE_HOST_TESTS := \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
   carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test guard_driver_test \
-  run_document_test
+  run_document_test handoff_options_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -327,10 +344,15 @@ $(HOST_BUILD_DIR)/runtime_time_test: core/tests/runtime_time_test.cpp core/suppo
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore $< -o $@
 
-$(HOST_BUILD_DIR)/run_document_test: core/tests/run_document_test.cpp core/session/run_document.cpp core/session/run_document.hpp core/profile/json.c core/profile/json.h
+$(HOST_BUILD_DIR)/run_document_test: core/tests/run_document_test.cpp core/session/run_document.cpp core/session/run_document.hpp core/profile/json.c core/profile/json.h core/handoff/handoff_options.c core/handoff/handoff_options.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/run_document_test_json.o
-	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/run_document_test.cpp core/session/run_document.cpp $(HOST_BUILD_DIR)/run_document_test_json.o -o $@
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/handoff/handoff_options.c -o $(HOST_BUILD_DIR)/run_document_test_hopt.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/run_document_test.cpp core/session/run_document.cpp $(HOST_BUILD_DIR)/run_document_test_json.o $(HOST_BUILD_DIR)/run_document_test_hopt.o -o $@
+
+$(HOST_BUILD_DIR)/handoff_options_test: core/tests/handoff_options_test.c core/handoff/handoff_options.c core/handoff/handoff_options.h core/profile/json.c core/profile/json.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore core/tests/handoff_options_test.c core/handoff/handoff_options.c core/profile/json.c -o $@
 
 $(HOST_BUILD_DIR)/runtime_config_test: core/tests/runtime_config_test.cpp core/session/runtime_config.h core/vrko/vrko_tag.c core/vrko/vrko_tag.h
 	@mkdir -p $(HOST_BUILD_DIR)

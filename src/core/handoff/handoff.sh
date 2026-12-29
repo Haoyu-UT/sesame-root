@@ -2,7 +2,7 @@
 #
 # Written verbatim into the root script by the native that owns it (ops.cpp's
 # synthetic root script, the timer tool's stage script). Its parameters come
-# from the sidecar beside the script (`$0.conf`), never from the environment:
+# from the parameter file beside the script (`$0.conf`), never from the environment:
 # the DirtyFrag init shell does not inherit the app's environment, and the
 # timer's fake-cred child has a fixed envp[].
 #
@@ -16,10 +16,10 @@
 #   handoff_post_handoff     after KSU Live settle, before restore_enforce
 #                            (ops: refresh the dump)
 #
-# Handoff prep and KSU post-Live stages (outside the exploit route's critical
-# window) also run best-effort hung-task disarm and passive forensic capture
-# into DEBUG_DIR top-level .txt files (chmod 644), shared by the GhostLock and
-# timer wrappers.
+# Generic read-only forensics run into DEBUG_DIR top-level .txt files (chmod 644).
+# Vendor-specific behaviour (OPPO sgpatch, HONOR P2/P4/forensics) attaches via
+# composable phase hooks registered from vendor packs concatenated after this
+# file; the three route hook slots above stay owned by the route prologue.
 #
 # The attempt list is TARGETS, one wire entry per line, in order — each
 # `kind|package|source|kmi` (the same form the app sends over AIDL; the
@@ -37,6 +37,15 @@ if [ -z "$LOG" ]; then
   LOG="/data/local/tmp/.timer_handoff.log"
 fi
 SAFE_MODE="${SAFE_MODE:-0}"
+CLEAN_LATE_LOAD="${CLEAN_LATE_LOAD:-0}"
+HANDOFF_ASSETS_DIR="${HANDOFF_ASSETS_DIR:-}"
+SELPROBE_BIN="${SELPROBE_BIN:-${HANDOFF_ASSETS_DIR:+$HANDOFF_ASSETS_DIR/libselprobe.so}}"
+HONOR_VENDOR="${HONOR_VENDOR:-auto}"
+HK_pre_load=""
+HK_pre_ksu=""
+HK_post_ksu_live=""
+HK_settle=""
+HK_post_fail=""
 VRKO_SELINUX_BLOCK="${VRKO_SELINUX_BLOCK:-auto}"
 MODULE_PATH="${MODULE_PATH:-}"
 MODULE_KO="${MODULE_KO:-}"
@@ -54,6 +63,39 @@ handoff_log() {
   echo "$*" >>"${LOG:-/dev/null}"
   return 0
 }
+
+# Composable phase hook lists (plain space-separated function identifiers, no
+# eval). Route hooks handoff_pre_attempt / handoff_before_restore /
+# handoff_post_handoff are separate single slots and never registered here.
+handoff_hook_add() {
+  case "${2:-}" in ''|*[!A-Za-z0-9_]*) return 0 ;; esac
+  case "${1:-}" in
+    pre_load)       HK_pre_load="${HK_pre_load:+$HK_pre_load }$2" ;;
+    pre_ksu)        HK_pre_ksu="${HK_pre_ksu:+$HK_pre_ksu }$2" ;;
+    post_ksu_live)  HK_post_ksu_live="${HK_post_ksu_live:+$HK_post_ksu_live }$2" ;;
+    settle)         HK_settle="${HK_settle:+$HK_settle }$2" ;;
+    post_fail)      HK_post_fail="${HK_post_fail:+$HK_post_fail }$2" ;;
+  esac
+  return 0
+}
+
+handoff_run_hooks() {
+  case "${1:-}" in
+    pre_load)      hk_list="$HK_pre_load" ;;
+    pre_ksu)       hk_list="$HK_pre_ksu" ;;
+    post_ksu_live) hk_list="$HK_post_ksu_live" ;;
+    settle)        hk_list="$HK_settle" ;;
+    post_fail)     hk_list="$HK_post_fail" ;;
+    *)             return 0 ;;
+  esac
+  shift
+  for hk_fn in $hk_list; do
+    case "$hk_fn" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+    "$hk_fn" "$@" || handoff_log "[!] hook $hk_fn failed rc=$?"
+  done
+  return 0
+}
+
 
 handoff_say() {
   echo "$*"
@@ -166,88 +208,9 @@ ksu_wait() {
   done
 }
 
-# SecureGuard neutralisation (secureguard-patch-plan.md §17). Loads the per-KMI
-# sgpatch module whose asset the caller staged and named in SGPATCH_DIR.
-#
-# Best-effort by operator decision (2026-11-29): guard absent, unit unlocked,
-# asset missing, insmod refused, short patch — every outcome is logged and the
-# run continues, because the post-patch behaviour is the diagnosis. Nothing
-# here is fatal and nothing here unloads.
-#
-# Two call sites, one definition: the GhostLock prologue calls it early (before
-# the SELinux policy fixup), and handoff_run calls it here — which is the timer
-# tool's only call site. SGPATCH_DONE makes the second call a no-op.
-# One record per outcome, written once: the GhostLock paths have a LOG the app
-# tails; the timer runs with LOG empty and its only sink is stdout.
-sg_log() {
-  if [ -n "${LOG:-}" ]; then handoff_log "$*"; else printf '%s\n' "$*"; fi
-}
-
-SGPATCH_FORCE="${SGPATCH_FORCE:-0}"
-sgpatch_load() {
-  [ "${SGPATCH_DONE:-0}" = 1 ] && return 0
-  SGPATCH_DONE=1
-  if [ -z "${SGPATCH_DIR:-}" ]; then
-    sg_log '[*] sgpatch: staged=none (no asset dir) skip=no-assets'
-    return 0
-  fi
-  sg_present=''
-  for m in oplus_security_guard oplus_secure_guard oplus_secure_guard_new; do
-    command grep -q "^$m " /proc/modules 2>/dev/null &&
-      sg_present="${sg_present:+$sg_present,}$m"
-  done
-  sg_rel=$(uname -r)
-  sg_av=$(echo "$sg_rel" | command grep -o 'android[0-9]*' | head -n 1)
-  sg_mm=$(echo "$sg_rel" | cut -d- -f1 | cut -d. -f1-2)
-  sg_kmi="$sg_av-$sg_mm"
-  sg_armed=1
-  case "$(getprop ro.boot.verifiedbootstate 2>/dev/null)" in orange) sg_armed=0 ;; esac
-  # Lab override (plan §18): an armed copy of the guard can be loaded on an
-  # unlocked unit, where the boot property still says orange. Never a product
-  # default; the app sets it only when its `sgpatch.force` marker exists.
-  if [ "$sg_armed" -eq 0 ] && [ "$SGPATCH_FORCE" = 1 ]; then
-    sg_armed=1
-    sg_forced=1
-  fi
-  sg_tag="armed=$sg_armed"
-  [ "${sg_forced:-0}" = 1 ] && sg_tag="$sg_tag forced=1"
-  if [ -z "$sg_present" ]; then
-    sg_log "[*] sgpatch: present=none $sg_tag kmi=$sg_kmi skip=no-guard"
-    return 0
-  fi
-  if [ "$sg_armed" -eq 0 ]; then
-    sg_log "[*] sgpatch: present=$sg_present $sg_tag kmi=$sg_kmi skip=unlocked"
-    return 0
-  fi
-  if command grep -q '^sgpatch ' /proc/modules 2>/dev/null; then
-    sg_log "[*] sgpatch: present=$sg_present $sg_tag kmi=$sg_kmi already-loaded"
-    return 0
-  fi
-  sg_ko="$SGPATCH_DIR/sgpatch-$sg_kmi.ko"
-  if [ ! -f "$sg_ko" ]; then
-    sg_log "[*] sgpatch: present=$sg_present $sg_tag kmi=$sg_kmi asset=missing skip=no-asset"
-    return 0
-  fi
-  # MediaTek MKP: the module's .text is read-only in stage 2, so a build without
-  # the handle destroy would panic at the first write. An asset that carries the
-  # `mkp_unprotect` parameter (its .modinfo names the parameter) is allowed; an
-  # older asset keeps the safe skip.
-  sg_mkp=''
-  command grep -q '^mkp ' /proc/modules 2>/dev/null && sg_mkp=mkp
-  if [ -n "$sg_mkp" ]; then
-    if command grep -a -q 'parm=mkp_unprotect' "$sg_ko" 2>/dev/null; then
-      sg_tag="$sg_tag mkp=unprotect"
-    else
-      sg_log "[*] sgpatch: present=$sg_present $sg_tag kmi=$sg_kmi asset=$sg_ko skip=mkp-no-unprotect"
-      return 0
-    fi
-  fi
-  insmod "$sg_ko" >>"${LOG:-/dev/null}" 2>&1
-  sg_rc=$?
-  sg_back=$(timeout 2 dmesg 2>/dev/null | command grep -o 'sgpatch: .*' | tail -n 3 | tr '\n' ';')
-  sg_log "[*] sgpatch: present=$sg_present $sg_tag kmi=$sg_kmi asset=$sg_ko rc=$sg_rc readback=${sg_back:-none}"
-  return 0
-}
+# SecureGuard patch loader lives in vendor/oplus.sh (appended at build time
+# after this core). Stub keeps core-only runs and early prologue calls safe.
+sgpatch_load() { :; }
 
 # KernelSU: late-load the staged ksud. When the module is already loaded (root
 # from boot) there is nothing to do; the readiness check is the same fact
@@ -299,6 +262,7 @@ handoff_ksu() {
     rm -f "$hk_run" 2>/dev/null
     hk_run="$hk_src"
   fi
+  handoff_run_hooks pre_ksu "$hk_src" "$hk_run"
   # The authoritative probe, after root: the app's preflight may have been
   # refused (it cannot write the exempt directory as untrusted_app, and a
   # guard kills an exec from /data/app), leaving only static tokens. Same
@@ -515,27 +479,6 @@ handoff_parse() {
 # external commands with timeout and line/byte caps, and accept KSU_* overrides
 # for host stub tests. Never read or write /proc/kernel_stp.
 
-handoff_hung_task_disarm() {
-  ht_p="${KSU_HUNG_TASK_PANIC_SYSCTL:-/proc/sys/kernel/hung_task_panic}"
-  ht_t="${KSU_HUNG_TASK_TIMEOUT_SYSCTL:-/proc/sys/kernel/hung_task_timeout_secs}"
-  ht_p_before=$(cat "$ht_p" 2>/dev/null || echo unreadable)
-  ht_t_before=$(cat "$ht_t" 2>/dev/null || echo unreadable)
-  ht_p_w=0
-  ht_t_w=0
-  if { echo 0 >"$ht_p"; } 2>/dev/null; then ht_p_w=1; fi
-  case "$ht_t_before" in
-    ''|*[!0-9]*) ht_need_t=1 ;;
-    *) if [ "$ht_t_before" -lt 120 ]; then ht_need_t=1; else ht_need_t=0; fi ;;
-  esac
-  if [ "$ht_need_t" -eq 1 ]; then
-    if { echo 120 >"$ht_t"; } 2>/dev/null; then ht_t_w=1; fi
-  fi
-  ht_p_after=$(cat "$ht_p" 2>/dev/null || echo unreadable)
-  ht_t_after=$(cat "$ht_t" 2>/dev/null || echo unreadable)
-  handoff_log "[*] hung-task disarm: hung_task_panic before=$ht_p_before wrote=$ht_p_w after=$ht_p_after timeout_secs before=$ht_t_before wrote=$ht_t_w after=$ht_t_after"
-  return 0
-}
-
 handoff_logcat_snapshot() {
   fs_lc_out="$DEBUG_DIR/logcat-$1.txt"
   fs_lc_bin="${KSU_LOGCAT_BIN:-/system/bin/logcat}"
@@ -601,29 +544,8 @@ handoff_adb_state_snapshot() {
   return 0
 }
 
-handoff_hisecd_snapshot() {
-  fs_h_out="$DEBUG_DIR/hisecd.txt"
-  fs_h_pids=$(pidof hisecd 2>/dev/null | tr '\n' ' ')
-  fs_h_proot="${KSU_PROC_ROOT:-/proc}"
-  {
-    echo "== hisecd $1 pids=${fs_h_pids:-none} =="
-    echo "note=passive-only kernel_stp_proc=never-touched"
-  } >>"$fs_h_out" 2>/dev/null || return 0
-  for fs_h_pid in $fs_h_pids; do
-    command grep -E '^(Name|State|Uid|SigPnd|SigCgt):' "$fs_h_proot/$fs_h_pid/status" >>"$fs_h_out" 2>&1
-  done
-  getprop 2>/dev/null | command grep -iE 'hisec|stp|verifiedboot' | head -n 30 >>"$fs_h_out"
-  # Filter the logcat snapshot this phase already captured — no second logcat run.
-  fs_h_phase=$2
-  if [ -n "$fs_h_phase" ] && [ -r "$DEBUG_DIR/logcat-$fs_h_phase.txt" ]; then
-    echo "== logcat-$fs_h_phase hisecd/HISEC/mod-sign lines ==" >>"$fs_h_out"
-    command grep -iE 'hisecd|HISEC|mod-sign|rootagent|imonitor' "$DEBUG_DIR/logcat-$fs_h_phase.txt" 2>/dev/null | tail -n 25 >>"$fs_h_out"
-  fi
-  chmod 644 "$fs_h_out" 2>/dev/null
-  return 0
-}
-
-handoff_forensic_pre() {
+# Core generic read-only forensics (D8): cross-vendor diagnostics only.
+handoff_generic_forensic_pre() {
   [ -n "${DEBUG_DIR:-}" ] || return 0
   [ "${NO_INSTR:-0}" -eq 0 ] || return 0
   mkdir -p "$DEBUG_DIR" 2>/dev/null || return 0
@@ -632,18 +554,16 @@ handoff_forensic_pre() {
   FS_PRE_ENF=$(getenforce 2>/dev/null || echo unknown)
   handoff_logcat_snapshot pre
   handoff_adb_state_snapshot pre
-  handoff_hisecd_snapshot pre-load pre
   chmod 644 "$DEBUG_DIR"/*.txt 2>/dev/null
   return 0
 }
 
-handoff_forensic_post() {
+handoff_generic_forensic_post() {
   [ -n "${DEBUG_DIR:-}" ] || return 0
   [ "${NO_INSTR:-0}" -eq 0 ] || return 0
   mkdir -p "$DEBUG_DIR" 2>/dev/null || return 0
   handoff_logcat_snapshot post
   handoff_adb_state_snapshot post
-  handoff_hisecd_snapshot post-load post
 
   fs_s_out="$DEBUG_DIR/sysinfo-post.txt"
   {
@@ -674,25 +594,6 @@ handoff_forensic_post() {
   fi
   chmod 644 "$fs_t_out" 2>/dev/null
 
-  fs_e_out="$DEBUG_DIR/honor-events.txt"
-  fs_e_sq="${KSU_SQLITE_BIN:-/system/bin/sqlite3}"
-  echo "== honor db rows ==" >"$fs_e_out" 2>/dev/null
-  for fs_e_db in "${KSU_HONOR_LOG_DB:-/data/log/log.db}" "${KSU_HONOR_EVENT_DB:-/data/misc/reliability/faultdetect/event.db}"; do
-    echo "---- db: $fs_e_db ----" >>"$fs_e_out"
-    if [ ! -r "$fs_e_db" ]; then
-      echo "db absent or unreadable: $fs_e_db" >>"$fs_e_out"
-      continue
-    fi
-    if [ -x "$fs_e_sq" ]; then
-      echo "== .dump (first 60 lines) ==" >>"$fs_e_out"
-      timeout 2 "$fs_e_sq" -readonly "$fs_e_db" '.dump' 2>&1 | head -n 60 >>"$fs_e_out"
-    else
-      echo "sqlite3 not executable at $fs_e_sq; printable tail:" >>"$fs_e_out"
-      tail -c 16384 "$fs_e_db" 2>/dev/null | tr -cd '[:print:]\n' | head -n 40 >>"$fs_e_out"
-    fi
-  done
-  chmod 644 "$fs_e_out" 2>/dev/null
-
   fs_f_out="$DEBUG_DIR/features-post.txt"
   fs_f_bin="${KSU_KSUD_BIN:-}"
   if [ -z "$fs_f_bin" ] && [ -x "${KSU_KSUD_PATH:-/data/adb/ksud}" ]; then
@@ -701,22 +602,153 @@ handoff_forensic_post() {
   if [ -z "$fs_f_bin" ] && [ -n "${HK_SAVED_KSUD:-}" ] && [ -x "$HK_SAVED_KSUD" ]; then
     fs_f_bin="$HK_SAVED_KSUD"
   fi
-  echo "== ksud feature get (post-Live) bin=${fs_f_bin:-none} ==" >"$fs_f_out" 2>/dev/null
+  echo "== ksud features (post-Live) bin=${fs_f_bin:-none} ==" >"$fs_f_out" 2>/dev/null
+  fs_f_dir="${TMPDIR:-/data/local/tmp}"
+  [ -d "$fs_f_dir" ] || fs_f_dir="/tmp"
+  fs_f_tmp="$fs_f_dir/.gl-feat-$$"
   if [ -n "$fs_f_bin" ] && [ -x "$fs_f_bin" ]; then
-    fs_f_dir="${TMPDIR:-/data/local/tmp}"
-    [ -d "$fs_f_dir" ] || fs_f_dir="/tmp"
-    fs_f_tmp="$fs_f_dir/.gl-feat-$$"
-    for fs_f_id in 0 1 2 3 4 5 6; do
-      timeout 2 "$fs_f_bin" feature get "$fs_f_id" >"$fs_f_tmp" 2>&1
-      fs_f_rc=$?
-      echo "feature id=$fs_f_id rc=$fs_f_rc out=$(head -n 3 "$fs_f_tmp" 2>/dev/null | tr '\n' ' ')" >>"$fs_f_out"
-    done
+    timeout 3 "$fs_f_bin" feature list >"$fs_f_tmp" 2>&1
+    fs_fl_rc=$?
+    echo "feature list rc=$fs_fl_rc" >>"$fs_f_out"
+    head -n 60 "$fs_f_tmp" >>"$fs_f_out" 2>/dev/null
+    if [ "$fs_fl_rc" -ne 0 ]; then
+      echo "== fallback: ksud feature get ids 0-6 ==" >>"$fs_f_out"
+      for fs_f_id in 0 1 2 3 4 5 6; do
+        timeout 2 "$fs_f_bin" feature get "$fs_f_id" >"$fs_f_tmp" 2>&1
+        fs_f_rc=$?
+        echo "feature id=$fs_f_id rc=$fs_f_rc out=$(head -n 3 "$fs_f_tmp" 2>/dev/null | tr '\n' ' ')" >>"$fs_f_out"
+      done
+    fi
     rm -f "$fs_f_tmp" 2>/dev/null
   else
-    echo "ksud feature get unavailable (no executable ksud found)" >>"$fs_f_out"
+    echo "ksud feature list/get unavailable (no executable ksud found)" >>"$fs_f_out"
   fi
   chmod 644 "$fs_f_out" 2>/dev/null
   chmod 644 "$DEBUG_DIR"/*.txt 2>/dev/null
+  return 0
+}
+
+# --- P3 clean late-load (generic explicit option, fixed sequence) -----------
+# Outside vendor Gate 1 (D5): registered by core into pre_ksu / settle hooks when
+# CLEAN_LATE_LOAD=1. Overrides for host stub tests: KSU_ADB_DIR,
+# KSU_RESTORECON_BIN, KSU_KSUD_BIN, KSU_KSUD_PATH.
+
+handoff_clean_late_load_pre() {
+  [ "$CLEAN_LATE_LOAD" = "1" ] || return 0
+  [ "${CLEAN_P3_PRE_DONE:-0}" = "1" ] && return 0
+  CLEAN_P3_PRE_DONE=1
+  cl_adb="${KSU_ADB_DIR:-/data/adb}"
+  cl_rsrc="${1:-}"
+  cl_rrun="${2:-}"
+
+  cl_rcb="${KSU_RESTORECON_BIN:-/system/bin/restorecon}"
+  if [ -x "$cl_rcb" ]; then
+    cl_rpaths=""
+    for cl_rf in "$cl_rsrc" "$cl_rrun" "$0"; do
+      [ -n "$cl_rf" ] && [ -f "$cl_rf" ] && cl_rpaths="$cl_rpaths $cl_rf"
+    done
+    if [ -n "$cl_rpaths" ]; then
+      # Intentional word split on our own staged file paths (no spaces).
+      cl_rout=$(timeout 5 "$cl_rcb" $cl_rpaths 2>&1)
+      cl_rrc=$?
+      handoff_log "[*] clean late-load: restorecon rc=$cl_rrc on staged files only (count=$(printf '%s' "$cl_rpaths" | wc -w | tr -d ' '))"
+      [ -n "$cl_rout" ] && handoff_log "  restorecon out: $(printf '%s' "$cl_rout" | head -c 200)"
+    fi
+  else
+    handoff_log "[*] clean late-load: restorecon unavailable at $cl_rcb (non-fatal)"
+  fi
+
+  cl_new=0
+  cl_old=0
+  cl_ids=""
+  cl_moddir="$cl_adb/modules"
+  if [ -d "$cl_moddir" ]; then
+    cl_md_list=$(find "$cl_moddir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)
+    for cl_m in $cl_md_list; do
+      cl_m="${cl_m%/}"
+      cl_id="${cl_m##*/}"
+      case "$cl_id" in
+        ''|*[!A-Za-z0-9._-]*) handoff_log "[*] clean late-load: skipped unusual module dir name '$cl_id'"; continue ;;
+      esac
+      if [ -e "$cl_m/disable" ] || [ -e "$cl_m/remove" ]; then
+        cl_old=$((cl_old + 1))
+      elif touch "$cl_m/disable" 2>/dev/null; then
+        cl_new=$((cl_new + 1))
+        cl_ids="${cl_ids}${cl_ids:+ }$cl_id"
+      else
+        handoff_log "[!] clean late-load: could not mark $cl_id disabled (non-fatal)"
+      fi
+    done
+  fi
+  handoff_log "[*] clean late-load pre: modules marked_new_disabled=$cl_new already_flagged=$cl_old ids=[${cl_ids:-none}] (non-destructive flags; nothing deleted)"
+
+  # Global scripts are logged only — never moved or deleted (find includes dotfiles).
+  cl_scount=0
+  for cl_sd in "$cl_adb/service.d" "$cl_adb/post-fs-data.d"; do
+    if [ -d "$cl_sd" ]; then
+      find "$cl_sd" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) 2>/dev/null |
+        while IFS= read -r cl_sf; do
+          handoff_log "[*] clean late-load: script log-only (not moved/deleted): $cl_sf"
+        done
+    fi
+  done
+  return 0
+}
+
+handoff_clean_late_load_post() {
+  [ "$CLEAN_LATE_LOAD" = "1" ] || return 0
+  [ "${CLEAN_P3_PRE_DONE:-0}" = "1" ] || return 0
+  cl_adb="${KSU_ADB_DIR:-/data/adb}"
+  cl_inst="${KSU_KSUD_PATH:-$cl_adb/ksud}"
+  cl_td="${TMPDIR:-/data/local/tmp}"
+  [ -d "$cl_td" ] || cl_td="/tmp"
+  cl_tmp="$cl_td/.gl-p3-$$"
+  rm -f "$cl_tmp" 2>/dev/null
+
+  if [ ! -x "$cl_inst" ]; then
+    cl_src="${KSU_KSUD_BIN:-${HK_SAVED_KSUD:-}}"
+    if [ -n "$cl_src" ] && [ -x "$cl_src" ]; then
+      timeout 15 "$cl_src" install >"$cl_tmp" 2>&1
+      cl_irc=$?
+      handoff_log "[*] clean late-load post: ksud install rc=$cl_irc ($cl_src install)"
+      [ -s "$cl_tmp" ] && handoff_log "  ksud install out: $(head -c 300 "$cl_tmp" | tr '\n' ' ')"
+    else
+      handoff_log "[!] clean late-load post: /data/adb/ksud missing and no staged installer available"
+    fi
+  else
+    handoff_log "[*] clean late-load post: $cl_inst already present; skipping ksud install"
+  fi
+
+  cl_bin=""
+  if [ -x "$cl_inst" ]; then cl_bin="$cl_inst"
+  elif [ -n "${KSU_KSUD_BIN:-}" ] && [ -x "$KSU_KSUD_BIN" ]; then cl_bin="$KSU_KSUD_BIN"
+  elif [ -n "${HK_SAVED_KSUD:-}" ] && [ -x "$HK_SAVED_KSUD" ]; then cl_bin="$HK_SAVED_KSUD"
+  fi
+  if [ -n "$cl_bin" ]; then
+    timeout 10 "$cl_bin" debug mark refresh >"$cl_tmp" 2>&1
+    cl_mrc=$?
+    handoff_log "[*] clean late-load post: debug mark refresh rc=$cl_mrc"
+    [ -s "$cl_tmp" ] && handoff_log "  mark refresh out: $(head -c 200 "$cl_tmp" | tr '\n' ' ')"
+  else
+    handoff_log "[!] clean late-load post: ksud binary unavailable for mark refresh (non-fatal)"
+  fi
+
+  cl_bmode=$(stat -c '%a' "$cl_adb" 2>/dev/null || echo absent)
+  if [ -d "$cl_adb" ]; then
+    chmod 771 "$cl_adb" 2>/dev/null
+  fi
+  if [ -f "$cl_inst" ]; then
+    chmod 755 "$cl_inst" 2>/dev/null
+  fi
+  cl_amode=$(stat -c '%a' "$cl_adb" 2>/dev/null || echo absent)
+  handoff_log "[*] clean late-load post: $cl_adb mode before=$cl_bmode after=$cl_amode"
+
+  if [ -x "$cl_inst" ]; then
+    timeout 5 "$cl_inst" -V >"$cl_tmp" 2>&1
+    cl_vrc=$?
+    handoff_log "[*] clean late-load post: ksud -V rc=$cl_vrc out=$(head -c 120 "$cl_tmp" 2>/dev/null | tr '\n' ' ')"
+  fi
+  rm -f "$cl_tmp" 2>/dev/null
   return 0
 }
 
@@ -724,8 +756,20 @@ handoff_forensic_post() {
 # magiskd is alive, KSU when the kernelsu module is Live in /proc/modules;
 # anything less is a failure of that target, and the next target is attempted.
 handoff_run() {
-  handoff_hung_task_disarm
-  handoff_forensic_pre
+  # Step 0: composable hooks — core P3 + generic post forensics first, then the
+  # vendor gate (which registers HONOR hooks after core's so P3 post runs before
+  # P4's ksud calls).
+  HONOR_VENDOR_ON=0
+  if [ "$CLEAN_LATE_LOAD" = "1" ]; then
+    handoff_hook_add pre_ksu handoff_clean_late_load_pre
+    handoff_hook_add settle handoff_clean_late_load_post
+  fi
+  handoff_hook_add settle handoff_generic_forensic_post
+  if command -v honor_vendor_gate_init >/dev/null 2>&1; then
+    honor_vendor_gate_init
+  fi
+  handoff_generic_forensic_pre
+  handoff_run_hooks pre_load
   handoff_safe_mode
   sgpatch_load
   handoff_pre_attempt
@@ -777,14 +821,14 @@ HANDOFF_TARGETS
   # restoring/reporting so the caller's kernel-log drain captures the tail of
   # KSU init and the first post-load events rather than stopping mid-init.
   if [ "$hr_target" = "ksu" ]; then
+    # Synchronous post-Live hooks (P5 helper load in HONOR pack): fast, bounded,
+    # runs while KSU is Live and SELinux is still permissive before restore.
+    handoff_run_hooks post_ksu_live
     ks_settle="${KSU_POST_LIVE_SETTLE_SEC:-3}"
     case "$ks_settle" in ''|*[!0-9]*) ks_settle=3 ;; esac
-    # Capture post-Live forensics inside the existing settle window (a subshell
-    # explicitly joined by `wait` before restore_enforce — never detached) so
-    # root script reaches restore_enforce and exits at Phase 1's timing instead
-    # of racing native's concurrent handoff probe teardown.
+    # Joined settle subshell: never detached, finishes before restore_enforce.
     if [ "${HANDOFF_SHELL_POST_FORENSICS:-1}" = "1" ]; then
-      ( handoff_forensic_post ) &
+      ( handoff_run_hooks settle ) &
       fp_pid=$!
       if [ "$ks_settle" -gt 0 ]; then
         handoff_log "[*] post-handoff settle ${ks_settle}s (kernelsu Live; log drain active)"
@@ -799,7 +843,8 @@ HANDOFF_TARGETS
     fi
     handoff_post_handoff
   elif [ "${HANDOFF_SHELL_POST_FORENSICS:-1}" = "1" ]; then
-    handoff_forensic_post
+    handoff_generic_forensic_post
+    handoff_run_hooks post_fail
   fi
   # The result line is printed before enforcing returns.  A root script that
   # carries the timer's fake-cred SID is checked as u:r:kernel:s0, which may

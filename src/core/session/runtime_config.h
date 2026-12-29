@@ -174,6 +174,12 @@ namespace ghostlock::config {
     /* The process snapshot is owned by ExploitSession. Callers reach it through
  * this accessor; the public reference alias is gone (CPP12/SESSION-01). */
     RuntimeConfig &runtime_config_snapshot() noexcept;
+
+    /* Handoff-only `$0.conf` values stored outside RuntimeConfig/ExploitSession
+     * so their layout never shifts (fixed static buffers in runtime_config.cpp). */
+    void set_handoff_options_kv(const std::string &kv, const std::string &assets_dir);
+    const char *handoff_options_kv_snapshot() noexcept;
+    const char *handoff_assets_dir_snapshot() noexcept;
 } // namespace ghostlock::config
 
 #endif

@@ -242,8 +242,10 @@
     <string name="external_reason_write">The profile copy could not be written.</string>
     <string name="external_reason_read">The profile cannot be read or parsed.</string>
     <string name="profile_field_invalid">invalid or missing</string>
-        <string name="safe_mode_label">Safe mode</string>
+    <string name="safe_mode_label">Safe mode</string>
     <string name="safe_mode_summary">Disable all modules</string>
+    <string name="clean_late_load_label">Disable existing modules</string>
+    <string name="clean_late_load_summary">Run once, then turn off. Marks existing modules disabled; re-enable them in your root manager.</string>
     <string name="shizuku_label">Run via Shizuku</string>
     <string name="shizuku_summary">Runs as shell, bypassing the app\'s own seccomp filter.</string>
     <string name="shizuku_status_not_running">Start Shizuku, then return here</string>

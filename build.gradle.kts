@@ -100,7 +100,7 @@ tasks.register<Exec>("buildGhostlockNative") {
     inputs.files(
         fileTree("src") { include("**/*.c", "**/*.h", "**/*.cpp", "**/*.hpp") },
         /* Embedded as a C string into the binary by the Makefile. */
-        file("src/core/handoff/handoff.sh"),
+        fileTree("src/core/handoff") { include("*.sh", "vendor/*.sh") },
         file("src/Makefile"),
     )
     outputs.file(file("build/native/ghostlock"))
@@ -153,10 +153,26 @@ tasks.register<Exec>("buildTimerTool") {
         fileTree("src/timer") { include("**/*.c", "**/*.h") },
         /* The same embedded core as the native: a core change must rebuild
          * this tool too, or the packaged libtimer.so carries the old script. */
-        file("src/core/handoff/handoff.sh"),
+        fileTree("src/core/handoff") { include("*.sh", "vendor/*.sh") },
         file("src/Makefile"),
     )
     outputs.file(file("build/native/timer"))
+}
+
+/* Tiny freestanding static selinuxfs probe (P4): packaged beside
+ * libghostlock.so and exec'd by the root handoff script. */
+tasks.register<Exec>("buildSelprobe") {
+    description = "buildSelprobe"
+    workingDir(file("src"))
+    commandLine("make", "selprobe")
+    val ndk = resolveNdkDir()
+    environment("ANDROID_NDK_HOME", ndk)
+    environment("NDK_ROOT", ndk)
+    inputs.files(
+        file("src/core/handoff/selprobe.c"),
+        file("src/Makefile"),
+    )
+    outputs.file(file("build/native/selprobe"))
 }
 
 tasks.register<Copy>("prepareGhostlockJniLibs") {
@@ -165,10 +181,12 @@ tasks.register<Copy>("prepareGhostlockJniLibs") {
     dependsOn("buildGhostlockCompatHelper")
     dependsOn("buildDirtyfragProbe")
     dependsOn("buildTimerTool")
+    dependsOn("buildSelprobe")
     from("build/native/ghostlock") { rename { "libghostlock.so" } }
     from("build/native/ghostlock32") { rename { "libghostlock32.so" } }
     from("build/native/libdfprobe.so") { rename { "libdfprobe.so" } }
     from("build/native/timer") { rename { "libtimer.so" } }
+    from("build/native/selprobe") { rename { "libselprobe.so" } }
     into("app/src/main/jniLibs/arm64-v8a")
     /* Strip only the packaged copies: static libc++ carries its DWARF into the
      * binary, while the top-level ghostlock keeps its symbols for the
@@ -178,7 +196,7 @@ tasks.register<Copy>("prepareGhostlockJniLibs") {
         .resolveSibling("llvm-strip").absolutePath
     val packagedDir = File(rootDir, "app/src/main/jniLibs/arm64-v8a")
     doLast {
-        for (name in listOf("libghostlock.so", "libghostlock32.so", "libdfprobe.so", "libtimer.so")) {
+        for (name in listOf("libghostlock.so", "libghostlock32.so", "libdfprobe.so", "libtimer.so", "libselprobe.so")) {
             val code = ProcessBuilder(stripPath, "--strip-all", File(packagedDir, name).absolutePath)
                 .inheritIO()
                 .start()

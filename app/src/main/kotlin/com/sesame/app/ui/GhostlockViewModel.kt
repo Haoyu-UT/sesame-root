@@ -255,6 +255,7 @@ class GhostlockViewModel(
 
     private val runSettingsActionsImpl = object : RunSettingsActions {
         override fun safeModeChanged(enabled: Boolean) = toggleSafeMode(enabled)
+        override fun cleanLateLoadChanged(enabled: Boolean) = toggleCleanLateLoad(enabled)
         override fun shizukuChanged(enabled: Boolean) = toggleShizuku(enabled)
         override fun close() = onCloseRunSettings()
     }
@@ -1322,6 +1323,13 @@ class GhostlockViewModel(
         repository.setSafeModeEnabled(enabled)
         mutableState.update { it.copy(
             session = it.session.copy(runSettings = it.session.runSettings.copy(safeModeEnabled = enabled)),
+        ) }
+    }
+
+    fun toggleCleanLateLoad(enabled: Boolean) {
+        repository.setCleanLateLoadEnabled(enabled)
+        mutableState.update { it.copy(
+            session = it.session.copy(runSettings = it.session.runSettings.copy(cleanLateLoadEnabled = enabled)),
         ) }
     }
 
@@ -3129,6 +3137,7 @@ class GhostlockViewModel(
                     ),
                     runSettings = it.session.runSettings.copy(
                         safeModeEnabled = snapshot.safeModeEnabled,
+                        cleanLateLoadEnabled = snapshot.cleanLateLoadEnabled,
                     ),
                     access = it.session.access.copy(
                         shizukuEnabled = snapshot.shizukuEnabled,

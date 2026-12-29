@@ -321,6 +321,12 @@ struct Cli {
     /// --cut-run: write safe_mode = true in the run document
     #[arg(long)]
     safe_mode: bool,
+    /// --cut-run: set one handoff option `key=value` (boolean values true/false only); repeatable
+    #[arg(long, value_name = "KEY=VALUE")]
+    handoff_opt: Vec<String>,
+    /// --cut-run: merge a JSON object of boolean handoff options into handoff.options (max 4 KiB)
+    #[arg(long, value_name = "JSON")]
+    handoff_options: Option<String>,
     /// --cut-run: run work directory (the `work.dir` leaf)
     #[arg(long, value_name = "DIR")]
     run_work_dir: Option<String>,
@@ -4842,14 +4848,130 @@ fn run_cut_run(cli: &Cli) -> Result<i32> {
         if result.carrier.is_empty() { "(none)" } else { result.carrier.as_str() },
         if result.lock_source.is_empty() { "(none)" } else { result.lock_source.as_str() },
     );
+    let run_json_text = if !cli.handoff_opt.is_empty() || cli.handoff_options.is_some() {
+        merge_handoff_options_run_json(
+            &result.json,
+            &cli.handoff_opt,
+            cli.handoff_options.as_deref(),
+        )
+        .map_err(ExtractError::new)?
+    } else {
+        result.json
+    };
     if let Some(out) = &cli.out {
-        std::fs::write(out, result.json.as_bytes())
+        std::fs::write(out, run_json_text.as_bytes())
             .map_err(|err| ExtractError::new(format!("{}: {err}", out.display())))?;
         eprintln!("info: run document written to {}", out.display());
     } else {
-        print!("{}", result.json);
+        print!("{}", run_json_text);
     }
     Ok(0)
+}
+
+const HANDOFF_OPTION_KEYS: [&str; 1] = ["clean_late_load"];
+
+fn merge_handoff_options_run_json(
+    json_text: &str,
+    kv_opts: &[String],
+    json_opt: Option<&str>,
+) -> std::result::Result<String, String> {
+    let mut merged = serde_json::Map::new();
+    if let Some(raw) = json_opt {
+        if raw.len() > 4096 {
+            return Err("handoff --handoff-options exceeds 4096 bytes".to_string());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|err| format!("--handoff-options is not valid JSON: {err}"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "--handoff-options must be a JSON object".to_string())?;
+        for (k, v) in obj {
+            if !HANDOFF_OPTION_KEYS.contains(&k.as_str()) {
+                return Err(format!("unknown handoff option '{k}'"));
+            }
+            if !v.is_boolean() {
+                return Err(format!("handoff option '{k}' must be a boolean"));
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    for entry in kv_opts {
+        let (key, val) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("--handoff-opt '{entry}' expects key=value"))?;
+        if !HANDOFF_OPTION_KEYS.contains(&key) {
+            return Err(format!("unknown handoff option '{key}'"));
+        }
+        let b = match val {
+            "true" => serde_json::Value::Bool(true),
+            "false" => serde_json::Value::Bool(false),
+            _ => return Err(format!("--handoff-opt '{key}' value must be true or false")),
+        };
+        merged.insert(key.to_string(), b);
+    }
+    if merged.is_empty() {
+        return Ok(json_text.to_string());
+    }
+    let mut root: serde_json::Value = serde_json::from_str(json_text)
+        .map_err(|err| format!("cut run.json reparse failed: {err}"))?;
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "run document is not a JSON object".to_string())?;
+    if root_obj.get("handoff").map_or(true, |h| h.is_null()) {
+        root_obj.insert("handoff".to_string(), serde_json::Value::Object(serde_json::Map::new()));
+    }
+    let handoff = root_obj
+        .get_mut("handoff")
+        .and_then(|h| h.as_object_mut())
+        .ok_or_else(|| "run document handoff is not an object".to_string())?;
+    let opts_entry = handoff
+        .entry("options".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let opts_obj = opts_entry
+        .as_object_mut()
+        .ok_or_else(|| "run document handoff.options is not an object".to_string())?;
+    for (k, v) in merged {
+        opts_obj.insert(k, v);
+    }
+    Ok(ghostlock_extract::transport::render_canonical_json(
+        &document::Node::from_json(&root),
+    ))
+}
+
+#[cfg(test)]
+mod handoff_options_tests {
+    use super::merge_handoff_options_run_json;
+
+    #[test]
+    fn handoff_opt_merges_and_preserves_targets() {
+        let base = r#"{"mode":"ghostlock","handoff":{"targets":[{"kind":"ksu","package":"p","source":"/s","kmi":"k"}]}}"#;
+        let out = merge_handoff_options_run_json(base, &["clean_late_load=true".to_string()], None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["handoff"]["options"]["clean_late_load"], serde_json::Value::Bool(true));
+        assert_eq!(v["handoff"]["targets"][0]["kind"], serde_json::Value::String("ksu".into()));
+    }
+
+    #[test]
+    fn handoff_options_json_merges_with_kv_override() {
+        let base = r#"{"mode":"ghostlock","handoff":{"targets":[]}}"#;
+        let out = merge_handoff_options_run_json(
+            base,
+            &["clean_late_load=false".to_string()],
+            Some(r#"{"clean_late_load":true}"#),
+        ).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["handoff"]["options"]["clean_late_load"], serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn handoff_options_rejects_bad_types_and_keys() {
+        let base = r#"{"mode":"ghostlock"}"#;
+        assert!(merge_handoff_options_run_json(base, &["clean_late_load=yes".to_string()], None).is_err());
+        assert!(merge_handoff_options_run_json(base, &["unknown=1".to_string()], None).is_err());
+        assert!(merge_handoff_options_run_json(base, &[], Some(r#"{"clean_late_load":1}"#)).is_err());
+        assert!(merge_handoff_options_run_json(base, &[], Some(r#"[true]"#)).is_err());
+        assert!(merge_handoff_options_run_json(base, &[], Some(r#"{"bogus":true}"#)).is_err());
+    }
 }
 
 fn parse_verify_document(text: &str, base: Option<&Path>) -> Result<document::Node> {

@@ -132,12 +132,14 @@ int main(int argc, char **argv) {
                                      "GHOSTLOCK_GUARD_HELPER_DIR",
                                      "GHOSTLOCK_SGPATCH_DIR",
                                      "GHOSTLOCK_HANDOFF_TARGETS",
-                                     "GHOSTLOCK_ROOT_SHELL"}) {
+                                     "GHOSTLOCK_ROOT_SHELL",
+                                     "GHOSTLOCK_CLEAN_LATE_LOAD"}) {
                 unsetenv(name);
             }
             auto apply_env = [](const char *name, const std::string &value) {
                 if (!value.empty()) setenv(name, value.c_str(), 1);
             };
+            config::set_handoff_options_kv(run_document.handoff_options_kv, run_document.work.guard_assets);
             if (run_document.work.present) {
                 apply_env("GHOSTLOCK_HOME", run_document.work.dir);
                 apply_env("GHOSTLOCK_KSU_LOG", run_document.work.ksu_log);

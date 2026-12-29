@@ -11,6 +11,7 @@ data class KernelSnapshot(
     /** User-selected Shizuku path; opt-in only, never seeded from a profile. */
     val shizukuEnabled: Boolean = false,
     val shizukuStatus: ShizukuStatus,
+    val cleanLateLoadEnabled: Boolean = false,
 )
 
 enum class ShizukuStatus { NOT_REQUIRED, NOT_RUNNING, PERMISSION_REQUIRED, READY }

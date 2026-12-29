@@ -43,6 +43,7 @@ namespace ghostlock::session {
         /* handoff (default when absent) | shell */
         std::string endgame = "handoff";
         bool status_record = false;
+        std::string handoff_options_kv = "CLEAN_LATE_LOAD='0'\n";
         RunWork work;
         std::vector<RunHandoffTarget> handoff_targets;
         /* mode dirtyfrag_stage: the page-cache stage plan and its variant. */

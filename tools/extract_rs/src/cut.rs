@@ -405,11 +405,17 @@ pub fn stamp_run_document(
                 "a run with endgame=shell carries no handoff targets",
             ));
         }
-        set_member(
-            &mut resolved,
-            "handoff",
-            handoff_targets_node(handoff_targets)?,
-        );
+        let hnode = handoff_targets_node(handoff_targets)?;
+        let targets_node = member(&hnode, "targets")
+            .cloned()
+            .unwrap_or_else(|| Node::Array(Vec::new()));
+        // Preserve handoff.options (and sibling keys) stamped/cut earlier.
+        let mut merged_handoff = match member(&resolved, "handoff") {
+            Some(existing @ Node::Obj(_)) => existing.clone(),
+            _ => Node::Obj(Vec::new()),
+        };
+        set_member(&mut merged_handoff, "targets", targets_node);
+        set_member(&mut resolved, "handoff", merged_handoff);
     }
     Ok(transport::render_canonical_json(&resolved))
 }
@@ -1500,6 +1506,19 @@ mod tests {
         assert_eq!(value["work"]["ksu_log"], serde_json::Value::Null);
         assert_eq!(value["work"]["guard_assets"], "/work/guard-assets");
         assert_eq!(value["handoff"]["targets"][0]["source"], "/work/ksu-0");
+
+        let with_opts = Node::Obj(vec![
+            ("mode".to_string(), Node::Str("ghostlock".to_string())),
+            ("endgame".to_string(), Node::Str("handoff".to_string())),
+            ("handoff".to_string(), Node::Obj(vec![(
+                "options".to_string(),
+                Node::Obj(vec![("clean_late_load".to_string(), Node::Bool(true))]),
+            )])),
+        ]);
+        let json2 = stamp_run_document(&with_opts, Some(&work), Some(true), &targets).unwrap();
+        let value2: serde_json::Value = serde_json::from_str(&json2).unwrap();
+        assert_eq!(value2["handoff"]["options"]["clean_late_load"], true);
+        assert_eq!(value2["handoff"]["targets"][0]["source"], "/work/ksu-0");
 
         let shell = Node::Obj(vec![
             ("mode".to_string(), Node::Str("ghostlock".to_string())),

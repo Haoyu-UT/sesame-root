@@ -11,6 +11,7 @@ libghostlock32.so
 libextract.so
 libdfprobe.so
 libtimer.so
+libselprobe.so
 build/
 /.build/
 .DS_Store

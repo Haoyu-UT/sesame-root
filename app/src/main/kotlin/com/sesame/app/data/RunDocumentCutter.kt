@@ -15,6 +15,15 @@ import java.nio.charset.StandardCharsets
  * renders a transport document in Kotlin.
  */
 internal object RunDocumentCutter {
+    /** Canonical `handoff.options` JSON for a P3 toggle; null when disabled. */
+    fun handoffOptionsJson(cleanLateLoad: Boolean): String? =
+        if (cleanLateLoad) "{\"clean_late_load\":true}" else null
+
+    internal fun handoffOptionsCommandArgs(options: Options): List<String> {
+        val json = options.handoffOptionsOverrideJson ?: handoffOptionsJson(options.cleanLateLoad)
+        return if (json.isNullOrEmpty()) emptyList() else listOf("--handoff-options", json)
+    }
+
     data class Work(
         val dir: String,
         val debug: String? = null,
@@ -31,6 +40,8 @@ internal object RunDocumentCutter {
         val carrier: String? = null,
         val lockSource: String? = null,
         val safeMode: Boolean = false,
+        val cleanLateLoad: Boolean = false,
+        val handoffOptionsOverrideJson: String? = null,
         val stagePlan: String? = null,
         val stageVariant: String = "full",
         val statusRecord: Boolean = false,
@@ -62,6 +73,7 @@ internal object RunDocumentCutter {
         options.carrier?.let { command += listOf("--carrier", it) }
         options.lockSource?.let { command += listOf("--lock-source", it) }
         if (options.safeMode) command += "--safe-mode"
+        command += handoffOptionsCommandArgs(options)
         options.stagePlan?.let { command += listOf("--stage-plan", it) }
         if (options.statusRecord) command += "--status-record"
         options.handoffTargetsFile?.let { command += listOf("--handoff-targets-file", it) }

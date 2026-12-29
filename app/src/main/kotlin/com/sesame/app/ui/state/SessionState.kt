@@ -85,6 +85,7 @@ data class SessionState(
     data class RunSettingsState(
         val safeModeEnabled: Boolean = false,
         val debugKernelLogEnabled: Boolean = true,
+        val cleanLateLoadEnabled: Boolean = false,
     )
 
     /** The last run: its verdict, its log lines, and the log sheet's state. */

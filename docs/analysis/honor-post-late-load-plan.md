@@ -24,6 +24,19 @@ QEMU session archive (`honor-amg-postload-observability` — curated README verd
 oops traces, scripts and summary index; left uncommitted in the private repo alongside other
 QEMU session archives), and the issue #40 report archive for kernel `6.1.157-android14-11-g2646292297b1`.
 
+
+> **Update (2026-12-29):** `handoff-vendor-packs-plan.md` was approved in full by
+> the operator and **Commit 1** (vendor packs `oplus.sh`/`honor.sh`, hook registry,
+> `HONOR_VENDOR` two-gate model, `handoff.options` + shared `handoff_options.c`,
+> generic AIDL `runExploitWithOptions = 10`, timer `$0.conf` `HANDOFF_ASSETS_DIR`
+> fix, final P3 strings `Disable existing modules` / `停用现有模块`) is implemented
+> and verified on host, OnePlus (`e9b70795` `sgpatch` 3 handlers patched, Gate 1
+> closed) and diting (Gate-1-closed default run, UI P3 toggle run, SAF report zip).
+> It is uncommitted in the working tree awaiting the operator's explicit Commit 1
+> approval (D16). Details and hashes: `handoff-vendor-packs-plan.md` §12 and NAS
+> folder `ghostlock-builds/2026-12-29-honor-vendor-packs-commit1/`. Commit 2 (P5
+> automatic `hshield` Steps A+B) follows after Commit 1 lands.
+
 ## 1. Problem and evidence
 
 Issue [#40](https://github.com/Haoyu-UT/sesame-root/issues/40) rc4
@@ -335,14 +348,15 @@ Shared rules for all Phase 4 code:
     `timer.c:3753` (`libtimer.so` writer — same edit as P6(a), which removes its hardcoded
     `SAFE_MODE=0` pattern).
   - **CLI (`app/src/main/assets/cli/execute.sh`):** add an explicit flag (e.g.
-    `--clean-late-load` for P3; likewise for P5 only if P5 ships as an option rather than
-    default) that passes the value into `--cut-run` / `--resolve-handoff` so it lands in
+    `--clean-late-load` for P3; P5 is automatic on HONOR with no CLI flag per operator
+    decision 2026-12-29) that passes the value into `--cut-run` / `--resolve-handoff` so it lands in
     `run.json`, and print it in `--help` / usage.
   - **`--shell` / `--endgame shell`:** handoff does not run in shell endgame (drops to uid-0
-    shell with SELinux permissive until reboot), so P3 (and P5) handoff options do not apply
+    shell with SELinux permissive until reboot), so handoff options (P3) do not apply
     there; document this in `execute.sh` usage and log/ignore cleanly rather than failing.
-    Always-on forensics and P2/P4 remain attached to the handoff path and therefore run on
-    every app and CLI (`handoff` endgame) run, with both backends.
+    Forensics and P2/P4 attach to the handoff path (so never in `--shell`); once
+    `handoff-vendor-packs-plan.md` lands they are further scoped by the two-gate model
+    (P2/P4 and HONOR forensics on HONOR Gate 1; generic read-only forensics per D8).
 
 #### Always-on forensic dump (`dump_debug` extension in `ops.cpp` / post-handoff refresh)
 
@@ -388,7 +402,7 @@ the permissive prep section of the root script or hook):
 **UI / settings option** (name indicative; exact user-facing text follows the "instructive, not
 explanatory" rule — says what to do/expect, no internal mechanism lecture), off by default for
 normal runs so a reporter's default run is an unmodified baseline + full logging. Candidate
-label: "Clean late-load (disable existing modules before loading)" / "清洁加载（加载前停用已有模块并初始化 ksud）" — final wording reviewed under the user-string rule.
+Final shipped label/summary (2026-12-29): label "Disable existing modules" / "停用现有模块"; summary "Run once, then turn off. Marks existing modules disabled; re-enable them in your root manager." / "运行一次后关闭。会将现有模块标记为停用，完成后请在 Root 管理器中重新启用。"
 
 When **off**: current handoff + all passive Phase 4 logging above.
 
@@ -472,7 +486,7 @@ for 5.15 ABI quirks absent on AMG), no silent permissive fallback. A separate ma
 toggle for Permissive testing already belongs to advanced settings if ever requested — not
 part of P4.
 
-#### P5 — HONOR anti-root handling: passive `hisecd` forensics by default; portable kernel-module neutralization (Steps A/B QEMU gate PASSED 2026-12-29; shipping shape decided: option off by default, Steps A+B first)
+#### P5 — HONOR anti-root handling: passive `hisecd` forensics by default; portable kernel-module neutralization (Steps A/B QEMU gate PASSED 2026-12-29; shipping shape updated 2026-12-29: automatic on HONOR, NO user option, Steps A+B first)
 
 **Dropped:** `hisecd` SIGSTOP freeze window and any auto-`CONT` (reference evidence: ROL-W60
 `CONT` after load triggers rescan reset; left-frozen risks; AMG `hisecd` behavior differs and
@@ -481,10 +495,18 @@ zero risk.
 
 **Candidate neutralization ("silence module reports/scans, do not freeze `hisecd` and do not
 unload modules")** — Steps A/B QEMU gate on exact AMG Image + signed suite **PASSED** (see
-QEMU gate section below). Operator decisions (2026-12-29, approved recommendation):
-- Ship P5 neutralization as a **named explicit option, off by default** (consistent with P3's
-  explicit-option pattern and the shared `run.json` → sidecar transport rule, with a matching
-  `execute.sh` flag). Passive `hisecd.txt` forensics stay always-on by default regardless.
+QEMU gate section below). Operator decisions (2026-12-29, updated per operator review):
+- **Ship P5 neutralization AUTOMATICALLY on HONOR — NO user option anywhere** (operator
+  decision updated 2026-12-29, superseding the earlier named-option recommendation): no UI
+  switch, no CLI flag, no `handoff.options` key, no `$0.conf` toggle. Gate 1 (`HONOR_VENDOR`
+  vendor identity) decides whether HONOR pack hooks register; Gate 2 (P5's own target checks:
+  exact-`uname -r` `.ko` staged, in-module `core_kallsyms` lookup + semantic checks, not already loaded) decides
+  `apply` vs `skip reason=...`. Passive `hisecd.txt` forensics stay always-on on HONOR.
+  Operator rationale: the user cannot know these kernel modules' behavior better than us;
+  if anything goes wrong we fetch the exact firmware, investigate and improve — never ask
+  the reporter to understand or toggle a kernel-module knob. Loaded in `post_ksu_live`
+  (synchronous, bounded `timeout`, always returns 0, before `restore_enforce`), results
+  written to `$LOG` and `hshield.txt` (`chmod 644`, auto-zipped into report).
 - First reporter build uses **Steps A+B only** (QEMU-verified, and measured to silence every
   STP upload + scanner dispatch). Step C (`rootscan` timer/work/notifier — static/BTF only,
   TEE prevents any QEMU test) is **deferred** from the first reporter build; revisit only if
@@ -542,48 +564,62 @@ QEMU gate section below). Operator decisions (2026-12-29, approved recommendatio
     NULL (verified to yield `hshield ... [permanent], Live` in `/proc/modules`). Never call
     `__traceiter_*` tracepoint iterators through C function pointers (KCFI faulted in QEMU
     test harness; plain module load is the real trigger).
-  - Kernel function addresses (`mutex_lock`, `mutex_unlock`, `del_timer_sync`, `cancel_work_sync`,
-    `unregister_pm_notifier` — all exported `T` symbols) can also be resolved from runtime
-    `/proc/kallsyms` and passed as `ulong` module params (casting to typed function pointers),
-    so the helper LKM itself needs **no per-boot `SHN_ABS` symbol patching** at load.
-- **Portability / zero magic addresses (answer to "new build shifts offsets — can we adapt?")**
-  - **Never** bake section offsets (`.bss+0x78` etc.), `.text` offsets, or section indices into
-    shipped code — those were analysis measurements only.
-  - Resolution on the device per run, in order with cross-checks:
-    1. Runtime `/proc/kallsyms` exact-name match (`CONFIG_KALLSYMS_ALL=y` on AMG includes static
-       `b`/`d` symbols; already includes KASLR slide; also handles `kernel_stp` built into
-       `vmlinux` as on FCP `6.1.157` where there is no `kernel_stp` module directory).
-    2. On-device `.ko` ELF `.symtab` offset + `/sys/module/<m>/sections/.bss` (or `.data`) base —
-       `address = runtime_section_base + st_value` with section resolved by name via ELF
-       section headers. Because `.ko` `.symtab` offsets are read fresh from **that device's own
-       `.ko` file** each boot, **any OTA offset shift adapts automatically without profile or
-       code changes**.
-    3. Cross-check: when both sources resolve a symbol, require them to agree. Also run object
-       sanity checks (pointer alignment and kernel-range checks; for `notifier_block`, its
-       `notifier_call` pointer must lie inside `rootscan`'s runtime `.text` section range from
-       `/sys/module/rootscan/sections/.text`).
-  - **Fragile compiler-local names:** `module_init_do_work.system_sr_notifier` has a
-    function-name prefix that can change on rebuild. Match by exact name first, else in
-    `.symtab` find `.data` symbols of `st_size == sizeof(struct notifier_block)` (24 B per AMG
-    BTF) with a `notifier_call` inside module `.text` — and if more than one or zero match,
-    skip the notifier sub-step only (`HSHIELD-SKIP nb ambiguous`). Never guess.
-  - **Fail-closed per step:** unresolved symbol, cross-check mismatch, missing mutex or missing
-    `/sys/module` section → skip only that step, log exact reason (`sym-missing` /
-    `addr-mismatch` / `sanity-fail`). Steps A, B, C are independent; A+B alone already stop STP
-    uevents and STP scanner dispatch. Never write a guessed address under any path.
-  - **Adaptation summary:** KASLR slide → automatic; `.data`/`.bss` offset shifts → automatic
-    from device `.ko` `.symtab`/kallsyms; `timer_list`/`work_struct`/`mutex` layout shifts →
-    automatic (opaque pointers into kernel APIs; only universal `list_head` pair used);
-    symbol rename / LTO removal / built-in-vs-module topology change → kallsyms path covers
-    built-ins where named symbols survive; on symbol disappearance skip cleanly and log.
-- **Helper `.ko` loading across kernels:** helper needs `struct module` matching target BTF
-  (`module-layout-fix.py` per target Image — same tooling already used for KSU LKM and test
-  modules) and target vermagic string (pack-time per supported test kernel store entry, or
-  load-time vermagic string replacement in `.modinfo` without `IGNORE_MODVERSIONS` — AMG has
-  `CONFIG_MODULE_FORCE_LOAD` unset). Since undefined symbols are passed via params (or limited
-  to exported symbols), no per-boot kallsyms symbol table patch is needed. Decide exact pack/load
-  plumbing (bundled per-KMI asset vs patched at pack time from test-kernel store) in the Phase 4
-  design review once QEMU proves Steps A/B.
+  - Exported kernel functions used by the product helper (`mutex_trylock`, `mutex_unlock`,
+    `msleep`) are normal exported C calls (`extern` symbols resolved by the kernel module
+    loader at `insmod`, direct `bl` relocations — KCFI-safe). Never cast a `__traceiter_*`
+    tracepoint iterator or untyped address to a C function pointer.
+- **Portability / zero magic addresses (updated 2026-12-29 for product `sgpatch` shape):**
+  - **Never** bake section offsets (`.bss+0x68` etc.), `.text` offsets, or section indices into
+    shipped code — those were analysis measurements only (even two on-disk HONOR
+    `kernel_stp.ko` files we audited put `g_kernel_stp_kobj` at `.bss+0x68` vs `.bss+0x78`).
+  - Product resolution runs **inside `hshield.c` in kernel C**, in `kernel_stp`'s own
+    `core_kallsyms` (`sg_module_symbol` helper copied from `sgpatch.c` — handles `LOCAL`
+    `b`/`d` static symbols, KASLR already applied by kernel; no `/proc/kallsyms` read, no
+    userspace ELF parser). `kernel_stp` built into `vmlinux` falls back to kprobe symbol
+    lookup by exact name.
+  - Object/code sanity before any write: data symbol address inside `kernel_stp`'s core
+    memory range; Step A also verifies a `cbz` instruction appears in `kernel_stp_upload`'s
+    first 16 instructions (the NULL guard really exists on this build) and current slot
+    value is NULL or kernel-range. Step B uses bounded `mutex_trylock` + `msleep` (≤500 ms)
+    so it can never block `module_init` in uninterruptible D-state holding `module_mutex`.
+  - **Fail-closed per step, clean module lifetime:** unresolved symbol, range check fail,
+    missing `cbz` guard or `lock-busy` → skip only that step and log `HSHIELD-SKIP reason=...`.
+    Steps A and B are independent. If neither step newly applies, `module_init` returns
+    `-ENOENT` and the kernel unloads `hshield` immediately; only an applied run stays
+    resident `[permanent]`. Never write a guessed address under any path.
+  - **Adaptation summary:** KASLR slide and `.bss`/`.data` section-offset shifts → automatic
+    (`core_kallsyms` gives live addresses); kernel API layout drift → none used beyond
+    `list_head` pair and opaque `struct mutex *` pointer passed to kernel's own mutex API;
+    symbol rename / code restructure removing the NULL guard → skipped cleanly via symbol
+    lookup / `cbz` check; different `kernel_stp` build on same `uname -r` additionally
+    constrained by exact-`uname -r` `.ko` asset match and `cbz`/range checks, with `hisecd`/TEE
+    behavior unobservable in QEMU and verified via Phase 3 `hshield.txt` bundles.
+- **Helper `.ko` loading across kernels:** native kbuild build per supported target Image
+  (same `build.sh` recipe and `CONFIG_DEBUG_INFO_BTF_MODULES` layout guard as `sgpatch`),
+  exact target `vermagic` via `LOCALVERSION` (AMG kernel enforces `vermagic`,
+  `CONFIG_MODULE_FORCE_LOAD` unset), and `.gnu.linkonce.this_module` size verified equal
+  to retail `kernel_stp.ko`'s size at asset build time (`sgpatch` `verify()` rule). Asset
+  named `hshield-<uname-r>.ko` and matched by `[ -f ]` in shell. Historical prototype notes (kept for record only — superseded by `sgpatch` shape above):
+  prototype used `module-layout-fix.py` single-reloc post-link layout and `ulong` address
+  params, both dropped in the product helper.
+
+**Product helper shape — `sgpatch` style (operator decision 2026-12-29, simplifies earlier param-based plan):**
+The QEMU gate below tested the param-passing prototype (`ulong` address params resolved
+externally). The **product** `hshield.c` instead mirrors `tools/secureguard_patch/sgpatch.c`:
+**zero `module_param`**, symbol lookup inside kernel in `kernel_stp`'s own `core_kallsyms`
+(`sg_module_symbol` pattern, module-core range checks), semantic fail-closed checks inside
+the module (`kernel_stp_upload` `cbz` NULL-guard instruction check for Step A; bounded
+`mutex_trylock`+`msleep` ≤500 ms and ≤64-node walk for Step B). If neither step applies,
+`module_init` returns `-ENOENT` so the kernel unloads the helper immediately (no resident
+artifact when nothing was done); if ≥1 step newly applies it returns `0` with no `module_exit`
+(`[permanent]`). `honor.sh` shell loader mirrors `sgpatch_load`: staged flat asset
+`$HANDOFF_ASSETS_DIR/hshield-$(uname -r).ko` (exact `uname -r` filename because AMG kernel
+enforces `vermagic`; first build bundles AMG `6.1.157-android14-11-g2646292297b1` only, built
+natively via `tools/honor_shield/build.sh` with `this_module` size check against retail
+`kernel_stp.ko`), 3–4 cheap shell checks, `insmod`, `HSHIELD` dmesg readback into `$LOG` and
+`hshield.txt` (`chmod 644` into report zip), always `return 0`. Runs automatically from
+`honor.sh` on `post_ksu_live` when Gate 1 (`HONOR_VENDOR`) is open. **The product `hshield.c`
+(not only the prototype) must pass its own AMG QEMU gate before Phase 3.**
 
 **QEMU gate for neutralization — Steps A/B PASSED (2026-12-29, 8/8 checks, 0 faults, clean poweroff):**
 Run on exact AMG Image (`6.1.157-android14-11-g2646292297b1`) + signed
@@ -700,8 +736,130 @@ Step C params were 0 (not run in QEMU). Results:
   - Candidate APK + `BUILD.txt` pushed to NAS folder
     `ghostlock-builds/2026-12-29-honor-postload-batch-a/` (hash-verified copy).
   - Still open for Phase 4 completion: Step 4.2 (batch B P3 option + P4 loop), P5 Steps A+B
-    option integration (batch B or C), AMG `honor` store entry + Tier-1 product integration
+    automatic HONOR integration (batch C), AMG `honor` store entry + Tier-1 product integration
     bench (best run once 4.2 product code exists so one bench covers P1–P5).
+
+### Step 4.2 batch B — implementation record (2026-12-29, uncommitted on base `ccd62d93`)
+
+> **Placement superseded pending review (2026-12-29):** operator review found the inline
+> HONOR placement in generic `handoff.sh` and per-flag `run.json`/AIDL/sidecar plumbing
+> undesirable before P5 lands. `handoff-vendor-packs-plan.md` (draft, awaiting operator
+> approval) moves Phase 4 HONOR policy (P2, P4, `hisecd`/HONOR DB forensics) and OPPO
+> `sgpatch` into build-time-concatenated vendor packs behind a common hook registry and
+> `handoff.options` transport. Batch B below is verified and **uncommitted**; if that
+> plan is approved it is refactored into that shape **before its first commit**, so the
+> uncommitted per-flag details below describe pre-refactor verification only.
+
+- **P3 explicit `Clean late-load` option (`CLEAN_LATE_LOAD`, default 0):**
+  - UI switch on Run settings (`高级选项` → `运行设置` → `Disable existing modules` / `停用现有模块`),
+    in-memory like `safeModeEnabled` (fresh app start always default off). User string
+    (instructive rule reviewed): EN `Turn on, run once, then turn off. Marks existing
+    modules disabled and prepares ksud. Re-enable modules in your root manager when
+    done.` (zh equivalent). Tells user it is non-destructive flags and how to re-enable
+    in manager (flags persist, turning option off does NOT clear them).
+  - Transport: `RunDocumentCutter.Options.cleanLateLoad` → `ghostlock-extract --cut-run
+    --clean-late-load` → top-level `"clean_late_load": true` in `run.json` (Rust clones
+    run doc Node so `--stamp-run` and `--resolve-handoff --apply-run` preserve it —
+    verified on device). `RunDocument.clean_late_load` bool → `main.cpp` sets
+    `GHOSTLOCK_CLEAN_LATE_LOAD` (in `--run` unset list first so per-run clean) →
+    `runtime_config.clean_late_load` → `ops.cpp` sidecar `CLEAN_LATE_LOAD=0|1`;
+    timer `timer_run_doc.clean_late_load` → `g_clean_late_load` → timer sidecar
+    `CLEAN_LATE_LOAD=%d`. Both `json_profile.cpp` `kTopKeys` and `profile_fields.c`
+    `top_keys` allowlists include `"clean_late_load"`. Shizuku path uses a new explicit
+    AIDL transaction ID `= 10` (`runExploitCleanLateLoad`) delegating to a shared impl
+    with `cleanLateLoad=true`, leaving `runExploit` (`= 2`) wire format unchanged.
+  - Shell sequence (`handoff.sh` `handoff_clean_late_load_pre/post`): pre runs inside
+    `handoff_ksu` **after** `ksu_ready` (never touches modules when KSU already loaded)
+    and right after staged `ksud` copy. Non-destructive `touch disable` only on module
+    dirs (`find -mindepth 1 -maxdepth 1 -type d`, includes dot dirs, safe ID charset
+    check) lacking both `disable` and `remove` flags; exact ID list and counts logged.
+    `restorecon` (`timeout 5`) on staged `ksud` paths only. Global `service.d` /
+    `post-fs-data.d` names logged-only via `find` (dotfiles included), never moved or
+    deleted. Post runs inside the joined settle subshell **before** `forensic_post` so
+    `adb-state-post`/`features-post` capture post-P3 state, before `restore_enforce`
+    keeps Enforcing: `ksud install` (`timeout 15`) only if installed `ksud` missing,
+    `debug mark refresh` (`timeout 10`) once, `chmod 771` `/data/adb` + `755` `ksud`
+    (logged before/after modes), `ksud -V` (`timeout 5`) check. Verified CLI names
+    against v3.4.2 `cli.rs` (`Install`, `Debug::Mark` `MarkCommand::Refresh`).
+  - CLI: `execute.sh --clean-late-load` passes `--clean-late-load` to `--cut-run` on
+    handoff runs, prints an explicit ignore message in `--shell` mode (`usage` updated;
+    `tools/test_execute_cli.py` ALL PASS).
+- **P4 automatic loop (no user option; never touches `setenforce`/drops Enforcing):**
+  - Probe binary is a tiny freestanding `-ffreestanding -nostdlib -static` ELF
+    (`src/core/handoff/selprobe.c`, ~4 KB stripped in APK, ~2 ms startup — the heavy
+    `libghostlock.so --sel-probe` exec measured ~1.5–2 s startup and overran the settle
+    window, so it was replaced). Packaged as `lib/arm64-v8a/libselprobe.so` via
+    `buildSelprobe` Gradle task + `prepareGhostlockJniLibs` (same packaging/exec-from-
+    `nativeLibraryDir` pattern as `libghostlock32.so`); sidecar `SELPROBE_BIN` points to
+    its path next to `/proc/self/exe` (`libghostlock.so`), works in app and unzipped CLI
+    layouts. Host override `KSU_SELPROBE_BIN` for stub tests.
+  - Pre baseline runs before module load: context canonical round-trip (`context`) and
+    `compute_av_user` access masks (`access`, class indices read dynamically from
+    `class/<name>/index`) saved to temp; `unlabeled` network AVC baseline counted from
+    `logcat-pre.txt`. Post runs inside the joined settle subshell after
+    `forensic_post` (still before `restore_enforce`).
+  - Trigger (positive only): `context_diff_count > 0` (compares **only** contexts with
+    `rc=0` in BOTH pre and post via one `awk` lookup) OR post `unlabeled` network AVC
+    count (`avc:.*denied` + `tcontext=u:object_r:unlabeled:s0` + network `tclass`) >
+    pre baseline. Post `rc=-...` (e.g. `EACCES` on selinuxfs under Enforcing) counts
+    as `context_unreadable_count`, **never** `context_diff_count` (avoids false action).
+    `avc_diff_count` logged as info only (KSU legitimately adds allow rules).
+    P4 logcat snapshots use the **same `-t 800` window** as `logcat-pre.txt` so
+    background baseline counts compare like-for-like.
+  - Action on positive only: narrow rule file `allow unlabeled unlabeled:* *;` plus
+    observed domain→unlabeled network-class rules (types extracted without `u:r:`
+    prefix, capped ≤18 extras, network classes only, logged verbatim) applied via
+    `timeout 15 ksud sepolicy apply <file>`, temp rule file deleted afterwards, bounded
+    recheck (`KSU_P4_RECHECK_SEC` default 2 s, capped ≤10 s) and status
+    `ok-noop` / `applied-improved` / `applied-still-failing` with
+    `unlabeled_avcs_before` / `unlabeled_avcs_after`. Written to
+    `$DEBUG_DIR/policy-health.txt` (`chmod 644`) and summary logged to `$LOG`.
+  - `features-post.txt` now runs one `ksud feature list` (`timeout 3`, first 60 lines)
+    and falls back to the `feature get` ids 0–6 loop only if `feature list` fails.
+- **Host gates:** `handoff_test.sh` (all 29 case groups incl. P3 off/on/already-loaded
+  and P4 `ok-noop`/`applied-improved`/`applied-still-failing`/context-flip/EACCES-no-
+  false-trigger/temp-cleanup/`feature list` fallback), `native-host-tests` (incl. new
+  `RunDocument` bool parse tests), `lint-tidy`, NDK `ghostlock`/`timer`/`selprobe` builds
+  0 warnings from new code (same 2 pre-existing `vrko_tag.c` warnings), Python
+  `tools/test_execute_cli.py` ALL PASS, Rust `cargo test` all pass (incl. new
+  `clean_late_load_run_json_flag` test), Kotlin `:app:testDebugUnitTest` full suite pass.
+- **`cmp_disasm` record vs pre-Phase-4 baseline:** all target instruction counts
+  unchanged (181/446/495/386/211). Two functions (`consumer_thread`,
+  `do_kernel5_fake_lock_route`) report `SHAPE-DIFF` on a single `ldrb [x, #0x340]` vs
+  `ldrb [x]` address-fold after `RuntimeConfig` grew one `bool` and shifted
+  `g_exploit_session` `.bss` address (`g_exploit_session+0x698` vs `+0x9d8` in `adrp`);
+  verified mnemonic sequences identical and `bl/blr/svc` counts identical (32/32 and
+  14/14). Zero critical-window instructions/syscalls added. `RESULT: FAIL` also has the
+  3 missing-in-both control symbols.
+- **diting device gates (build 1229 on base `ccd62d93` + working tree):**
+  - Native freestanding `libselprobe.so` on real `/sys/fs/selinux`: 9 valid contexts
+    canonical `rc=0`, `u:r:ksu:s0` `rc=-22`, 12 `access` queries `rc=0` (21 `rc=0` lines).
+  - Extractor `--cut-run --clean-late-load` writes `"clean_late_load": true`; survives
+    `--stamp-run` and `--resolve-handoff --apply-run` (verified on device).
+  - Fresh-boot default app run (P3 off): `state=completed`, `handoff=ok`, clean
+    `reason=handoff` restore, post `enforce=1`, no interruption; `CLEAN_LATE_LOAD=0`
+    sidecar; `policy-health=ok-noop` (`context_checked=9`, `context_diff_count=0`,
+    `context_unreadable_count=0`); `run-as` reads `policy-health.txt` non-empty.
+  - Real UI switch toggled ON via `checkable=true` node (diting Chinese locale labels):
+    run `state=completed`, `handoff=ok`, sidecar `CLEAN_LATE_LOAD=1` — full UI → run.json
+    → `RunDocument` → `runtime_config` → sidecar chain proven end-to-end. On diting
+    KSU-from-boot P3 pre skipped module flags as designed (real `/data/adb` stayed
+    `700`, `/data/adb/modules` absent).
+  - **Real SAF report export** (`导出报告` → `不附加，直接导出` → SAF `保存`): produced
+    `ghostlock-report-...zip` (175 entries) with all 10 new Phase 4 `.txt` files
+    present non-empty inside the app-exported zip under Enforcing.
+  - P3 full shell sequence on real diting root shell with real `/system/bin/restorecon`
+    and toybox `find`/`stat`/`chmod` on isolated fixture `KSU_ADB_DIR` (`KSU_PROC_MODULES`
+    fixture + fake ksud): `mA` newly marked disabled, `mB` (`disable`) and `mC` (`remove`)
+    skipped (`marked_new_disabled=1 already_flagged=2`), dotfiles logged-only and kept,
+    fixture `ksud install` rc=0, `mark refresh` rc=0, mode `700→771`, `-V` rc=0, empty
+    stderr. Cleaned all test fixtures afterwards; diting left Enforcing, KSU `Live`.
+  - APK + `BUILD.txt` pushed to NAS `ghostlock-builds/2026-12-29-honor-postload-batch-b/`
+    (md5 `f43d83709c2fe4462ae837aee1de7cb7`, hash-verified copy).
+- **Not device-gated:** Shizuku runtime P3 path (AIDL + Kotlin compile and unit tests
+  pass; shares cut/sidecar/handoff logic after `run.json`); P4 positive action on a real
+  failing HONOR device (Phase 3); P5 Steps A+B automatic HONOR integration and AMG `honor` store entry +
+  Tier-1 integration bench remain next before Phase 3.
 
 ## 3. Order, inputs, risks
 
@@ -716,15 +874,14 @@ are marked open until reporter bundles return.
    `honor-amg-postload-observability`.
 3. **Phase 4 — next, in dependency order:**
    - **Step 4.0 (neutralization feasibility gate) — DONE (Steps A/B QEMU gate PASS 2026-12-29).**
-     P5 shape settled: named explicit option off by default, Steps A+B on first build. Helper
+     P5 shape updated 2026-12-29: automatic on HONOR with no user option, Steps A+B on first build. Helper
      `.ko` pack/load plumbing for Phase 4: per-target `struct module` single-relocation layout
-     (`exit` NULL) + target vermagic baked per supported kernel build from test-kernel store
-     (`module-layout-fix` plus single-reloc step), kernel API addresses passed as `ulong` module
-     params — helper needs no per-boot symbol relocation against kallsyms. Helper is loaded by
-     `handoff.sh` in the pre-`restore_enforce` permissive window (resolved addresses computed
-     by a small pre-check step or passed as params from shell — prefer a tiny static userland
-     resolver or shell kallsyms + `/sys/module` section cross-check feeding the `.ko` params,
-     with fail-closed per step and exact `HSHIELD-SKIP` logging). Reusable QEMU tests are
+     native kbuild `exit` NULL + exact target `vermagic` with `this_module` size check against
+     retail `kernel_stp.ko`; zero `module_param` — symbol lookup inside `core_kallsyms` in
+     `hshield.c` like `sgpatch.c`). Helper is loaded by `handoff.sh` (in `honor.sh` on
+     `post_ksu_live`) in the pre-`restore_enforce` permissive window, with in-module
+     fail-closed per-step semantic checks, `-ENOENT` auto-unload on no-op, and `HSHIELD`
+     dmesg readback into `hshield.txt`. Reusable QEMU tests are
      stored in a tracked test directory in the private root repo (indexed from its HONOR
      anti-root and QEMU harness knowledge bases), with measured evidence curated as text in
      the private session archive and binary inputs referenced by hash only.
@@ -740,8 +897,9 @@ are marked open until reporter bundles return.
      `ksud sepolicy apply` → read-back loop (never drops Enforcing), plus propagation of P3
      option through route sidecars. Host stub tests for all branches (`ok-noop` on clean AMG-like
      output, action applied once on synthetic `unlabeled` AVCs, re-check counters logged).
-     (P5 neutralization option — Steps A+B only, loaded in the pre-`restore_enforce` permissive
-     window — joins batch B once helper `.ko` pack plumbing is in place, or a small batch C.)
+     (P5 neutralization — Steps A+B only, AUTOMATIC on HONOR with no user option per
+     operator decision 2026-12-29, loaded in `post_ksu_live` in the pre-`restore_enforce`
+     permissive window — lands as batch C after the vendor-pack refactor.)
    - **Phase 4 gates for every batch:** NDK build 0 warnings, `make -C src lint-tidy`,
      `make -C src native-host-tests`, `tools/cmp_disasm.py` against pre-Phase-4 baseline (attack/
      route instruction counts unchanged or explained — all new code is outside critical window),
@@ -764,17 +922,20 @@ are marked open until reporter bundles return.
      Run the real production chain (exploit → W1 → root script → `handoff.sh`) against AMG
      kernel + signed modules + real policy with seeded synthetic `/data/adb` fixtures
      (dummy module dirs, `.feature_config`, `service.d` files) to verify P1/P2, P4 probe
-     plumbing, P3 option steps and P5 option Steps A+B helper load inside the permissive
+     plumbing, P3 option steps and automatic P5 Steps A+B helper load inside the permissive
      window. **Explicit limit:** Tier-1 runs on a `vendor_boot` first-stage ramdisk (mksh +
      toybox) without TEE, `hisecd` daemon or Android runtime — it gates our product code's
      behavior on the real kernel/policy, it does not reproduce reporter's framework/TEE layer
      (which stays Phase 3's job via reporter report bundles).
 4. **Phase 3 (reporter validation, after Phase 4):** push final candidate APK to NAS with
    `BUILD.txt`; give reporter the APK and one short instruction ("install/update, run once, tap
-   export report and send the zip" — optional: run once with the labeled P3 option if we want a
-   two-point comparison, still one setting toggle and zero shell commands). Inspect the
-   automatically captured `logcat` AVC/crash stacks, tombstones, `log.db`/`event.db`, `/data/adb`
-   inventory, `hisecd` log and policy health log.
+   export report and send the zip" — P5 runs automatically on HONOR so no P5 toggle run is
+   needed; optional at most one extra run toggling labeled P3 `Clean late-load` only if
+   baseline bundle warrants it, zero shell commands). Inspect the automatically captured
+   `logcat` AVC/crash stacks, tombstones, `log.db`/`event.db`, `/data/adb` inventory, `hisecd`
+   log, `hshield.txt` (P5 apply/skip reasons, HSHIELD lines) and policy health log. If P5 or
+   another mechanism misbehaves on an exact build, fetch that firmware offline and fix rather
+   than adding reporter-facing knobs.
 5. **Close:** record confirmed mechanisms and updated HONOR quirk table in `HONOR-ANTIROOT.md`
    (private root repo) and summarize conclusions on public issue #40 (link only public fork /
    issue URLs, never private repo paths). Decide release.

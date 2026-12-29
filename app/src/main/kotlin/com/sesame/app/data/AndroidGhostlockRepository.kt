@@ -139,6 +139,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         preferences,
     )
     private var safeModeEnabled = false
+    private var cleanLateLoadEnabled = false
     private var shizukuEnabled = false
     private val shizukuRunner = ShizukuExploitRunner(appContext)
 
@@ -157,6 +158,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
             kernelRelease = release,
             socName = socName,
             safeModeEnabled = safeModeEnabled,
+            cleanLateLoadEnabled = cleanLateLoadEnabled,
             shizukuEnabled = shizukuActive,
             shizukuStatus = if (shizukuActive) shizukuRunner.status()
             else com.sesame.app.domain.model.ShizukuStatus.NOT_REQUIRED,
@@ -165,6 +167,10 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
 
     override fun setSafeModeEnabled(enabled: Boolean) {
         safeModeEnabled = enabled
+    }
+
+    override fun setCleanLateLoadEnabled(enabled: Boolean) {
+        cleanLateLoadEnabled = enabled
     }
 
     override fun setShizukuEnabled(enabled: Boolean) {
@@ -1146,6 +1152,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     RunDocumentCutter.Options(
                         mode = mode,
                         endgame = "handoff",
+                        cleanLateLoad = cleanLateLoadEnabled,
                         release = release,
                     ),
                     runFile,
@@ -1290,6 +1297,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                                     .onFailure { respond(null) }
                             }
                         },
+                        handoffOptionsJson = RunDocumentCutter.handoffOptionsJson(cleanLateLoadEnabled),
                     )
                 }
             }
@@ -1642,16 +1650,16 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         config.route ?: config.routeCandidates.firstOrNull { !it.timer }?.name
 
     /**
-     * Stages the bundled vendor-guard helpers into one runner-owned directory
-     * (`work.guard_assets`): the per-KMI SecureGuard patches and the vivo guard
-     * neutralisation helpers. Automatic, no user choice; null when the APK
-     * bundles none.
+     * Stages the bundled vendor-guard helpers and the SELinux context probe
+     * into one runner-owned directory (`work.guard_assets`). Automatic, no user
+     * choice; null only when nothing could be staged.
      */
     private fun stageGuardAssets(workDir: File): String? {
         val dir = File(workDir, "guard-assets")
         val sgpatch = SgpatchAssets.stage(appContext, dir)
         val helper = GuardHelperAssets.stage(appContext, dir)
-        return if (sgpatch != null || helper != null) dir.absolutePath else null
+        val probe = stageSelprobeNativeLibrary(appContext, dir)
+        return if (sgpatch != null || helper != null || probe) dir.absolutePath else null
     }
 
     /** The staged handoff targets in `kind|package|source|kmi` wire lines. */
@@ -2136,6 +2144,7 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
                     carrier = config.selectedCarrier,
                     lockSource = profileController.lockState(config.release)?.choice,
                     safeMode = safeModeEnabled,
+                    cleanLateLoad = cleanLateLoadEnabled,
                     statusRecord = true,
                     work = RunDocumentCutter.Work(
                         dir = workDir.absolutePath,

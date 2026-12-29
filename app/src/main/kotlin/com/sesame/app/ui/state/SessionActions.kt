@@ -26,6 +26,7 @@ interface HomeActions {
 
 interface RunSettingsActions {
     fun safeModeChanged(enabled: Boolean)
+    fun cleanLateLoadChanged(enabled: Boolean)
     fun shizukuChanged(enabled: Boolean)
     fun close()
 }

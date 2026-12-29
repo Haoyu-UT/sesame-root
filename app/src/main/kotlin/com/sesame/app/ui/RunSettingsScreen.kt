@@ -68,6 +68,12 @@ internal fun RunSettingsScreen(
                     summary = stringResource(R.string.safe_mode_summary),
                 )
                 SwitchPreference(
+                    checked = state.runSettings.cleanLateLoadEnabled,
+                    onCheckedChange = actions::cleanLateLoadChanged,
+                    title = stringResource(R.string.clean_late_load_label),
+                    summary = stringResource(R.string.clean_late_load_summary),
+                )
+                SwitchPreference(
                     checked = state.access.shizukuEnabled,
                     onCheckedChange = actions::shizukuChanged,
                     title = stringResource(R.string.shizuku_label),

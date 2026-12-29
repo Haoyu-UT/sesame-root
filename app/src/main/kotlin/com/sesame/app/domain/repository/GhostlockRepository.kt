@@ -35,6 +35,7 @@ interface GhostlockRepository {
     suspend fun snapshot(): KernelSnapshot
 
     fun setSafeModeEnabled(enabled: Boolean)
+    fun setCleanLateLoadEnabled(enabled: Boolean) {}
 
     /** Debug/test: run the DirtyFrag viability probe and return a one-line report. */
     suspend fun probeDirtyfrag(): String = "probe=NotRun (unsupported)"

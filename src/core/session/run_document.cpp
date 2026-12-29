@@ -1,6 +1,7 @@
 #include "session/run_document.hpp"
 
 #include "profile/json.h"
+#include "handoff/handoff_options.h"
 
 #include <cerrno>
 #include <cstdarg>
@@ -115,7 +116,7 @@ namespace ghostlock::session {
         const char *const kWorkKeys[] = {
             "dir", "debug", "ksu_log", "run_dir", "tuning", "guard_assets",
         };
-        const char *const kHandoffKeys[] = {"targets"};
+        const char *const kHandoffKeys[] = {"targets", "options"};
         const char *const kTargetKeys[] = {"kind", "package", "source", "kmi"};
         const char *const kStageKeys[] = {"plan", "variant"};
 
@@ -157,6 +158,15 @@ namespace ghostlock::session {
                       c)) {
                 return false;
             }
+            char opt_buf[1024];
+            char opt_err[256] = {};
+            if (handoff_options_render_kv(member(handoff, "options"), opt_buf,
+                                          sizeof(opt_buf), opt_err,
+                                          sizeof(opt_err)) != 0) {
+                return fail(c, "%s", opt_err[0] ? opt_err : "run: invalid handoff.options");
+            }
+            out->handoff_options_kv = opt_buf;
+
             const gl_json_value *targets = member(handoff, "targets");
 
             if (null_or_absent(targets)) {
