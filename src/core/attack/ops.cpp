@@ -11,6 +11,7 @@
 #include "support/fatal_error.hpp"
 
 #include "session/exploit_session.hpp"
+#include "session/handoff_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -308,6 +309,28 @@ namespace ghostlock::attack {
         std::string text;
         text += "HOME_DIR=" + shell_quote(cfg.home_dir) + "\n";
         text += "LOG=" + shell_quote(cfg.ksu_log_path) + "\n";
+        /* Dedicated anonymous report pipe for readiness; LOG stays a debug
+         * file only and is never read by handoff_probe (issue #96). */
+        auto &session_state = session::g_exploit_session;
+        if (!session_state.handoff_report_rfd.valid() ||
+            !session_state.handoff_report_wfd.valid()) {
+            int rfd = -1, wfd = -1;
+            std::string pipe_path, token;
+            if (session::handoff_probe_channel_open(rfd, wfd, pipe_path, token)) {
+                session_state.handoff_report_rfd.reset(rfd);
+                session_state.handoff_report_wfd.reset(wfd);
+                session_state.handoff_report_token = std::move(token);
+            } else {
+                pr_warning("handoff report pipe creation failed errno=%d\n", errno);
+            }
+        }
+        const std::string report_pipe_path =
+                session_state.handoff_report_wfd.valid()
+                    ? ("/proc/" + std::to_string(getpid()) + "/fd/" +
+                       std::to_string(session_state.handoff_report_wfd.get()))
+                    : std::string();
+        text += "REPORT_PIPE=" + shell_quote(report_pipe_path) + "\n";
+        text += "HANDOFF_TOKEN=" + shell_quote(session_state.handoff_report_token) + "\n";
         text += std::string("SAFE_MODE=") +
                 (session::g_exploit_session.profile.safe_mode() ? "1" : "0") + "\n";
         text += "VRKO_SELINUX_BLOCK=" +

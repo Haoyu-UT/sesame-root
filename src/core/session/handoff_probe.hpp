@@ -2,6 +2,7 @@
 #define GHOSTLOCK_HANDOFF_PROBE_HPP
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace ghostlock::session {
@@ -32,6 +33,8 @@ namespace ghostlock::session {
         bool enforce_ok = false;
         bool handoff_ok = false;
         bool handoff_failed = false;
+        bool token_seen = false;
+        bool enforce_restored = false;
 
         [[nodiscard]] bool ready() const noexcept {
             return module_visible || ksu_log_loaded || handoff_ok;
@@ -52,17 +55,21 @@ namespace ghostlock::session {
     KsuModuleState kernelsu_module_state() noexcept;
     bool kernelsu_module_visible() noexcept;
 
-    /* Re-scan the root-side log; markers accumulate into loaded/failed. */
-    bool scan_ksu_log(std::string_view path, bool &loaded, bool &failed) noexcept;
+    /* Create a per-run anonymous status pipe (O_CLOEXEC both ends, read end
+     * O_NONBLOCK). pipe_path_out is /proc/<pid>/fd/<wfd> for the script's
+     * REPORT_PIPE sidecar entry and token_out is a fresh random run token. */
+    bool handoff_probe_channel_open(int &rfd_out, int &wfd_out,
+                                    std::string &pipe_path_out,
+                                    std::string &token_out) noexcept;
 
-    /* Re-scan the root-side log for the manager-agnostic handoff summary. */
-    bool scan_handoff_log(std::string_view path, bool &ok, bool &failed) noexcept;
-
-    /* Run the module, log and enforce polls with the given policy. The log path
- * is the per-run file produced by the root script (U01-S14); the root script
- * and this probe must receive the same resolved path. */
+    /* Poll module state and drain the per-run anonymous report pipe (never a
+     * file). Only lines received AFTER the exact HANDOFF-TOKEN=<expected_token>
+     * line are accepted. enforce_ok requires a verified enforcing state
+     * (literal '1' from selinuxfs, or the script's ENFORCE-RESTORE wrote=1 line
+     * received over this run's pipe after token). */
     HandoffProbeResult handoff_probe_run(const HandoffPollPolicy &policy,
-                                         std::string_view ksu_log_path) noexcept;
+                                         int report_read_fd,
+                                         std::string_view expected_token) noexcept;
 } // namespace ghostlock::session
 
 #endif

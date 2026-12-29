@@ -50,9 +50,28 @@ handoff_log() {
   return 0
 }
 
+# Machine-readable readiness goes ONLY to a pre-opened anonymous pipe fd 8
+# (REPORT_PIPE=/proc/<native_pid>/fd/<wfd>), never to a file on disk. It is
+# separate from LOG so debug LOG files/copies never touch control signals and
+# open fd 8 never needs reopening after enforcing returns. (Issue #96.)
+REPORT_PIPE="${REPORT_PIPE:-}"
+HANDOFF_TOKEN="${HANDOFF_TOKEN:-}"
+REPORT_FD_OPEN=0
+if [ -n "$REPORT_PIPE" ]; then
+  if exec 8>>"$REPORT_PIPE" 2>/dev/null; then REPORT_FD_OPEN=1; fi
+fi
+
+handoff_report() {
+  if [ "$REPORT_FD_OPEN" = "1" ]; then
+    echo "$*" >&8 2>/dev/null || true
+  fi
+  return 0
+}
+
 handoff_say() {
   echo "$*"
   handoff_log "$*"
+  handoff_report "$*"
 }
 
 # Failure diagnostics for the KernelSU attempt: the core's own lines and the
@@ -88,6 +107,7 @@ restore_enforce() {
   if echo 1 > /sys/fs/selinux/enforce 2>/dev/null; then h_wrote=1; else h_wrote=0; fi
   h_after=$(cat /sys/fs/selinux/enforce 2>/dev/null)
   echo "ENFORCE-RESTORE reason=$h_reason before=${h_before:-unreadable} wrote=$h_wrote readback=${h_after:-unreadable}"
+  handoff_report "ENFORCE-RESTORE reason=$h_reason before=${h_before:-unreadable} wrote=$h_wrote readback=${h_after:-unreadable}"
 }
 
 # Safe mode marks every module disabled before any manager starts.
@@ -512,6 +532,7 @@ handoff_parse() {
 # magiskd is alive, KSU when the kernelsu module is Live in /proc/modules;
 # anything less is a failure of that target, and the next target is attempted.
 handoff_run() {
+  handoff_report "HANDOFF-TOKEN=$HANDOFF_TOKEN"
   handoff_safe_mode
   sgpatch_load
   handoff_pre_attempt
