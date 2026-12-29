@@ -250,32 +250,54 @@ handoff_run_sel_probe() {
   return 0
 }
 
+# Pure shell builtin field parser (no awk binary needed on minimal ramdisks,
+# zero child forks per line, and NO ${var%%|*} expansions because mksh treats a
+# bare `|` in parameter-expansion patterns as an empty alternative — use
+# IFS='|' read -r instead). Semantics identical to batch B awk: pre rows with
+# rc=0 compared against first matching post key; missing key or changed full
+# line -> diff; post field 3 != rc=0 -> unreadable, never context diff.
 handoff_count_probe_diff() {
-  # $1 = pre probe file, $2 = post probe file, $3 = kind (`ctx` or `av`);
-  # prints `<checked> <diff> <unreadable>` via one awk process (no per-line
-  # grep forks). ctx compares only lines where BOTH sides have rc=0; post
-  # rc=-... (e.g. EACCES on selinuxfs under Enforcing) counts as unreadable.
-  awk -F'|' -v kind="$3" '
-    FNR==NR {
-      key = (kind=="ctx") ? ($1 "|" $2) : ($1 "|" $2 "|" $3 "|" $4);
-      if (!(key in post_any)) { post_any[key]=1; post_rc[key]=$3; post_full[key]=$0 }
-      next
-    }
-    $1 == kind && $3 == "rc=0" {
-      tot++;
-      key = (kind=="ctx") ? ($1 "|" $2) : ($1 "|" $2 "|" $3 "|" $4);
-      if (!(key in post_any)) { diff++; next }
-      if (post_rc[key] != "rc=0") { unread++; next }
-      if (post_full[key] != $0) diff++
-    }
-    END { printf "%d %d %d\n", tot+0, diff+0, unread+0 }
-  ' "$2" "$1"
+  pf="$1"; tf="$2"; kind="$3"
+  tot=0; pdiff=0; punread=0
+  while IFS= read -r pline; do
+    IFS='|' read -r a1 a2 a3 a4 _arest <<EOF_SPLIT_A
+$pline
+EOF_SPLIT_A
+    [ "$a1" = "$kind" ] || continue
+    [ "$a3" = "rc=0" ] || continue
+    tot=$((tot + 1))
+    found=0; prc=""
+    while IFS= read -r tline; do
+      IFS='|' read -r b1 b2 b3 b4 _brest <<EOF_SPLIT_B
+$tline
+EOF_SPLIT_B
+      [ "$b1" = "$a1" ] || continue
+      [ "$b2" = "$a2" ] || continue
+      if [ "$kind" != "ctx" ]; then
+        [ "$b3" = "$a3" ] || continue
+        [ "$b4" = "$a4" ] || continue
+      fi
+      found=1; prc="$b3"; pfull="$tline"
+      break
+    done < "$tf"
+    if [ "$found" -eq 0 ]; then
+      pdiff=$((pdiff + 1))
+    elif [ "$prc" != "rc=0" ]; then
+      punread=$((punread + 1))
+    elif [ "$pfull" != "$pline" ]; then
+      pdiff=$((pdiff + 1))
+    fi
+  done < "$pf"
+  printf '%s %s %s\n' "$tot" "$pdiff" "$punread"
 }
 
-
-# Count `ctx` rows with rc=0 in probe file $1 (prints integer).
+# Count `ctx` rows with rc=0 in probe file $1 (prints integer, pure builtins).
 honor_count_ctx_rc0() {
-  awk -F'|' '$1=="ctx" && $3=="rc=0" {n++} END {print n+0}' "$1" 2>/dev/null || echo 0
+  n=0
+  while IFS='|' read -r c1 c2 c3 _crest; do
+    if [ "$c1" = "ctx" ] && [ "$c3" = "rc=0" ]; then n=$((n + 1)); fi
+  done < "$1"
+  printf '%s\n' "$n"
 }
 
 handoff_policy_health_pre() {
@@ -291,7 +313,7 @@ handoff_policy_health_pre() {
   handoff_run_sel_probe "$PH_PRE_CTX"
   ph_pre_probe_rc=$PH_LAST_PROBE_RC
   PH_PRE_COUNTS=$(handoff_count_probe_diff "$PH_PRE_CTX" "$PH_PRE_CTX" ctx)
-  PH_PRE_CTX_N=$(printf '%s' "$PH_PRE_COUNTS" | cut -d' ' -f1)
+  PH_PRE_CTX_N="${PH_PRE_COUNTS%% *}"
   case "$PH_PRE_CTX_N" in ''|*[!0-9]*) PH_PRE_CTX_N=0 ;; esac
 
   ph_sdir="${KSU_SELINUXFS:-/sys/fs/selinux}"
