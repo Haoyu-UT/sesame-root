@@ -6369,14 +6369,22 @@ static int kdp_main(struct timer_profile *profile, unsigned char *raw)
     io.ctx = prw;
     io.read64 = kdp_io_read;
     io.write64 = kdp_io_write;
-    if (umh_core_queue(&io, &core, image_runtime, path_va, path_va, script_va,
-                       0, scratch_va + 0x200, scratch_va + 0x300,
-                       envp_va) != 0)
     {
-        logf("[-] kdp: host patch failed; restoring\n");
-        umh_core_restore(&io, &core, image_runtime);
-        if (pipe_rw_restore(prw) != 0) park_forever("kdp restore failed");
-        return 1;
+        int qrc = umh_core_queue(&io, &core, image_runtime, path_va, path_va,
+                                 script_va, 0, scratch_va + 0x200,
+                                 scratch_va + 0x300, envp_va);
+
+        if (qrc != 0)
+        {
+            if (qrc == -2)
+                logf("[-] kdp: host not restorable; refusing before any host write\n");
+            else
+                logf("[-] kdp: host patch failed; restoring\n");
+            if (umh_core_restore(&io, &core, image_runtime) != 0)
+                park_forever("kdp host restore failed");
+            if (pipe_rw_restore(prw) != 0) park_forever("kdp restore failed");
+            return 1;
+        }
     }
     logf("[+] kdp: host=%s patched (work.func=%#llx)\n",
          profile->umh.host_kind == 1 ? "binder" : "key_gc",
@@ -6410,7 +6418,11 @@ static int kdp_main(struct timer_profile *profile, unsigned char *raw)
             usleep(100000);
         }
     }
-    umh_core_restore(&io, &core, image_runtime);
+    if (umh_core_restore(&io, &core, image_runtime) != 0)
+    {
+        logf("[-] kdp: host restore unverified; parking (reboot required)\n");
+        park_forever("kdp host restore failed");
+    }
     if (pipe_rw_restore(prw) != 0)
     {
         logf("[-] kdp: bufs restore failed; parking\n");
