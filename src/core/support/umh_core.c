@@ -1,5 +1,8 @@
+#define _DEFAULT_SOURCE 1
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "support/umh_core.h"
+
+#include <unistd.h>
 
 #include <stddef.h>
 
@@ -107,6 +110,22 @@ int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,
     if (!io || !f || !io->write64 || !io->read64) return -1;
     if (!f->host.queued) return 0;
     host = text_base + f->host.symbol;
+    /* Kernel-thread completion barrier: call_usermodehelper_exec_async writes
+     * sub_info->retval and then umh_complete does xchg(&complete, NULL) BEFORE
+     * returning into userspace (or before do_exit on failure). Observing the
+     * forged complete pointer replaced by 0 therefore proves the kernel has
+     * made its LAST write to every borrowed sub_info slot (incl. retval inside
+     * the sub_wait qword). After it, no kernel code touches those slots. */
+    for (int w = 0; w < 400; w++)
+    {
+        uint64_t cur = 1;
+        if (io->read64(io->ctx, host + f->sub_complete, &cur) == 0 && cur == 0)
+        {
+            usleep(1000);
+            break;
+        }
+        usleep(10000);
+    }
 
     /* Data fields first, work.func LAST. Use cw (write+readback), never skip
      * later fields when one fails — partial restore left unattempted is worse. */

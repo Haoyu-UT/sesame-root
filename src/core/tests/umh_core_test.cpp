@@ -20,10 +20,21 @@ namespace {
         uint64_t fail_write_addr = 0;
         uint64_t drop_write_addr = 0; /* write returns 0 but stores nothing */
         std::vector<uint64_t> writes;
+        uint64_t watch_complete_addr = 0;
+        int complete_reads_before_zero = -1; /* <0 = kernel never xchg()s complete */
+        int read_count_for_complete = 0;
+        bool kernel_xchg_done = false;
 
         static int read_cb(void *ctx, uint64_t addr, uint64_t *out) {
             auto *m = static_cast<MockIo *>(ctx);
             if (addr == m->fail_read_addr) return -1;
+            if (addr == m->watch_complete_addr && !m->kernel_xchg_done &&
+                m->complete_reads_before_zero >= 0) {
+                if (m->read_count_for_complete++ >= m->complete_reads_before_zero) {
+                    m->mem[addr] = 0; /* single kernel xchg store */
+                    m->kernel_xchg_done = true;
+                }
+            }
             *out = m->mem[addr];
             return 0;
         }
@@ -141,6 +152,8 @@ int main() {
         assert(umh_core_queue(&io, &f, kTextBase, fake_path, fake_path, 1, 2,
                               fake_argv, fake_comp, fake_envp) == 0);
         assert(m.mem[kHostAddr + f.work_func] == kTextBase + f.exec_work);
+        m.watch_complete_addr = kHostAddr + f.sub_complete;
+        m.complete_reads_before_zero = 2;
         m.writes.clear();
         assert(umh_core_restore(&io, &f, kTextBase) == 0);
         assert(m.host_restored_verbatim(orig, g_offs));
@@ -161,6 +174,8 @@ int main() {
                               fake_argv, fake_comp, fake_envp) == -1);
         assert(f.host.queued == 1);
         m.drop_write_addr = 0;
+        m.watch_complete_addr = kHostAddr + f.sub_complete;
+        m.complete_reads_before_zero = 1;
         assert(umh_core_restore(&io, &f, kTextBase) == 0);
         assert(m.host_restored_verbatim(orig, g_offs));
     }
@@ -172,6 +187,8 @@ int main() {
         umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
         assert(umh_core_queue(&io, &f, kTextBase, fake_path, fake_path, 1, 2,
                               fake_argv, fake_comp, fake_envp) == 0);
+        m.watch_complete_addr = kHostAddr + f.sub_complete;
+        m.complete_reads_before_zero = 0;
         m.writes.clear();
         m.drop_write_addr = kHostAddr + f.sub_complete; /* readback will mismatch */
         assert(umh_core_restore(&io, &f, kTextBase) == -1);
@@ -187,6 +204,19 @@ int main() {
         assert(func_written);
     }
 
+
+    /* 7. complete never released (never ran): restore still restores all words verbatim. */
+    {
+        MockIo m;
+        auto f = make_facts(m, orig);
+        umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+        assert(umh_core_queue(&io, &f, kTextBase, fake_path, fake_path, 1, 2,
+                              fake_argv, fake_comp, fake_envp) == 0);
+        m.watch_complete_addr = kHostAddr + f.sub_complete;
+        m.complete_reads_before_zero = -1; /* never becomes 0 */
+        assert(umh_core_restore(&io, &f, kTextBase) == 0);
+        assert(m.host_restored_verbatim(orig, g_offs));
+    }
     std::puts("umh_core_test: all cases passed");
     return 0;
 }
