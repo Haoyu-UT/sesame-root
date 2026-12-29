@@ -144,7 +144,7 @@ int main() {
         assert(m.writes.empty());
     }
 
-    /* 4. Happy path: exact verbatim restore, work.func restored LAST. */
+    /* 4. Happy path: exact verbatim restore, work.func restored FIRST after barrier. */
     {
         MockIo m;
         auto f = make_facts(m, orig);
@@ -158,10 +158,11 @@ int main() {
         assert(umh_core_restore(&io, &f, kTextBase) == 0);
         assert(m.host_restored_verbatim(orig, g_offs));
         assert(f.host.queued == 0);
-        uint64_t last_host_write = 0;
-        for (uint64_t a : m.writes)
-            if (a >= kHostAddr && a < kHostAddr + 0x100) last_host_write = a;
-        assert(last_host_write == kHostAddr + f.work_func);
+        uint64_t first_host_write = 0;
+        for (uint64_t a : m.writes) {
+            if (a >= kHostAddr && a < kHostAddr + 0x100) { first_host_write = a; break; }
+        }
+        assert(first_host_write == kHostAddr + f.work_func);
     }
 
     /* 5. Mid-patch write failure after host touched: restore still recovers all. */

@@ -84,9 +84,9 @@ int umh_core_queue(const struct umh_core_io *io, struct umh_core_facts *f,
                    uint64_t comp_alias, uint64_t envp_alias);
 
 /* Restore every host field with write+readback verification. When queue
- * captured live originals they are written back verbatim. Data fields are
- * restored first and work.func LAST so the work item never runs with a new
- * callback over half-restored fields. Attempts ALL fields even if one fails.
+ * captured live originals they are written back verbatim. work.func is
+ * restored FIRST after the completion barrier (kernel already done with
+ * fields) to close external re-queueing in one write. Attempts ALL fields even if one fails.
  * Returns 0 when everything verified (or nothing was queued), -1 on any
  * unverified restore (caller must not report clean success). */
 int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,

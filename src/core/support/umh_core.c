@@ -105,7 +105,6 @@ int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,
 {
     uint64_t host;
     int ok = 1;
-    int i;
 
     if (!io || !f || !io->write64 || !io->read64) return -1;
     if (!f->host.queued) return 0;
@@ -127,25 +126,25 @@ int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,
         usleep(10000);
     }
 
-    /* Data fields first, work.func LAST. Use cw (write+readback), never skip
-     * later fields when one fails — partial restore left unattempted is worse. */
-    for (i = 1; i < UMH_FIELD_COUNT; i++)
+    /* Restore work.func FIRST once the completion barrier above has passed:
+     * kernel field writes (retval and complete xchg) are already done, and
+     * restoring the callback pointer in one write closes external re-queueing
+     * immediately. Never short-circuit: attempt every field even on failure. */
     {
-        const uint64_t value = f->host.live_originals
-                                   ? f->host.original[i]
-                                   : (f->host.original[i] == 0 ? 0
-                                                               : text_base + f->host.original[i]);
-        if (cw(io, host + field_offset(f, i), value) != 0)
-            ok = 0;
-    }
-    {
-        const uint64_t value = f->host.live_originals
-                                   ? f->host.original[UMH_FIELD_FUNC]
-                                   : (f->host.original[UMH_FIELD_FUNC] == 0
-                                          ? 0
-                                          : text_base + f->host.original[UMH_FIELD_FUNC]);
-        if (cw(io, host + field_offset(f, UMH_FIELD_FUNC), value) != 0)
-            ok = 0;
+        const int order[UMH_FIELD_COUNT] = {
+            UMH_FIELD_FUNC, UMH_FIELD_COMPLETE, UMH_FIELD_PATH, UMH_FIELD_ARGV,
+            UMH_FIELD_ENVP, UMH_FIELD_WAIT, UMH_FIELD_INIT, UMH_FIELD_CLEANUP,
+        };
+        for (int k = 0; k < UMH_FIELD_COUNT; k++)
+        {
+            const int i = order[k];
+            const uint64_t value = f->host.live_originals
+                                       ? f->host.original[i]
+                                       : (f->host.original[i] == 0 ? 0
+                                                                   : text_base + f->host.original[i]);
+            if (cw(io, host + field_offset(f, i), value) != 0)
+                ok = 0;
+        }
     }
     if (ok)
         f->host.queued = 0;
