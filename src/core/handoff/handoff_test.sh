@@ -59,6 +59,26 @@ getprop() {
     return 0
 }
 getenforce() { echo Enforcing; }
+mount() {
+    if [ "${1:-}" = "--bind" ]; then
+        echo "mount $*" >>"$HARNESS_MOUNT_LOG"
+        if [ "${HARNESS_MOUNT_OK:-0}" = "1" ]; then
+            cp -f "$2" "$3" && chmod 755 "$3"
+            return $?
+        fi
+    fi
+    return 1
+}
+umount() {
+    last=""
+    for a in "$@"; do last="$a"; done
+    if [ "$last" = "${HARNESS_LMKD_TARGET:-}" ]; then
+        echo "umount $*" >>"$HARNESS_MOUNT_LOG"
+        rm -f "$HARNESS_LMKD_TARGET"
+        : >"$HARNESS_LMKD_TARGET"
+    fi
+    return 0
+}
 restore_enforce() {
     echo "restore_enforce $1 state=$(ksu_state)" >>"${HARNESS_RESTORE_LOG}"
 }
@@ -74,6 +94,7 @@ EOF
         echo "MODULE_PATH=''"
         echo "MODULE_KO=''"
         echo "HANDOFF_EXEC_DIR='$WORK/exec'"
+        echo "HANDOFF_LMKD_TARGET='$dir/lmkd'"
         echo "KSU_PROC_MODULES='${HARNESS_KSU_MODFILE}'"
         echo "KSU_POST_LIVE_SETTLE_SEC='${HARNESS_KSU_SETTLE_SEC:-0}'"
         echo "KSU_LOAD_WAIT_TENTHS='${HARNESS_KSU_LOAD_WAIT_TENTHS:-150}'"
@@ -88,6 +109,9 @@ EOF
         printf "'\n"
     } >"$script.conf"
     OUTPUT="$dir/stdout.txt"
+    : >"$dir/lmkd"
+    HARNESS_LMKD_TARGET="$dir/lmkd"
+    export HARNESS_LMKD_TARGET
     sh "$script" >"$OUTPUT" 2>&1
     RC=$?
 }
@@ -95,12 +119,19 @@ EOF
 # Stub ksud: records its arguments, prints the late-load usage the interface
 # probe requires, answers boot-info with HARNESS_KSU_KMI, and marks readiness
 # on the real late-load only. HARNESS_KSU_NO_INTERFACE=1 models a token-only
-# candidate: --help exits 1 with no usage.
+# candidate: --help exits 1 with no usage. HARNESS_KSU_DEFEX_KILL=data kills
+# every invocation (SIGKILL) whose $0 is not HARNESS_LMKD_TARGET, modelling
+# Samsung DEFEX safeplace; =all kills every invocation regardless of path.
 ksud_stub() {
     target=$1
     cat >"$target" <<'EOF'
 #!/bin/sh
 echo "$@" >>"$HARNESS_KSU_ARGS"
+echo "$0 $1 $2" >>"$HARNESS_KSU_PATHS"
+case "${HARNESS_KSU_DEFEX_KILL:-}" in
+all) kill -9 $$ ;;
+data) [ "$0" != "${HARNESS_LMKD_TARGET:-}" ] && kill -9 $$ ;;
+esac
 case "$1" in
 sepolicy)
     [ "$2" = "apply" ] || exit 2
@@ -179,6 +210,11 @@ EOF
 ksud_stub "$WORK/ksud"
 export HARNESS_KSU_ARGS="$WORK/ksud.args"
 export HARNESS_KSU_FLAG="$WORK/ksud.flag"
+export HARNESS_KSU_PATHS="$WORK/ksud.paths"
+export HARNESS_MOUNT_LOG="$WORK/mount.log"
+export HARNESS_MOUNT_OK=0
+export HARNESS_KSU_DEFEX_KILL=""
+export HARNESS_LMKD_TARGET=""
 # The overrides run in the generated script's child shell, so the stub state
 # must be exported (not merely assigned for the function call).
 export HARNESS_MAGISKD=""
@@ -1074,6 +1110,65 @@ check_contains "$WORK/p5-e-dbg/hshield.txt" "insmod rc=1"
 export PATH="$(echo "$PATH" | tr ':' '\n' | grep -vx "$P5B" | paste -sd: -)"
 rm -f "$WORK/p5-insmod.log"
 
+# D1. Non-regression (OPPO/default path): when /data/local/tmp probe works,
+#     never bind-mount over lmkd even when mounting would succeed.
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG" \
+    "$HARNESS_KSU_PATHS" "$HARNESS_MOUNT_LOG"
+HARNESS_MOUNT_OK=1 HARNESS_KSU_DEFEX_KILL="" HARNESS_KSU_NO_INTERFACE=""
+HARNESS_KSU_LOAD_MODE=immediate
+run_case no_mount_when_data_ok 1 \
+    "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+[ "$RC" -eq 0 ] || fail "no_mount_when_data_ok: exit $RC"
+[ -e "$HARNESS_MOUNT_LOG" ] && fail "no_mount_when_data_ok: mount/umount was touched"
+
+# D2. Samsung DEFEX model: ksud from /data/local/tmp is SIGKILLed (rc=137) even
+#     for --help; the probe retries via the lmkd bind mount, and both --help and
+#     the real late-load run from that bind-mounted path. Exactly one late-load.
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG" \
+    "$HARNESS_KSU_PATHS" "$HARNESS_MOUNT_LOG"
+HARNESS_MOUNT_OK=1 HARNESS_KSU_DEFEX_KILL=data HARNESS_KSU_LOAD_MODE=immediate
+run_case defex_killed_probe 1 \
+    "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+[ "$RC" -eq 0 ] || fail "defex_killed_probe: exit $RC"
+check_contains "$OUTPUT" "HANDOFF-SUMMARY handoff=ok target=ksu idx=1"
+check_contains "$WORK/defex_killed_probe/core.log" "retrying via"
+check_contains "$WORK/defex_killed_probe/core.log" "late-load interface confirmed (rc=0 --kmi=1 --allow-shell=1)"
+check_contains "$WORK/defex_killed_probe/core.log" "late-load exit=0"
+grep -q "/lmkd late-load --help" "$HARNESS_KSU_PATHS" || fail "defex_killed_probe: --help not run via lmkd"
+grep -q "/lmkd late-load --kmi" "$HARNESS_KSU_PATHS" || fail "defex_killed_probe: late-load not run via lmkd"
+[ "$(grep -c '^late-load --kmi' "$HARNESS_KSU_ARGS")" -eq 1 ] || fail "defex_killed_probe: late-load --kmi count != 1"
+check_contains "$HARNESS_MOUNT_LOG" "umount -l $WORK/defex_killed_probe/lmkd"
+HARNESS_MOUNT_OK=0 HARNESS_KSU_DEFEX_KILL="" HARNESS_KSU_LOAD_MODE=immediate
+
+# D3. Probe SIGKILLed everywhere and bind mount unavailable: do NOT report a
+#     false 'interface missing'; attempt late-load once (rc=137) and fail via
+#     the module-not-loaded path instead.
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG" \
+    "$HARNESS_KSU_PATHS" "$HARNESS_MOUNT_LOG"
+HARNESS_KSU_DEFEX_KILL=all
+HARNESS_KSU_LOAD_WAIT_TENTHS=5
+run_case defex_killed_no_mount 1 \
+    "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+HARNESS_KSU_LOAD_WAIT_TENTHS=150
+[ "$RC" -eq 1 ] || fail "defex_killed_no_mount: exit $RC"
+check_contains "$WORK/defex_killed_no_mount/core.log" "probe killed by signal"
+check_contains "$WORK/defex_killed_no_mount/core.log" "late-load exit=137"
+grep -q "KernelSU late-load interface missing" "$OUTPUT" && fail "defex_killed_no_mount: misleading interface missing message"
+grep -q '^late-load --kmi' "$HARNESS_KSU_ARGS" || fail "defex_killed_no_mount: late-load was never attempted"
+HARNESS_KSU_DEFEX_KILL=""
+
+# D4. Genuine CLI refusal (rc=1 on both paths, mount available): still refused
+#     cleanly and /system/bin/lmkd is unmounted after the failed second probe.
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG" \
+    "$HARNESS_KSU_PATHS" "$HARNESS_MOUNT_LOG"
+HARNESS_MOUNT_OK=1 HARNESS_KSU_NO_INTERFACE=1
+run_case no_interface_mount_ok 1 \
+    "ksu|com.bogus.manager|$WORK/ksud|android12-5.10"
+[ "$RC" -eq 1 ] || fail "no_interface_mount_ok: exit $RC"
+check_contains "$OUTPUT" "KernelSU late-load interface missing"
+grep -q '^late-load --kmi' "$HARNESS_KSU_ARGS" && fail "no_interface_mount_ok: late-load --kmi was invoked"
+check_contains "$HARNESS_MOUNT_LOG" "umount -l $WORK/no_interface_mount_ok/lmkd"
+HARNESS_MOUNT_OK=0 HARNESS_KSU_NO_INTERFACE=""
 if [ "$FAILED" -eq 0 ]; then
     echo "handoff_test: all cases passed"
     exit 0
