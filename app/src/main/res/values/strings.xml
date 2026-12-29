@@ -95,6 +95,8 @@
          layout. -->
     <string name="timer_layout_lost_title">Timer route did not start</string>
     <string name="timer_layout_lost_message">Not enough usable CPUs. Reboot, then retry.</string>
+    <string name="timer_shizuku_not_ready_title">Shizuku not ready</string>
+    <string name="timer_shizuku_not_ready_message">Open Shizuku and make sure it is running, then tap Run again.</string>
     <string name="timer_notif_layout_text">Timer route did not start: not enough usable CPUs. Reboot, then retry.</string>
     <string name="timer_timing_title">Timer write timing missed</string>
     <string name="timer_timing_message">The timer route could not land its write in time and automatic tuning ran out. Reboot before trying again; export the report if it happens again.</string>

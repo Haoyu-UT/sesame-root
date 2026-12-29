@@ -1566,6 +1566,8 @@ class GhostlockViewModel(
                             0 -> "result: timer route completed"
                             TimerVerdict.LayoutLost ->
                                 "result: timer route did not start (not enough usable CPUs)"
+                            TimerVerdict.ShizukuUnavailable ->
+                                "result: timer route did not start (Shizuku not ready)"
                             TimerVerdict.TimingMiss ->
                                 "result: timer route failed (timing rendezvous missed)"
                             else -> "result: timer route failed (exit code=$code)"
@@ -1581,6 +1583,16 @@ class GhostlockViewModel(
                      * never ran. */
                     when (code) {
                         TimerVerdict.NotStarted -> Unit
+                        TimerVerdict.ShizukuUnavailable -> mutableState.update {
+                            it.copy(
+                                overlay = it.overlay.copy(
+                                    dialog = AppDialog.Notice(
+                                        titleRes = R.string.timer_shizuku_not_ready_title,
+                                        messageRes = R.string.timer_shizuku_not_ready_message,
+                                    ),
+                                ),
+                            )
+                        }
                         TimerVerdict.LayoutLost -> mutableState.update {
                             it.copy(
                                 overlay = it.overlay.copy(
