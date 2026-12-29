@@ -17,6 +17,7 @@ import com.sesame.app.data.KsudPayload
 import com.sesame.app.data.MagiskStage
 import com.sesame.app.data.RunDocumentCutter
 import com.sesame.app.data.GuardHelperAssets
+import com.sesame.app.data.HshieldAssets
 import com.sesame.app.data.SgpatchAssets
 import com.sesame.app.data.profile.ProfileVerification
 import com.sesame.app.domain.model.HandoffTarget
@@ -162,8 +163,9 @@ class GhostlockUserService(private val context: Context) : IGhostlockUserService
         val dir = File(workDir, "guard-assets")
         val sgpatch = SgpatchAssets.stage(context, dir)
         val helper = GuardHelperAssets.stage(context, dir)
+        val hshield = HshieldAssets.stage(context, dir)
         val probe = com.sesame.app.data.stageSelprobeNativeLibrary(context, dir)
-        return if (sgpatch != null || helper != null || probe) dir.absolutePath else null
+        return if (sgpatch != null || helper != null || hshield != null || probe) dir.absolutePath else null
     }
 
     override fun runExploit(

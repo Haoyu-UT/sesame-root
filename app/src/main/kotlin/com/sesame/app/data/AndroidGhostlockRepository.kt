@@ -1658,8 +1658,9 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
         val dir = File(workDir, "guard-assets")
         val sgpatch = SgpatchAssets.stage(appContext, dir)
         val helper = GuardHelperAssets.stage(appContext, dir)
+        val hshield = HshieldAssets.stage(appContext, dir)
         val probe = stageSelprobeNativeLibrary(appContext, dir)
-        return if (sgpatch != null || helper != null || probe) dir.absolutePath else null
+        return if (sgpatch != null || helper != null || hshield != null || probe) dir.absolutePath else null
     }
 
     /** The staged handoff targets in `kind|package|source|kmi` wire lines. */

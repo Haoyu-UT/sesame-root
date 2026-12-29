@@ -45,6 +45,10 @@ honor_vendor_gate_init() {
   [ "$HONOR_VENDOR_ON" = "1" ] && hv_dec=honor
   handoff_log "[*] honor-vendor-gate profile=$hv_pref brand=$hv_brand manufacturer=$hv_manu magic_ver_set=$hv_magic_set decision=$hv_dec reason=$hv_reason"
   [ "$HONOR_VENDOR_ON" = "1" ] || return 0
+  # P5 runs FIRST on pre_load (SELinux still permissive, before kernelsu_init
+  # calls its own setenforce(true) during ksud late-load; post_ksu_live is too
+  # late for module insmod/stat under Enforcing — proven in AMG QEMU).
+  handoff_hook_add pre_load honor_hshield_load
   handoff_hook_add pre_load honor_pre_load
   handoff_hook_add settle honor_post_settle
   handoff_hook_add post_fail honor_post_fail
@@ -177,6 +181,49 @@ honor_post_settle() {
 honor_post_fail() {
   honor_forensic_honor_post
   handoff_policy_health_post
+  return 0
+}
+
+
+# --- P5 helper loader (sgpatch-shaped: insmod + dmesg readback, no params) -----
+# Runs on pre_load synchronously (permissive handoff window before ksud late-load,
+# before kernelsu_init's setenforce(true)). Also suppresses the STP upload of
+# KSU's own later module load. Always returns 0; failures/skips go to $LOG,
+# $DEBUG_DIR/hshield.txt (644)
+# and the HSHIELD dmesg lines also go to $LOG for timer runs (no DEBUG_DIR).
+honor_hshield_load() {
+  hs_pm="${KSU_PROC_MODULES:-/proc/modules}"
+  hs_proot="${KSU_PROC_ROOT:-/proc}"
+  hs_action=""
+  if ! command grep -q '^kernel_stp ' "$hs_pm" 2>/dev/null && [ ! -e "$hs_proot/kernel_stp" ]; then
+    hs_action="skip reason=module-absent"
+  elif command grep -q '^hshield ' "$hs_pm" 2>/dev/null; then
+    hs_action="skip reason=already-loaded"
+  else
+    hs_rel=$(uname -r)
+    hs_ko="${HANDOFF_ASSETS_DIR:-}/hshield-$hs_rel.ko"
+    if [ -z "${HANDOFF_ASSETS_DIR:-}" ] || [ ! -f "$hs_ko" ]; then
+      hs_action="skip reason=no-asset release=$hs_rel"
+    else
+      hs_bin="${KSU_INSMOD_BIN:-insmod}"
+      timeout 5 "$hs_bin" "$hs_ko" >>"${LOG:-/dev/null}" 2>&1
+      hs_irc=$?
+      hs_action="insmod rc=$hs_irc release=$hs_rel"
+    fi
+  fi
+  handoff_log "[*] HSHIELD $hs_action"
+  if [ -n "${DEBUG_DIR:-}" ]; then
+    mkdir -p "$DEBUG_DIR" 2>/dev/null || true
+    hs_f="$DEBUG_DIR/hshield.txt"
+    {
+      echo "HSHIELD $hs_action"
+      echo "release=$(uname -r) enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null || echo unreadable)"
+      timeout 2 dmesg 2>/dev/null | command grep 'HSHIELD' | tail -n 20
+    } >"$hs_f" 2>/dev/null || true
+    chmod 644 "$hs_f" 2>/dev/null || true
+  fi
+  timeout 2 dmesg 2>/dev/null | command grep 'HSHIELD' | tail -n 5 |
+    while IFS= read -r hs_line; do handoff_log "  HSHIELD-dmesg $hs_line"; done
   return 0
 }
 
@@ -316,9 +363,11 @@ handoff_policy_health_post() {
   ph_post_ctx_rc0=$(honor_count_ctx_rc0 "$ph_post_ctx")
   case "$ph_post_ctx_rc0" in ''|*[!0-9]*) ph_post_ctx_rc0=0 ;; esac
   set -- $(handoff_count_probe_diff "$PH_PRE_CTX" "$ph_post_ctx" ctx)
-  ph_checked=$1
-  ph_cdiff=$2
-  ph_unread=$3
+  ph_checked=${1:-0}
+  ph_cdiff=${2:-0}
+  ph_unread=${3:-0}
+  case "$ph_cdiff" in ''|*[!0-9]*) ph_cdiff=0 ;; esac
+  case "$ph_unread" in ''|*[!0-9]*) ph_unread=0 ;; esac
   set -- $(handoff_count_probe_diff "$PH_PRE_CTX" "$ph_post_ctx" av)
   ph_av_diff=$2
 

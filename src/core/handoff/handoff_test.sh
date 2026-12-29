@@ -995,6 +995,85 @@ HARNESS_KSU_MODFILE="$WORK/unreadable-mods-p3" HARNESS_SCRIPT_SRC="$FULL" HARNES
 [ ! -e "$P3E/modules/mA/disable" ] || fail "P3 ran on ksu_state=err refusal"
 rm -rf "$WORK/unreadable-mods-p3"
 
+# 37. P5 honor_hshield_load: Gate 1 closed never loads; Gate 2 shell checks and readback.
+P5B="$WORK/p5-stubs"
+mkdir -p "$P5B"
+cat >"$P5B/insmod" <<'EOF'
+#!/bin/sh
+echo "$@" >>"$P5_INSMOD_LOG"
+exit "${P5_INSMOD_RC:-0}"
+EOF
+cat >"$P5B/dmesg" <<'EOF'
+#!/bin/sh
+echo "[  10.0] HSHIELD step=A ok kobj=NULL"
+echo "[  10.1] HSHIELD-OK a=1 b=1 drained=1"
+exit 0
+EOF
+chmod 755 "$P5B/insmod" "$P5B/dmesg"
+P5PROC="$WORK/p5-proc"
+mkdir -p "$P5PROC"
+
+# Gate 1 closed: post_ksu_live list empty and handoff_run never invokes insmod on hshield
+export PATH="$P5B:$PATH"
+rm -f "$WORK/p5-insmod.log"
+touch "$WORK/p5-insmod.log"
+p5_g1=$(PATH="$P5B:$PATH" P5_INSMOD_LOG="$WORK/p5-insmod.log" LOG="$WORK/p5-g1.log" \
+    KSU_PROC_MODULES="$WORK/p5-modfile" KSU_PROC_ROOT="$P5PROC" HANDOFF_ASSETS_DIR="$WORK/p5-assets" \
+    HONOR_VENDOR=none sh -c '. "$1"; honor_vendor_gate_init; echo "list=[$HK_pre_load] on=$HONOR_VENDOR_ON"' sh "$FULL")
+echo "$p5_g1" | grep -q 'list=\[\] on=0' || fail "Gate 1 closed registered pre_load hook: $p5_g1"
+
+# Gate 1 open registers honor_hshield_load
+p5_reg=$(LOG="$WORK/p5-reg.log" KSU_PROC_MODULES="$WORK/p5-modfile" HONOR_VENDOR=honor sh -c '. "$1"; honor_vendor_gate_init; echo "$HK_pre_load"' sh "$FULL")
+echo "$p5_reg" | grep -q 'honor_hshield_load' || fail "Gate 1 open did not register honor_hshield_load: $p5_reg"
+
+P5ASSETS="$WORK/p5-assets"
+mkdir -p "$P5ASSETS"
+
+# a. module-absent (empty modules file, no /proc/kernel_stp fixture)
+: >"$P5ASSETS/mod-absent"
+PATH="$P5B:$PATH" P5_INSMOD_LOG="$WORK/p5-insmod.log" LOG="$WORK/p5-a.log" DEBUG_DIR="$WORK/p5-a-dbg" \
+    KSU_PROC_MODULES="$P5ASSETS/mod-absent" KSU_PROC_ROOT="$P5PROC" HANDOFF_ASSETS_DIR="$P5ASSETS" \
+    sh -c '. "$1"; honor_hshield_load; echo "rc=$?"' sh "$FULL" | grep -q 'rc=0' || fail "P5 module-absent non-zero rc"
+[ ! -s "$WORK/p5-insmod.log" ] || fail "P5 module-absent called insmod"
+[ "$(stat -c '%a' "$WORK/p5-a-dbg/hshield.txt")" = "644" ] || fail "P5 hshield.txt mode not 644"
+check_contains "$WORK/p5-a-dbg/hshield.txt" "skip reason=module-absent"
+
+# b. kernel_stp present but asset missing -> no-asset skip, 0 insmod
+printf 'kernel_stp 100 0 - Live 0x0 (O)\n' >"$P5ASSETS/mod-stp"
+PATH="$P5B:$PATH" P5_INSMOD_LOG="$WORK/p5-insmod.log" LOG="$WORK/p5-b.log" DEBUG_DIR="$WORK/p5-b-dbg" \
+    KSU_PROC_MODULES="$P5ASSETS/mod-stp" KSU_PROC_ROOT="$P5PROC" HANDOFF_ASSETS_DIR="$P5ASSETS" \
+    sh -c '. "$1"; honor_hshield_load' sh "$FULL"
+check_contains "$WORK/p5-b-dbg/hshield.txt" "skip reason=no-asset"
+[ ! -s "$WORK/p5-insmod.log" ] || fail "P5 no-asset called insmod"
+
+# c. already-loaded -> skip, 0 insmod
+printf 'kernel_stp 100 0 - Live 0x0 (O)\nhshield 16384 0 [permanent], Live 0x0 (O)\n' >"$P5ASSETS/mod-both"
+PATH="$P5B:$PATH" P5_INSMOD_LOG="$WORK/p5-insmod.log" LOG="$WORK/p5-c.log" DEBUG_DIR="$WORK/p5-c-dbg" \
+    KSU_PROC_MODULES="$P5ASSETS/mod-both" KSU_PROC_ROOT="$P5PROC" HANDOFF_ASSETS_DIR="$P5ASSETS" \
+    sh -c '. "$1"; honor_hshield_load' sh "$FULL"
+check_contains "$WORK/p5-c-dbg/hshield.txt" "skip reason=already-loaded"
+[ ! -s "$WORK/p5-insmod.log" ] || fail "P5 already-loaded called insmod"
+
+# d. happy path -> insmod called with exact release ko, hshield.txt has rc=0 and dmesg HSHIELD-OK, LOG has readback
+P5REL=$(uname -r)
+printf 'dummy hshield ko' >"$P5ASSETS/hshield-$P5REL.ko"
+PATH="$P5B:$PATH" P5_INSMOD_LOG="$WORK/p5-insmod.log" LOG="$WORK/p5-d.log" DEBUG_DIR="$WORK/p5-d-dbg" \
+    KSU_PROC_MODULES="$P5ASSETS/mod-stp" KSU_PROC_ROOT="$P5PROC" HANDOFF_ASSETS_DIR="$P5ASSETS" \
+    sh -c '. "$1"; honor_hshield_load; echo "rc=$?"' sh "$FULL" | grep -q 'rc=0'
+[ "$(wc -l <"$WORK/p5-insmod.log" | tr -d ' ')" = "1" ] || fail "P5 insmod not called once"
+check_contains "$WORK/p5-insmod.log" "$P5ASSETS/hshield-$P5REL.ko"
+check_contains "$WORK/p5-d-dbg/hshield.txt" "insmod rc=0"
+check_contains "$WORK/p5-d-dbg/hshield.txt" "HSHIELD-OK a=1 b=1 drained=1"
+check_contains "$WORK/p5-d.log" "HSHIELD-dmesg"
+
+# e. insmod fails (e.g. -ENOENT auto-unload) -> loader returns 0, records rc
+PATH="$P5B:$PATH" P5_INSMOD_LOG="$WORK/p5-insmod.log" P5_INSMOD_RC=1 LOG="$WORK/p5-e.log" DEBUG_DIR="$WORK/p5-e-dbg" \
+    KSU_PROC_MODULES="$P5ASSETS/mod-stp" KSU_PROC_ROOT="$P5PROC" HANDOFF_ASSETS_DIR="$P5ASSETS" \
+    sh -c '. "$1"; honor_hshield_load; echo "rc=$?"' sh "$FULL" | grep -q 'rc=0'
+check_contains "$WORK/p5-e-dbg/hshield.txt" "insmod rc=1"
+export PATH="$(echo "$PATH" | tr ':' '\n' | grep -vx "$P5B" | paste -sd: -)"
+rm -f "$WORK/p5-insmod.log"
+
 if [ "$FAILED" -eq 0 ]; then
     echo "handoff_test: all cases passed"
     exit 0

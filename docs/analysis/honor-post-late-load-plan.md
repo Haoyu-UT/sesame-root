@@ -11,7 +11,7 @@ reporter** (operator decision 2026-12-29). Phase 4 designs below reflect operato
 machine)**; **P4 is an automatic read-back → narrow action → read-back loop with no extra user
 option**; **P5 uses always-on passive `hisecd` forensics by default, and replaces `hisecd`
 freeze/resume with candidate kernel anti-root module report/scan neutralization (portable,
-fail-closed design in §P5 below; QEMU gate pending)**.
+fail-closed design in §P5 below; product QEMU gate passed 2026-12-29, HONOR device gate open for Phase 3)**.
 **Level:** M for Phase 1 and the QEMU gates; L for Phase 4 items that alter handoff behavior
 or load a helper kernel module. Per AGENTS.md, Phase 4 code starts only after this doc is
 updated (done here) and per-item design details are settled.
@@ -32,10 +32,11 @@ QEMU session archives), and the issue #40 report archive for kernel `6.1.157-and
 > fix, final P3 strings `Disable existing modules` / `停用现有模块`) is implemented
 > and verified on host, OnePlus (`e9b70795` `sgpatch` 3 handlers patched, Gate 1
 > closed) and diting (Gate-1-closed default run, UI P3 toggle run, SAF report zip).
-> It is uncommitted in the working tree awaiting the operator's explicit Commit 1
-> approval (D16). Details and hashes: `handoff-vendor-packs-plan.md` §12 and NAS
+> landed on fork `document` as `b6a31639` after all host, OnePlus and diting gates
+> passed. Details and hashes: `handoff-vendor-packs-plan.md` §12 and NAS
 > folder `ghostlock-builds/2026-12-29-honor-vendor-packs-commit1/`. Commit 2 (P5
-> automatic `hshield` Steps A+B) follows after Commit 1 lands.
+> automatic `hshield` Steps A+B) is verified and pending its own commit approval
+> (see `handoff-vendor-packs-plan.md` §13).
 
 ## 1. Problem and evidence
 
@@ -504,8 +505,10 @@ QEMU gate section below). Operator decisions (2026-12-29, updated per operator r
   `apply` vs `skip reason=...`. Passive `hisecd.txt` forensics stay always-on on HONOR.
   Operator rationale: the user cannot know these kernel modules' behavior better than us;
   if anything goes wrong we fetch the exact firmware, investigate and improve — never ask
-  the reporter to understand or toggle a kernel-module knob. Loaded in `post_ksu_live`
-  (synchronous, bounded `timeout`, always returns 0, before `restore_enforce`), results
+  the reporter to understand or toggle a kernel-module knob. Loaded in `pre_load`
+  (synchronous, bounded `timeout`, always returns 0, before `ksud late-load` — updated
+  from `post_ksu_live` after AMG QEMU showed `kernelsu_init` calls `setenforce(true)`
+  during `late-load`, making post-Live already Enforcing), results
   written to `$LOG` and `hshield.txt` (`chmod 644`, auto-zipped into report).
 - First reporter build uses **Steps A+B only** (QEMU-verified, and measured to silence every
   STP upload + scanner dispatch). Step C (`rootscan` timer/work/notifier — static/BTF only,
@@ -618,8 +621,12 @@ enforces `vermagic`; first build bundles AMG `6.1.157-android14-11-g2646292297b1
 natively via `tools/honor_shield/build.sh` with `this_module` size check against retail
 `kernel_stp.ko`), 3–4 cheap shell checks, `insmod`, `HSHIELD` dmesg readback into `$LOG` and
 `hshield.txt` (`chmod 644` into report zip), always `return 0`. Runs automatically from
-`honor.sh` on `post_ksu_live` when Gate 1 (`HONOR_VENDOR`) is open. **The product `hshield.c`
-(not only the prototype) must pass its own AMG QEMU gate before Phase 3.**
+`honor.sh` on `pre_load` (permissive window before `ksud late-load`) when Gate 1
+(`HONOR_VENDOR`) is open. **The product `hshield.c` AMG QEMU gate PASSED 4/4 on
+2026-12-29** (positive automatic `HONOR_VENDOR=auto` load → 0 post-shield uploads +
+0 KSU-load uploads; Gate 1 closed, asset miss and `-ENOENT` auto-unload negatives;
+0 faults, `enforce=1` restored — full record in `handoff-vendor-packs-plan.md` §13).
+Real HONOR hardware behavior remains for Phase 3 reporter bundle.
 
 **QEMU gate for neutralization — Steps A/B PASSED (2026-12-29, 8/8 checks, 0 faults, clean poweroff):**
 Run on exact AMG Image (`6.1.157-android14-11-g2646292297b1`) + signed
@@ -879,7 +886,7 @@ are marked open until reporter bundles return.
      native kbuild `exit` NULL + exact target `vermagic` with `this_module` size check against
      retail `kernel_stp.ko`; zero `module_param` — symbol lookup inside `core_kallsyms` in
      `hshield.c` like `sgpatch.c`). Helper is loaded by `handoff.sh` (in `honor.sh` on
-     `post_ksu_live`) in the pre-`restore_enforce` permissive window, with in-module
+     `pre_load`) in the pre-`ksud late-load` permissive window, with in-module
      fail-closed per-step semantic checks, `-ENOENT` auto-unload on no-op, and `HSHIELD`
      dmesg readback into `hshield.txt`. Reusable QEMU tests are
      stored in a tracked test directory in the private root repo (indexed from its HONOR
@@ -898,8 +905,8 @@ are marked open until reporter bundles return.
      option through route sidecars. Host stub tests for all branches (`ok-noop` on clean AMG-like
      output, action applied once on synthetic `unlabeled` AVCs, re-check counters logged).
      (P5 neutralization — Steps A+B only, AUTOMATIC on HONOR with no user option per
-     operator decision 2026-12-29, loaded in `post_ksu_live` in the pre-`restore_enforce`
-     permissive window — lands as batch C after the vendor-pack refactor.)
+     operator decision 2026-12-29, loaded on `pre_load` in the pre-`ksud late-load`
+     permissive window — lands as Commit 2 after the vendor-pack refactor.)
    - **Phase 4 gates for every batch:** NDK build 0 warnings, `make -C src lint-tidy`,
      `make -C src native-host-tests`, `tools/cmp_disasm.py` against pre-Phase-4 baseline (attack/
      route instruction counts unchanged or explained — all new code is outside critical window),

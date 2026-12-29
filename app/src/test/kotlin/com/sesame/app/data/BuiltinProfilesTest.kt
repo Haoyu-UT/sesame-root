@@ -153,8 +153,9 @@ class BuiltinProfilesTest {
                 .toSet()
             val sgpatch = SgpatchAssets.KMIS.map { "modules/sgpatch-$it.ko" }.toSet()
             val guardHelper = GuardHelperAssets.KMIS.map { "modules/vgo-helper-$it.ko" }.toSet()
+            val hshield = HshieldAssets.RELEASES.map { "modules/hshield-$it.ko" }.toSet()
             assertEquals("bundled module assets must be referenced exactly once",
-                onDisk, moduleAssets + sgpatch + guardHelper)
+                onDisk, moduleAssets + sgpatch + guardHelper + hshield)
         } finally {
             root.deleteRecursively()
         }

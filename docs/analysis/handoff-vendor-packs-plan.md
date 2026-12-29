@@ -272,10 +272,11 @@ replacing batch B's direct `handoff_clean_late_load_pre` call):
 After the target loop and `handoff_before_restore`:
 7. When `hr_target = "ksu"`:
    - `handoff_run_hooks post_ksu_live` **synchronously, before** the settle subshell.
-     This is the P5 neutralization slot: fast (target < 1 s, bounded `timeout 5` on
-     insmod), runs once with KSU `Live` and `sig_enforce` still `0` / SELinux permissive
-     window still open, and is not backgrounded. Log elapsed milliseconds so a slow
-     step is visible immediately.
+     General composable hook point (kept in registry). **P5 is NOT registered here**
+     (implementation change justified by AMG QEMU evidence — see §5.1 note):
+     `kernelsu_init` calls `setenforce(true)` during `ksud late-load`, so by the
+     time `ksu_ready` succeeds and `post_ksu_live` fires, SELinux is already
+     Enforcing on HONOR/QEMU and `post_ksu_live` `insmod`/file stat is denied.
    - Joined settle block (unchanged structure, preserving existing
      `HANDOFF_SHELL_POST_FORENSICS` test-only guard):
      when `[ "${HANDOFF_SHELL_POST_FORENSICS:-1}" = "1" ]` run
@@ -284,7 +285,7 @@ After the target loop and `handoff_before_restore`:
      `CLEAN_LATE_LOAD=1`) → `handoff_generic_forensic_post` (core) → `honor_post_settle`
      (HONOR forensics + P4 post). Never detached. (`HANDOFF_SHELL_POST_FORENSICS=0` is a
      host-test-only switch — not set by `ops.cpp` or `timer.c` — and never skips
-     `post_ksu_live`, so P5 is unaffected by it.)
+     `post_ksu_live`.)
    - `handoff_post_handoff` (route hook, unchanged — `ops.cpp` refreshes `dump_debug`).
 8. `elif` (handoff did not reach KSU `Live`): when
    `[ "${HANDOFF_SHELL_POST_FORENSICS:-1}" = "1" ]`, run
@@ -520,7 +521,8 @@ one exists). Uniform reason codes (so report analysis never has to read shell co
   internal `timeout` bounds (P4 Gate 2 still applies — `post_fail` also runs before
   `restore_enforce`, so if KSU module actually loaded but our `Live` poll timed out, a
   valid positive health check can still help; otherwise `observed-only`/`ok-noop`).
-- In P5 commit: `handoff_hook_add post_ksu_live honor_hshield_load` (§5.1 — runs in-module
+- In P5 commit: `handoff_hook_add pre_load honor_hshield_load` (first hook on
+  `pre_load`, before `honor_pre_load` — §5.1 — runs in-module
   `core_kallsyms` lookup and semantic checks so even `HONOR_VENDOR=honor` forced in a
   QEMU test on a kernel without `kernel_stp` skips instead of changing state).
 
@@ -562,11 +564,25 @@ pack hook plus staged helper binaries.
 
 ### 5.1 Shell loader — `vendor/honor.sh` `honor_hshield_load` (~30 lines, modeled on `sgpatch_load`)
 
-Registered via `handoff_hook_add post_ksu_live honor_hshield_load` (inside
-`honor_vendor_gate_init`, so **only when Gate 1 `HONOR_VENDOR` is open** and only on KSU
-handoff runs — `post_ksu_live` fires only when `hr_target = "ksu"`). Runs synchronously
-before the settle subshell and `restore_enforce` (`sig_enforce` still `0`, permissive
-window open). Steps, all cheap shell like `sgpatch_load`:
+Registered via `handoff_hook_add pre_load honor_hshield_load` (registered **before**
+`honor_pre_load` inside `honor_vendor_gate_init`, so **only when Gate 1 `HONOR_VENDOR` is
+open**). Runs synchronously on `pre_load` (before `safe_mode`/`sgpatch_load`/KSU
+late-load, in the handoff permissive window with `sig_enforce` already `0`).
+
+**Why `pre_load` and not `post_ksu_live` (measured in product AMG QEMU 2026-12-29):**
+the earlier draft placed P5 on `post_ksu_live` assuming SELinux is still permissive
+after `ksu_ready`. Running the product script on exact AMG Image proved otherwise:
+KSU's `kernelsu_init` runs `setenforce(true)` during `late-load`, so P4's pre probe
+in `pre_load` succeeded (`baseline=valid ctx_checked=9 probe_runner_rc=0`) while after
+KSU `Live` the post probe became invalid and `honor_hshield_load` could not even
+`stat` its `.ko` (`[ -f "$ko" ]` false under Enforcing → spurious `no-asset`). Moving
+P5 to `pre_load` runs `insmod` at measured `enforce=0` (verified `P5-PRELOAD-DONE
+enforce=0` and `insmod rc=0`), and as a bonus silences `kernel_stp` before KSU's own
+module load so KSU's load-time STP report is also suppressed. `pre_load` also runs
+on HONOR Magisk handoff attempts, so P5 is not limited to KSU target success. Steps,
+all cheap shell like `sgpatch_load` (module presence check reads
+`${KSU_PROC_MODULES:-/proc/modules}` and `${KSU_PROC_ROOT:-/proc}` so host stubs
+override cleanly):
 1. If `grep -q '^kernel_stp ' /proc/modules` is false AND `[ ! -e /proc/kernel_stp ]`
    → log `HSHIELD skip reason=module-absent`, write/append `$DEBUG_DIR/hshield.txt`
    (`chmod 644`, best-effort on `[ -n "${DEBUG_DIR:-}" ]`), return 0.
@@ -711,7 +727,7 @@ Change to also stage handoff helper files into `dir`:
 | `hisecd.txt`, `honor-events.txt` | written passive | **never read or written** | not run |
 | P4 probes + `sepolicy apply` | probes run when Gate 2 baseline check passes; `sepolicy apply` only with valid pre+post probes + positive signal + `ksud` found (else `observed-only`/`skipped`/`ok-noop`) | **never runs — no probes, no `sepolicy apply`** | not run |
 | P3 `Clean late-load` | runs only when `CLEAN_LATE_LOAD=1` and KSU not already `Live` | runs only when `CLEAN_LATE_LOAD=1` and KSU not already `Live` (D5) | not run; CLI prints ignored message |
-| P5 helper `.ko` (automatic, NO user option) | loads automatically at `post_ksu_live` when Gate 2 passes (in-module `core_kallsyms` + `cbz`/range checks, exact release `.ko` asset staged, not already loaded, at least one step resolved); otherwise logs `skip` reason | **hook not registered; never loads** | not run |
+| P5 helper `.ko` (automatic, NO user option) | loads automatically on `pre_load` when Gate 2 passes (in-module `core_kallsyms` + `cbz`/range checks, exact release `.ko` asset staged, not already loaded, at least one step resolved); otherwise logs `skip` reason | **hook not registered; never loads** | not run |
 
 ---
 
@@ -794,7 +810,7 @@ Change to also stage handoff helper files into `dir`:
     KSU LKM, with the **product** `honor.sh` + core `handoff.sh` and staged
     staged `hshield-<release>.ko` asset in the guest (`guard-assets`);
   - run product `handoff_run` with `HONOR_VENDOR=auto` (HONOR props in guest) and NO option — P5 runs automatically on Gate 1 open;
-  - positive verify: `honor_hshield_load` runs automatically on `post_ksu_live`,
+  - positive verify: `honor_hshield_load` runs automatically on `pre_load` (permissive `enforce=0`),
     `insmod` returns `0` and `/proc/modules` shows `hshield ... [permanent], Live`,
     `hshield.txt` present `chmod 644` with `HSHIELD-OK`; pre-shield module load (`hd1`)
     emits STP upload while post-shield module load (`hd2`) emits **zero**
@@ -880,7 +896,7 @@ remains gated on Phase 3 reporter bundle), hash-verified copy (`cmp`/`md5sum`).
      `6.1.157-android14-11-g2646292297b1` flat asset
      `app/src/main/assets/modules/hshield-6.1.157-android14-11-g2646292297b1.ko` +
      `HshieldAssets` + `stageGuardAssets`.
-   - `honor.sh` registers `honor_hshield_load` on `post_ksu_live` automatically
+   - `honor.sh` registers `honor_hshield_load` on `pre_load` automatically
      whenever Gate 1 (`HONOR_VENDOR`) is open; **zero** changes to `handoff_options.c`,
      AIDL, `RunDocumentCutter.Options`, UI screens/strings or `execute.sh` (P5 has no user
      option). Adds `hshield.txt` output file into report zip.
@@ -900,7 +916,7 @@ remains gated on Phase 3 reporter bundle), hash-verified copy (`cmp`/`md5sum`).
 |---|---|
 | Refactoring working `sgpatch` breaks OPPO guard patching order/idempotency | Verbatim function move; call sites and order unchanged; core stub only used when pack absent; `oplus.sh` concatenated before prologue runs; new host tests for `sgpatch_load`; early `ops.cpp` prologue call preserved. |
 | Timer fake-cred or KDP domain cannot execute `libselprobe.so` staged in `workDir` | All runs happen before `restore_enforce` while SELinux is permissive; stage into `work.guard_assets` exactly where `ksud`/helper binaries already run from; verified on diting timer spot check and QEMU. |
-| Hook subshell or P5 `insmod` slows post-Live path past native teardown (`SIGTERM`) | P5 in fast synchronous `post_ksu_live` (<1 s target, `timeout 5` hard cap), logs elapsed ms; heavy forensics + P4 stay in joined `settle` subshell overlapping the existing 3 s `ks_settle` window (proven pattern on diting); never detached. |
+| P5 `insmod` or hook work delays handoff past native teardown (`SIGTERM`) | P5 runs once in fast synchronous `pre_load` (bounded `timeout 5` on `insmod`, Step B lock wait capped at 25×20 ms in kernel, target < 1 s typical); heavy forensics + P4 stay in joined `settle` subshell overlapping the existing 3 s `ks_settle` window (proven pattern on diting); never detached. |
 | `$0.conf` quoting regression (`KEY='1'` vs `KEY=1`) | Core shell sources `$0.conf` so `'1'` and `1` both set value `1` (already written `shell_quote` style); host tests source `$0.conf` and check shell values, not raw text literal without quotes. |
 | AIDL transaction mismatch with old Shizuku service APK | `= 10` was never in any committed/released build; `= 2` `runExploit` untouched; app and Shizuku service ship in the same APK. |
 | P5 helper `.ko` load hangs or fails on a different `kernel_stp` build | Exact-`uname -r` asset filename check prevents load on other kernel releases; inside `hshield.c` module-range checks + `kernel_stp_upload` `cbz` check + bounded `mutex_trylock` prevent wrong-slot writes and uninterruptible lock deadlocks, and `module_init` returns `-ENOENT` on no-op so kernel unloads helper cleanly. QEMU AMG gate runs product `hshield.c` (not only prototype) before shipping. |
@@ -1018,3 +1034,115 @@ remains gated on Phase 3 reporter bundle), hash-verified copy (`cmp`/`md5sum`).
   and unchanged `ops.cpp` `--shell` branch); Shizuku `runExploitWithOptions`
   (GhostLock-via-Shizuku) not run on hardware (timer-via-Shizuku ran on OnePlus);
   diting timer `$0.conf` already proven on OnePlus timer hardware.
+
+
+---
+
+## 13. Commit 2 implementation and gate record (2026-12-29, uncommitted pending approval)
+
+Commit 1 landed on fork `document` as **`b6a31639`** (`refactor(handoff): add vendor packs,
+hooks and options transport`). Commit 2 (P5 automatic Steps A+B) is implemented and verified,
+uncommitted in the working tree awaiting the operator's explicit Commit 2 approval.
+
+### Scope verification (D15/D16 boundary held)
+`git diff b6a31639 --stat` touches only `vendor/honor.sh` (loader + `pre_load`
+registration + numeric guards), `handoff_test.sh` (P5 loader + registration tests),
+`AndroidGhostlockRepository.kt` and `GhostlockUserService.kt` (3-line `HshieldAssets`
+addition inside `stageGuardAssets`), and `BuiltinProfilesTest.kt` (expected bundled
+asset set includes `HshieldAssets.RELEASES`). **Zero** changes to `handoff_options.c`,
+AIDL, `timer.c` options, `RunDocumentCutter.Options`, UI screens/strings or
+`execute.sh`. New files: `tools/honor_shield/` (`Makefile`, `hshield.c`, `build.sh`,
+`build-assets.sh`), `app/src/main/kotlin/com/sesame/app/data/HshieldAssets.kt`, and
+tracked flat prebuilt `app/src/main/assets/modules/hshield-6.1.157-android14-11-g2646292297b1.ko`
+(13,928 B stripped).
+
+### Native kbuild — zero post-link surgery proven
+- Built natively via `tools/honor_shield/build.sh` against AMG Image IKCONFIG and clean
+  ACK tree with `KERNELVERSION=6.1.157-android14-11-g2646292297b1`,
+  `KCFLAGS="-DCONFIG_DEBUG_INFO_BTF_MODULES -Wno-default-const-init-field-unsafe"`,
+  `KBUILD_EXTRA_SYMBOLS` from Image-derived `image.symvers` (so `__versions` carries
+  exact MODVERSIONS CRCs — `mutex_trylock`, `mutex_unlock`, `msleep` all verified in
+  Image `__ksymtab` and CRC table).
+- Verified (`build-assets.sh --check` passes): `vermagic` exact
+  `6.1.157-android14-11-g2646292297b1 SMP preempt mod_unload modversions aarch64`;
+  `.gnu.linkonce.this_module` size `0x440` == AMG retail `kernel_stp.ko` (`0x440`);
+  `.rela.gnu.linkonce.this_module` has **exactly 1** `init_module` relocation at offset
+  **`0x170`**, matching retail `kernel_stp.ko`'s `init_module` at `0x170`, and no
+  `cleanup_module` relocation. **No `layout_noexit` or binary patching at all.**
+- Note on retail blob: the 5.15 `kernel_stp.ko` (`external/.../honor-antiroot-...`,
+  `0x3c0` `this_module`, vermagic `5.15.104...`) is NOT AMG; `build-assets.sh` defaults
+  `HSHIELD_VENDOR_KO` and `HSHIELD_IMAGE` to the AMG `10.0.0.175` suite (`this_module`
+  `0x440`). All four target symbol names exist in AMG `kernel_stp.ko` symtab
+  (`g_kernel_stp_kobj` LOCAL `.bss+0x78`, `g_stp_scanner_node` GLOBAL `.bss+0x58`,
+  `stp_scanner_list_lock` LOCAL `.data+0x320`, `kernel_stp_upload` GLOBAL `.text`
+  with `cbz x8` (`0xb4000348`) at instruction index 12 — inside our 16-insn guard).
+
+### In-kernel fail-closed details
+- Zero `module_param`, no `module_exit`, `MODULE_LICENSE("GPL")`. Only external kernel
+  symbols imported are `mutex_trylock`, `mutex_unlock`, `msleep` (all exported non-GPL).
+- `kernel_stp` module walked from `THIS_MODULE` circular `list` (safe under loader's
+  `module_mutex`, same as `sgpatch`). No built-in `vmlinux` fallback.
+- Data addresses checked inside `m->core_layout.base..+size` and aligned; Step A checks
+  `kernel_stp_upload` `cbz` in first 16 insns and slot value NULL or kernel VA; only a
+  real non-NULL→NULL transition sets `a_applied`. Step B uses `mutex_trylock` +
+  `msleep(20)` (max 25 tries), bounded walk ≤64 kernel-VA nodes, refuses to write on
+  corrupt node/cap hit, and counts only a non-empty detach (`n > 0`) as `b_applied`
+  (already-empty list logs `state=already-empty` and does not linger a no-op module).
+- Returns `0` (resident `[permanent]`) iff `a_applied || b_applied`; else `-ENOENT`
+  (kernel immediately unloads/frees helper). Harness negative uses compile-time
+  `-DHSHIELD_TEST_BAD_SYM` (never compiled into shipped asset).
+
+### Product AMG QEMU gate — 4/4 PASS (product `hshield.c` + product concatenated script)
+Boots exact AMG Image + signed HONOR suite (`libc_sec_dlkm`/`kernel_stp`/`rainbow`/
+`rscan`/`eima` all `rc=0`) + real `precompiled_sepolicy` + guest busybox `/bin/sh` in
+`u:r:shell:s0` via bench `t9` init mode; product `handoff.sh`+`oplus.sh`+`honor.sh`
+`handoff_run` with real KSU LKM `late-load` (loaded by `fake-ksud`), staged flat
+`hshield-<release>.ko` and `libselprobe.so`. Harness STP trigger ran via `handoff_pre_attempt`
+route hook (pre-restore window). Raw logs kept in scratch (`/tmp/p5-product-qemu/`).
+
+- **Positive (`pos`, `HONOR_VENDOR=auto` + HONOR brand props, NO user option):**
+  Gate 1 `decision=honor reason=brand-honor`; `P5-PRELOAD-DONE enforce=0`; plain
+  `insmod` of shipped asset `rc=0` (`HSHIELD step=A ok kobj=NULL`,
+  `HSHIELD step=B ok drained=1 self_linked=1`, `HSHIELD-OK a=1 b=1 drained=1`);
+  `/proc/modules` has `hshield 16384 0 [permanent], Live`; `hshield.txt` mode `644`
+  with `HSHIELD insmod rc=0` and dmesg lines. Baseline `hd1` load before handoff
+  produced `P5-BASE-UPLOADS=1`; post-shield `/proc/kernel_stp` trigger + `hd2`
+  load produced **`P5-POST-UPLOADS=0`** (and KSU's own module load also emitted
+  0 STP uploads). `P5-HANDOFF-RC rc=0`, `P5-FINAL-EXEC state=1` (Enforcing restored).
+- **Gate 1 closed (`gate1closed`, `HONOR_VENDOR=none` with HONOR brand props):**
+  `reason=override-none`, zero HONOR hooks registered (`hshield` absent), `P5-POST-UPLOADS=7`
+  (uploads not suppressed), `handoff=ok`, `enforce=1`.
+- **Asset miss (`noasset`):** `HSHIELD skip reason=no-asset` in `hshield.txt` (644) and
+  `$LOG`, `insmod` never called (`hshield` absent), `P5-POST-UPLOADS=7`, `handoff=ok`, `enforce=1`.
+- **Symbol fail / auto-unload (`badsym`, `-DHSHIELD_TEST_BAD_SYM` harness build):**
+  `HSHIELD-SKIP a=sym-missing b=sym-missing`, `-ENOENT` → `insmod rc=2`, **`hshield` NOT
+  in `/proc/modules` afterwards**, `hshield.txt` (644) records `insmod rc=2`, handoff
+  continues `handoff=ok` `enforce=1`, `P5-POST-UPLOADS=7`.
+- All 4 boots: **0 Oops / BUG / Call trace / Kernel panic lines**, clean `reboot: Power down`.
+
+### Host gates & real-device non-HONOR inertness (Commit 2 APK)
+- Host: `handoff_test.sh` all pass (new `honor_hshield_load` cases: Gate 1 closed
+  registers no hook, Gate 1 open registers on `pre_load`, module-absent / no-asset /
+  already-loaded / insmod rc=0 readback + mode 644 / insmod failure returns 0);
+  NDK build 0 new warnings, `lint-tidy` rc=0, `native-host-tests` all pass; Gradle
+  `:app:assembleDebug` + full `:app:testDebugUnitTest` pass (updated bundle set test).
+- `cmp_disasm` vs pre-Phase-4 baseline: zero `SHAPE-DIFF`, route instruction counts
+  unchanged (`181/446/495/386/211`, only `LAYOUT-SHIFT` address operands; `RESULT: FAIL`
+  only from missing-in-both control symbols).
+- **diting (`cb7548c8`, non-HONOR `auto`):** default app run `state=completed`,
+  `handoff=ok`, Gate 1 `decision=non-honor` (`Redmi`/`Xiaomi`), `hshield` absent from
+  `/proc/modules`, no `hshield.txt`, zero `HSHIELD` lines in logs, `$0.conf` has no P5
+  variable, `hung_task_panic` unchanged (`0`→`0`), `Enforcing` after run; rig left clean.
+- **P4 observation for Phase 3 (not changed here):** in QEMU on HONOR where
+  `kernelsu_init` restores Enforcing during `late-load`, P4's post probe runs after
+  KSU `Live` and saw invalid post reads → Gate 2 recorded `observed-only` /
+  `skipped-baseline-invalid` with **`sepolicy_apply=0`** (D7 gate prevented any blind
+  apply). Real HONOR reporter domain results come from Phase 3 bundle (`policy-health.txt`).
+
+### NAS & hashes
+- APK: `Sesame-v1.2(1230)-arm64-v8a-debug.apk` (versionCode 1230 — includes Commit 1
+  commit count now that Commit 1 is committed), size `24975657` bytes,
+  md5 `201f0dea821aba908ca5955b8c5cd91d`,
+  sha256 `ac9d4d62a35928801bf9c11ea094a8b3ae3c6fe0646c72f120567676f86f04d7`.
+- NAS folder: `ghostlock-builds/2026-12-29-honor-shield-p5-commit2/` (APK + `BUILD.txt`,
+  `cmp`-verified).
