@@ -1,3 +1,4 @@
+#include <cerrno>
 /* Host fixed-vector test for the KernelSU handoff probes. Locks the legacy
  * marker matching and the poll-policy short circuits; the enforce path is a
  * real syscall and is only checked when the host exposes the file. */
@@ -131,9 +132,16 @@ int32_t main(void) {
     assert(!probe.module_visible);
     assert(probe.ksu_log_loaded && !probe.ksu_log_failed);
     assert(probe.ready());
+    errno = 0;
     if (access("/sys/fs/selinux/enforce", F_OK) != 0) {
-        /* Denied read means enforcing. */
-        assert(probe.enforce_ok);
+        const int e = errno;
+        if (e == EACCES || e == EPERM) {
+            /* Permission-denied open means enforcing. */
+            assert(probe.enforce_ok);
+        } else {
+            /* ENOENT (host without selinuxfs) is absence, not enforcing. */
+            assert(!probe.enforce_ok);
+        }
     }
 
     /* A missing per-run log leaves the log probes false. */

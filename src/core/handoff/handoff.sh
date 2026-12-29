@@ -13,6 +13,13 @@
 #   handoff_pre_attempt      once, before the first attempt (ops: the dump)
 #   handoff_before_restore   after the last attempt, before enforcing returns
 #                            (ops: unload the switch module)
+#   handoff_post_handoff     after KSU Live settle, before restore_enforce
+#                            (ops: refresh the dump)
+#
+# Handoff prep and KSU post-Live stages (outside the exploit route's critical
+# window) also run best-effort hung-task disarm and passive forensic capture
+# into DEBUG_DIR top-level .txt files (chmod 644), shared by the GhostLock and
+# timer wrappers.
 #
 # The attempt list is TARGETS, one wire entry per line, in order — each
 # `kind|package|source|kmi` (the same form the app sends over AIDL; the
@@ -103,13 +110,21 @@ handoff_safe_mode() {
   handoff_log "[*] safe mode: $n module(s) disabled"
 }
 
-# Module state from /proc/modules: none | loading | live | other. ksud late-load
+# Module state from /proc/modules: none | loading | live | other | err. ksud late-load
 # daemonizes before finit_module, so `late-load` exiting 0 says nothing about
 # the module; and a module in MODULE_STATE_COMING is listed as `Loading` while
 # kernelsu_init() is still rebuilding sepolicy, hooking and calling setenforce.
 # Ready means Live (kernelsu_init has returned). Field 5 is the state (field 7
 # can be a taint suffix like `(O)`); KSU_PROC_MODULES overrides the path in tests.
+# `err` means the modules file exists but could not be read (e.g. SELinux EACCES
+# under Enforcing): `err` is never treated as confirmed absence (`none`).
 ksu_state() {
+  ks_mf="${KSU_PROC_MODULES:-/proc/modules}"
+  if [ ! -e "$ks_mf" ]; then
+    printf 'none\n'
+    return 0
+  fi
+  ks_content=$(cat "$ks_mf" 2>/dev/null) || { printf 'err\n'; return 0; }
   ks_st=""
   while read -r ks_name ks_sz ks_ref ks_deps ks_st_word _ks_rest; do
     if [ "$ks_name" = "kernelsu" ]; then
@@ -120,7 +135,9 @@ ksu_state() {
       esac
       break
     fi
-  done 2>/dev/null < "${KSU_PROC_MODULES:-/proc/modules}"
+  done <<EOF_KSU_STATE
+$ks_content
+EOF_KSU_STATE
   printf '%s\n' "${ks_st:-none}"
 }
 
@@ -244,11 +261,19 @@ sgpatch_load() {
 handoff_ksu() {
   hk_kmi="$1"
   hk_src="$2"
+  HK_SAVED_KSUD="$hk_src"
   handoff_log "[*] ksu env: modules_disabled=$(cat /proc/sys/kernel/modules_disabled 2>/dev/null) kptr_restrict=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null) dmesg_restrict=$(cat /proc/sys/kernel/dmesg_restrict 2>/dev/null) uid=$(id -u 2>/dev/null)"
   if ksu_ready; then
     handoff_log "[*] kernelsu already loaded; skipping late-load"
     handoff_say "[+] KernelSU already loaded"
     return 0
+  fi
+  if [ "$(ksu_state)" = "err" ]; then
+    # Module list unreadable: module presence cannot be ruled out, so never
+    # blind late-load and never lmkd-retry.
+    handoff_log '[!] kernelsu state=err (/proc/modules unreadable); refusing late-load and lmkd retry'
+    handoff_say '[!] KernelSU module state unreadable'
+    return 5
   fi
   if [ "$(ksu_state)" = "loading" ]; then
     # A previous attempt left the module mid-init: never late-load again.
@@ -327,7 +352,7 @@ handoff_ksu() {
   # fallback; a Loading module is still inside kernelsu_init (policydb rebuild
   # plus tp_marker takes seconds on HONOR) and a second insmod would collide.
   if ! ksu_wait "${KSU_LOAD_WAIT_TENTHS:-150}"; then
-    if [ "$KSU_LAST_STATE" = "loading" ] || [ "$KSU_LAST_STATE" = "other" ]; then
+    if [ "$KSU_LAST_STATE" = "loading" ] || [ "$KSU_LAST_STATE" = "other" ] || [ "$KSU_LAST_STATE" = "err" ]; then
       handoff_log "[*] kernelsu still state=$KSU_LAST_STATE after first wait; not retrying late-load"
     else
       # Samsung DEFEX kills a root exec of a /data binary; the same exec under a
@@ -386,11 +411,36 @@ handoff_ksu() {
 # Magisk: reproduce magiskinit by hand while the window is permissive. The
 # live policy patch needs security:security load_policy, which no shipped
 # domain holds; everything that needs the pre-patch permissions runs here.
+# On a failed attempt, remove only the /data/adb skeleton directories this
+# attempt created and that remain EMPTY (rmdir only, never recursive delete),
+# so a failed Magisk try (or Magisk-then-KSU fallback) leaves no root-indicator
+# skeleton on a device that had no /data/adb.
+handoff_magisk_adb_cleanup() {
+  hm_c_adb="${KSU_ADB_DIR:-/data/adb}"
+  for hm_c_sub in magisk modules post-fs-data.d service.d; do
+    case " $hm_new_subs " in
+      *" $hm_c_sub "*) rmdir "$hm_c_adb/$hm_c_sub" 2>/dev/null || true ;;
+    esac
+  done
+  if [ "$hm_had_adb" = "0" ]; then
+    rmdir "$hm_c_adb" 2>/dev/null || true
+  fi
+  handoff_log "[*] magisk: skeleton cleanup done (empty-only rmdir; pre-existing dirs kept)"
+  return 0
+}
+
 handoff_magisk() {
   hm_bin="$1"
   hm_tmp="${MAGISKTMP:-/debug_ramdisk}"
+  hm_adb="${KSU_ADB_DIR:-/data/adb}"
   handoff_log "[*] magisk: bin=$hm_bin tmp=$hm_tmp script_module=${MODULE_PATH:-none}"
-  mkdir -p "$hm_tmp" /data/adb/magisk /data/adb/modules /data/adb/post-fs-data.d /data/adb/service.d 2>>"${LOG:-/dev/null}"
+  hm_had_adb=1
+  [ -d "$hm_adb" ] || hm_had_adb=0
+  hm_new_subs=''
+  for hm_sub in magisk modules post-fs-data.d service.d; do
+    [ -d "$hm_adb/$hm_sub" ] || hm_new_subs="$hm_new_subs $hm_sub"
+  done
+  mkdir -p "$hm_tmp" "$hm_adb/magisk" "$hm_adb/modules" "$hm_adb/post-fs-data.d" "$hm_adb/service.d" 2>>"${LOG:-/dev/null}"
   if ! grep -q " $hm_tmp " /proc/mounts 2>/dev/null; then
     mount -t tmpfs -o mode=0755 tmpfs "$hm_tmp" 2>>"${LOG:-/dev/null}" || \
       handoff_log '[!] magisk: tmpfs mount failed; using the directory'
@@ -398,8 +448,8 @@ handoff_magisk() {
   for f in magisk magisk32 magiskboot magiskinit magiskpolicy busybox bootctl init-ld; do
     [ -f "$hm_bin/$f" ] || continue
     cp -f "$hm_bin/$f" "$hm_tmp/$f" 2>>"${LOG:-/dev/null}"
-    cp -f "$hm_bin/$f" /data/adb/magisk/$f 2>>"${LOG:-/dev/null}"
-    chmod 755 "$hm_tmp/$f" /data/adb/magisk/$f 2>/dev/null
+    cp -f "$hm_bin/$f" "$hm_adb/magisk/$f" 2>>"${LOG:-/dev/null}"
+    chmod 755 "$hm_tmp/$f" "$hm_adb/magisk/$f" 2>/dev/null
   done
   ln -sf "$hm_tmp/magisk" "$hm_tmp/su"
   ln -sf "$hm_tmp/magisk" "$hm_tmp/resetprop"
@@ -436,7 +486,10 @@ handoff_magisk() {
     sleep 0.1
   done
   handoff_log "[*] magiskd=${hm_pid:-none}"
-  if [ -z "$hm_pid" ]; then return 3; fi
+  if [ -z "$hm_pid" ]; then
+    handoff_magisk_adb_cleanup
+    return 3
+  fi
   [ -x "$hm_tmp/magisk" ] && "$hm_tmp/magisk" --service >>"${LOG:-/dev/null}" 2>&1
   [ -x "$hm_tmp/magisk" ] && "$hm_tmp/magisk" --boot-complete >>"${LOG:-/dev/null}" 2>&1
   echo "MAGISK-SUMMARY magiskd=$hm_pid enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null) policy=${hm_pol:-live} policy_rc=${hm_pol_rc:-na} su=$(ls -l "$hm_tmp/su" 2>/dev/null)"
@@ -455,10 +508,224 @@ handoff_parse() {
   hp_kmi=$(printf '%s\n' "$1" | cut -d'|' -f4)
 }
 
+# --- P2 hung-task disarm + batch A passive forensics -------------------------
+# Everything below runs in handoff prep or the post-attempt handoff stage —
+# never in the exploit route's critical window. All functions are best-effort
+# (return 0 always), write top-level $DEBUG_DIR/*.txt files chmod 644, bound
+# external commands with timeout and line/byte caps, and accept KSU_* overrides
+# for host stub tests. Never read or write /proc/kernel_stp.
+
+handoff_hung_task_disarm() {
+  ht_p="${KSU_HUNG_TASK_PANIC_SYSCTL:-/proc/sys/kernel/hung_task_panic}"
+  ht_t="${KSU_HUNG_TASK_TIMEOUT_SYSCTL:-/proc/sys/kernel/hung_task_timeout_secs}"
+  ht_p_before=$(cat "$ht_p" 2>/dev/null || echo unreadable)
+  ht_t_before=$(cat "$ht_t" 2>/dev/null || echo unreadable)
+  ht_p_w=0
+  ht_t_w=0
+  if { echo 0 >"$ht_p"; } 2>/dev/null; then ht_p_w=1; fi
+  case "$ht_t_before" in
+    ''|*[!0-9]*) ht_need_t=1 ;;
+    *) if [ "$ht_t_before" -lt 120 ]; then ht_need_t=1; else ht_need_t=0; fi ;;
+  esac
+  if [ "$ht_need_t" -eq 1 ]; then
+    if { echo 120 >"$ht_t"; } 2>/dev/null; then ht_t_w=1; fi
+  fi
+  ht_p_after=$(cat "$ht_p" 2>/dev/null || echo unreadable)
+  ht_t_after=$(cat "$ht_t" 2>/dev/null || echo unreadable)
+  handoff_log "[*] hung-task disarm: hung_task_panic before=$ht_p_before wrote=$ht_p_w after=$ht_p_after timeout_secs before=$ht_t_before wrote=$ht_t_w after=$ht_t_after"
+  return 0
+}
+
+handoff_logcat_snapshot() {
+  fs_lc_out="$DEBUG_DIR/logcat-$1.txt"
+  fs_lc_bin="${KSU_LOGCAT_BIN:-/system/bin/logcat}"
+  if [ ! -x "$fs_lc_bin" ]; then
+    fs_lc_bin=$(command -v logcat 2>/dev/null || true)
+  fi
+  fs_lc_dir="${TMPDIR:-/data/local/tmp}"
+  [ -d "$fs_lc_dir" ] || fs_lc_dir="/tmp"
+  fs_lc_tmp="$fs_lc_dir/.gl-logcat-$$.txt"
+  rm -f "$fs_lc_tmp" 2>/dev/null
+  echo "== logcat snapshot $1 ==" >"$fs_lc_out" 2>/dev/null || return 0
+  if [ -z "$fs_lc_bin" ] || [ ! -x "$fs_lc_bin" ]; then
+    echo "logcat unavailable (no executable logcat binary)" >>"$fs_lc_out"
+    echo "logcat_rc=unavailable" >>"$fs_lc_out"
+  else
+    timeout 3 "$fs_lc_bin" -b all -d -t 800 >"$fs_lc_tmp" 2>&1
+    fs_lc_rc=$?
+    echo "cmd=$fs_lc_bin -b all -d -t 800 logcat_rc=$fs_lc_rc" >>"$fs_lc_out"
+    echo "avc_lines=$(command grep -c -E 'avc:.*denied' "$fs_lc_tmp" 2>/dev/null || true) fatal_lines=$(command grep -c -E 'FATAL EXCEPTION|Fatal signal' "$fs_lc_tmp" 2>/dev/null || true)" >>"$fs_lc_out"
+    echo "== highlights (avc / crash) ==" >>"$fs_lc_out"
+    command grep -E 'avc:.*denied|FATAL EXCEPTION|Fatal signal|backtrace:' "$fs_lc_tmp" 2>/dev/null | tail -n 120 >>"$fs_lc_out"
+    echo "== bounded tail (last 1000 lines) ==" >>"$fs_lc_out"
+    tail -n 1000 "$fs_lc_tmp" >>"$fs_lc_out" 2>/dev/null
+  fi
+  rm -f "$fs_lc_tmp" 2>/dev/null
+  chmod 644 "$fs_lc_out" 2>/dev/null
+  return 0
+}
+
+handoff_adb_state_snapshot() {
+  fs_a_out="$DEBUG_DIR/adb-state-$1.txt"
+  fs_a_dir="${KSU_ADB_DIR:-/data/adb}"
+  {
+    echo "== adb state $1 dir=$fs_a_dir =="
+    ls -ld "$fs_a_dir" 2>&1
+  } >"$fs_a_out" 2>&1 || return 0
+  if [ ! -d "$fs_a_dir" ]; then
+    echo "adb dir absent (nothing created)" >>"$fs_a_out"
+    chmod 644 "$fs_a_out" 2>/dev/null
+    return 0
+  fi
+  echo "== entries (find -maxdepth 3, includes dotfiles) ==" >>"$fs_a_out"
+  find "$fs_a_dir" -maxdepth 3 2>&1 | head -n 300 >>"$fs_a_out"
+  echo "== modules ==" >>"$fs_a_out"
+  for fs_a_m in "$fs_a_dir"/modules/*/; do
+    [ -d "$fs_a_m" ] || continue
+    echo "-- $fs_a_m" >>"$fs_a_out"
+    head -n 12 "$fs_a_m/module.prop" >>"$fs_a_out" 2>&1
+    printf 'flags:' >>"$fs_a_out"
+    for fs_a_f in disable remove update; do
+      [ -e "$fs_a_m/$fs_a_f" ] && printf ' %s' "$fs_a_f" >>"$fs_a_out"
+    done
+    echo "" >>"$fs_a_out"
+  done
+  echo "== top-level listing and .feature_config hex ==" >>"$fs_a_out"
+  ls -la "$fs_a_dir" >>"$fs_a_out" 2>&1
+  if [ -f "$fs_a_dir/.feature_config" ]; then
+    od -An -tx1 -N64 "$fs_a_dir/.feature_config" >>"$fs_a_out" 2>&1
+  else
+    echo ".feature_config absent" >>"$fs_a_out"
+  fi
+  chmod 644 "$fs_a_out" 2>/dev/null
+  return 0
+}
+
+handoff_hisecd_snapshot() {
+  fs_h_out="$DEBUG_DIR/hisecd.txt"
+  fs_h_pids=$(pidof hisecd 2>/dev/null | tr '\n' ' ')
+  fs_h_proot="${KSU_PROC_ROOT:-/proc}"
+  {
+    echo "== hisecd $1 pids=${fs_h_pids:-none} =="
+    echo "note=passive-only kernel_stp_proc=never-touched"
+  } >>"$fs_h_out" 2>/dev/null || return 0
+  for fs_h_pid in $fs_h_pids; do
+    command grep -E '^(Name|State|Uid|SigPnd|SigCgt):' "$fs_h_proot/$fs_h_pid/status" >>"$fs_h_out" 2>&1
+  done
+  getprop 2>/dev/null | command grep -iE 'hisec|stp|verifiedboot' | head -n 30 >>"$fs_h_out"
+  # Filter the logcat snapshot this phase already captured — no second logcat run.
+  fs_h_phase=$2
+  if [ -n "$fs_h_phase" ] && [ -r "$DEBUG_DIR/logcat-$fs_h_phase.txt" ]; then
+    echo "== logcat-$fs_h_phase hisecd/HISEC/mod-sign lines ==" >>"$fs_h_out"
+    command grep -iE 'hisecd|HISEC|mod-sign|rootagent|imonitor' "$DEBUG_DIR/logcat-$fs_h_phase.txt" 2>/dev/null | tail -n 25 >>"$fs_h_out"
+  fi
+  chmod 644 "$fs_h_out" 2>/dev/null
+  return 0
+}
+
+handoff_forensic_pre() {
+  [ -n "${DEBUG_DIR:-}" ] || return 0
+  [ "${NO_INSTR:-0}" -eq 0 ] || return 0
+  mkdir -p "$DEBUG_DIR" 2>/dev/null || return 0
+  FS_PRE_SS_PID=$(pidof system_server 2>/dev/null | tr '\n' ' ')
+  FS_PRE_ZY_PID=$(pidof zygote64 2>/dev/null | tr '\n' ' ')
+  FS_PRE_ENF=$(getenforce 2>/dev/null || echo unknown)
+  handoff_logcat_snapshot pre
+  handoff_adb_state_snapshot pre
+  handoff_hisecd_snapshot pre-load pre
+  chmod 644 "$DEBUG_DIR"/*.txt 2>/dev/null
+  return 0
+}
+
+handoff_forensic_post() {
+  [ -n "${DEBUG_DIR:-}" ] || return 0
+  [ "${NO_INSTR:-0}" -eq 0 ] || return 0
+  mkdir -p "$DEBUG_DIR" 2>/dev/null || return 0
+  handoff_logcat_snapshot post
+  handoff_adb_state_snapshot post
+  handoff_hisecd_snapshot post-load post
+
+  fs_s_out="$DEBUG_DIR/sysinfo-post.txt"
+  {
+    echo "== sysinfo post =="
+    echo "system_server_pid pre=${FS_PRE_SS_PID:-unknown} post=$(pidof system_server 2>/dev/null | tr '\n' ' ')"
+    echo "zygote64_pid pre=${FS_PRE_ZY_PID:-unknown} post=$(pidof zygote64 2>/dev/null | tr '\n' ' ') zygote_all=$(pidof zygote 2>/dev/null | tr '\n' ' ')"
+    echo "boot_completed=$(getprop sys.boot_completed 2>/dev/null)"
+    echo "getenforce pre=${FS_PRE_ENF:-unknown} post=$(getenforce 2>/dev/null) enforce_node=$(cat /sys/fs/selinux/enforce 2>/dev/null)"
+    echo "ksu_state=$(ksu_state)"
+    cat /proc/uptime 2>/dev/null
+  } >"$fs_s_out" 2>&1
+  echo "== kernelsu line in modules file ==" >>"$fs_s_out"
+  command grep '^kernelsu ' "${KSU_PROC_MODULES:-/proc/modules}" >>"$fs_s_out" 2>&1
+  chmod 644 "$fs_s_out" 2>/dev/null
+
+  fs_t_out="$DEBUG_DIR/tombstones.txt"
+  fs_t_dir="${KSU_TOMBSTONE_DIR:-/data/tombstones}"
+  echo "== tombstones ($fs_t_dir) ==" >"$fs_t_out" 2>/dev/null
+  if [ -d "$fs_t_dir" ]; then
+    for fs_t_f in $(ls -1t "$fs_t_dir"/* 2>/dev/null | head -n 3); do
+      [ -f "$fs_t_f" ] || continue
+      echo "---- $fs_t_f ----" >>"$fs_t_out"
+      head -c 24576 "$fs_t_f" >>"$fs_t_out" 2>&1
+      echo "" >>"$fs_t_out"
+    done
+  else
+    echo "tombstone dir absent or not a directory: $fs_t_dir" >>"$fs_t_out"
+  fi
+  chmod 644 "$fs_t_out" 2>/dev/null
+
+  fs_e_out="$DEBUG_DIR/honor-events.txt"
+  fs_e_sq="${KSU_SQLITE_BIN:-/system/bin/sqlite3}"
+  echo "== honor db rows ==" >"$fs_e_out" 2>/dev/null
+  for fs_e_db in "${KSU_HONOR_LOG_DB:-/data/log/log.db}" "${KSU_HONOR_EVENT_DB:-/data/misc/reliability/faultdetect/event.db}"; do
+    echo "---- db: $fs_e_db ----" >>"$fs_e_out"
+    if [ ! -r "$fs_e_db" ]; then
+      echo "db absent or unreadable: $fs_e_db" >>"$fs_e_out"
+      continue
+    fi
+    if [ -x "$fs_e_sq" ]; then
+      echo "== .dump (first 60 lines) ==" >>"$fs_e_out"
+      timeout 2 "$fs_e_sq" -readonly "$fs_e_db" '.dump' 2>&1 | head -n 60 >>"$fs_e_out"
+    else
+      echo "sqlite3 not executable at $fs_e_sq; printable tail:" >>"$fs_e_out"
+      tail -c 16384 "$fs_e_db" 2>/dev/null | tr -cd '[:print:]\n' | head -n 40 >>"$fs_e_out"
+    fi
+  done
+  chmod 644 "$fs_e_out" 2>/dev/null
+
+  fs_f_out="$DEBUG_DIR/features-post.txt"
+  fs_f_bin="${KSU_KSUD_BIN:-}"
+  if [ -z "$fs_f_bin" ] && [ -x "${KSU_KSUD_PATH:-/data/adb/ksud}" ]; then
+    fs_f_bin="${KSU_KSUD_PATH:-/data/adb/ksud}"
+  fi
+  if [ -z "$fs_f_bin" ] && [ -n "${HK_SAVED_KSUD:-}" ] && [ -x "$HK_SAVED_KSUD" ]; then
+    fs_f_bin="$HK_SAVED_KSUD"
+  fi
+  echo "== ksud feature get (post-Live) bin=${fs_f_bin:-none} ==" >"$fs_f_out" 2>/dev/null
+  if [ -n "$fs_f_bin" ] && [ -x "$fs_f_bin" ]; then
+    fs_f_dir="${TMPDIR:-/data/local/tmp}"
+    [ -d "$fs_f_dir" ] || fs_f_dir="/tmp"
+    fs_f_tmp="$fs_f_dir/.gl-feat-$$"
+    for fs_f_id in 0 1 2 3 4 5 6; do
+      timeout 2 "$fs_f_bin" feature get "$fs_f_id" >"$fs_f_tmp" 2>&1
+      fs_f_rc=$?
+      echo "feature id=$fs_f_id rc=$fs_f_rc out=$(head -n 3 "$fs_f_tmp" 2>/dev/null | tr '\n' ' ')" >>"$fs_f_out"
+    done
+    rm -f "$fs_f_tmp" 2>/dev/null
+  else
+    echo "ksud feature get unavailable (no executable ksud found)" >>"$fs_f_out"
+  fi
+  chmod 644 "$fs_f_out" 2>/dev/null
+  chmod 644 "$DEBUG_DIR"/*.txt 2>/dev/null
+  return 0
+}
+
 # The ordered attempt loop. One readiness contract: Magisk is ready when
 # magiskd is alive, KSU when the kernelsu module is Live in /proc/modules;
 # anything less is a failure of that target, and the next target is attempted.
 handoff_run() {
+  handoff_hung_task_disarm
+  handoff_forensic_pre
   handoff_safe_mode
   sgpatch_load
   handoff_pre_attempt
@@ -512,11 +779,27 @@ HANDOFF_TARGETS
   if [ "$hr_target" = "ksu" ]; then
     ks_settle="${KSU_POST_LIVE_SETTLE_SEC:-3}"
     case "$ks_settle" in ''|*[!0-9]*) ks_settle=3 ;; esac
-    if [ "$ks_settle" -gt 0 ]; then
-      handoff_log "[*] post-handoff settle ${ks_settle}s (kernelsu Live; log drain active)"
-      sleep "$ks_settle"
+    # Capture post-Live forensics inside the existing settle window (a subshell
+    # explicitly joined by `wait` before restore_enforce — never detached) so
+    # root script reaches restore_enforce and exits at Phase 1's timing instead
+    # of racing native's concurrent handoff probe teardown.
+    if [ "${HANDOFF_SHELL_POST_FORENSICS:-1}" = "1" ]; then
+      ( handoff_forensic_post ) &
+      fp_pid=$!
+      if [ "$ks_settle" -gt 0 ]; then
+        handoff_log "[*] post-handoff settle ${ks_settle}s (kernelsu Live; log drain active)"
+        sleep "$ks_settle"
+      fi
+      wait "$fp_pid" 2>/dev/null || true
+    else
+      if [ "$ks_settle" -gt 0 ]; then
+        handoff_log "[*] post-handoff settle ${ks_settle}s (kernelsu Live; log drain active)"
+        sleep "$ks_settle"
+      fi
     fi
     handoff_post_handoff
+  elif [ "${HANDOFF_SHELL_POST_FORENSICS:-1}" = "1" ]; then
+    handoff_forensic_post
   fi
   # The result line is printed before enforcing returns.  A root script that
   # carries the timer's fake-cred SID is checked as u:r:kernel:s0, which may

@@ -221,6 +221,21 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
             goto done;
         }
     }
+    {
+        const struct gl_json_value *sm = get(root, "safe_mode");
+
+        if (!is_null(sm))
+        {
+            int sm_on = 0;
+
+            if (gl_json_bool(sm, &sm_on) != 0)
+            {
+                fail(err, errlen, "profile: safe_mode is not a boolean");
+                goto done;
+            }
+            out->safe_mode = sm_on;
+        }
+    }
 
     /* --- release -------------------------------------------------------- */
     {

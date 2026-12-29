@@ -44,11 +44,18 @@ namespace ghostlock::session {
             return true;
         }
 
-        /* Module init re-enforces at the very end of kernelsu_init; a denied read or
- * the value '1' both mean enforcing here. */
+        /* Module init re-enforces at the very end of kernelsu_init; a permission-denied
+         * open or the value '1' both mean enforcing here. Other open failures
+         * (EMFILE/ENFILE/ENODEV under transient load) must NOT count as enforcing:
+         * a false enforce_ok makes the parallel probe declare handoff complete and
+         * kill the root script before restore_enforce (measured on diting). */
         bool read_enforce_enforcing() noexcept {
+            errno = 0;
             support::UniqueFd fd(open("/sys/fs/selinux/enforce", O_RDONLY | O_CLOEXEC));
-            if (!fd.valid()) return true;
+            if (!fd.valid()) {
+                const int e = errno;
+                return e == EACCES || e == EPERM;
+            }
             std::array < char, 4 > buffer{};
             const ssize_t n = read(fd.get(), buffer.data(), buffer.size());
             return n > 0 && buffer[0] == '1';

@@ -443,8 +443,10 @@ so the loop is a **no-op on healthy runs** and only acts when the device itself 
    - Repeat the same selinuxfs `context`/`access` queries (run from our root context where
      allowed; record any `-EACCES` explicitly as unreadable rather than policy corruption).
      Compare pre vs post and log `context_diff_count` / `avc_diff_count`.
-   - Count **new** post-load logcat AVC denials with `tcontext=u:object_r:unlabeled:s0` and a
-     network `tclass` (`packet`, `netif`, `node`, `tcp_socket`, `udp_socket`, `rawip_socket`,
+   - Count **new** post-load logcat AVC denials matching `avc:.*denied` (kernel uses two
+     spaces `avc:  denied` — batch A measured single-space grep misses them) with
+     `tcontext=u:object_r:unlabeled:s0` and a network `tclass` (`packet`, `netif`, `node`,
+     `tcp_socket`, `udp_socket`, `rawip_socket`,
      `socket`). Let AVC lines settle over a bounded window already covered by the post-handoff
      settle (extend default `KSU_POST_LIVE_SETTLE_SEC` modestly only if logcat shows action needs
      settle time — keep total post-`Live` window bounded and synchronous, e.g. 5–8 s max; no
@@ -632,6 +634,74 @@ Step C params were 0 (not run in QEMU). Results:
   report device-verified vs QEMU-verified vs static-only items explicitly. HONOR device gate is
   marked open until Phase 3 reports back. Also clean up the temporary baseline worktree
   `/tmp/gl-base-p1` used for Phase 1 `cmp_disasm` once no longer needed.
+
+### Step 4.1 batch A — implementation record (2026-12-29, uncommitted on base `d01a3e7a`)
+
+- **Placement of post forensics (refined by device gate on diting):**
+  - `handoff_forensic_pre` runs at start of `handoff_run` **before** `handoff_safe_mode` so
+    `adb-state-pre.txt` records original flags. P2 `handoff_hung_task_disarm` runs before it.
+  - `handoff_forensic_post` runs on **all** handoff outcomes, **inside a subshell joined by
+    `wait` inside the existing `ks_settle` window before `restore_enforce`** (never detached),
+    followed by `handoff_post_handoff` (`dump_debug`) after `wait` (no file/chmod overlap).
+    Reason measured on diting: native `handoff_probe_run` runs concurrently with root script
+    and tears down the root script within ~0.2 s after `handoff complete`; an unprivileged
+    (app-uid `untrusted_app`) native post-runner also cannot read `/proc/modules`, `/data/adb`
+    or `pidof system_server` under Enforcing. Overlapping forensics with the existing 3 s
+    settle keeps root script's `HANDOFF-SUMMARY` / `restore_enforce` / exit timing at Phase 1's
+    (~14.7 s from run start on diting) while still writing privileged post files as root.
+  - `policy-health.txt` intentionally deferred to batch B with P4.
+- **P1 `ksu_state` `err` vs `none`:** `none` only when modules path does not exist (`! -e`);
+  path exists but `cat` fails → `err`. `handoff_ksu` refuses blind `late-load` on pre-existing
+  `err` (rc 5); post-wait `KSU_LAST_STATE=err` skips `lmkd` retry and second `late-load`.
+- **Native `read_enforce_enforcing` fix (`handoff_probe.cpp`):** `!fd.valid()` now counts as
+  enforcing **only** for `EACCES`/`EPERM` (previously any `open` failure — e.g. transient
+  `EMFILE`/`ENODEV` — returned true, letting native declare `handoff complete` early while
+  root script was still pre-`restore_enforce`). `handoff_probe_test` distinguishes
+  `ENOENT` (non-SELinux host → not enforcing) from `EACCES`/`EPERM`.
+- **Root script signal diagnostics:** single `TERM HUP INT` trap split into
+  `root_script_on_signal TERM|HUP|INT` logging `signal=<name>` (prologue string only; route
+  instruction counts unchanged).
+- **AVC grep spacing gotcha (important for P4 in batch B):** kernel audit prints
+  `avc:  denied` with **two spaces**; single-space `'avc: denied'` grep counted **0** on
+  diting logcat despite 67 `avc` lines present. All AVC greps must use `'avc:.*denied'` or
+  `'avc:[[:space:]]*denied'`. `handoff_logcat_snapshot` fixed.
+- **P2:** `hung_task_panic` written `0` and `hung_task_timeout_secs` set to `120` only if
+  `<120` or non-numeric/unreadable; before/wrote/after logged. Host test overrides
+  `KSU_HUNG_TASK_*_SYSCTL` to per-test fixture files so `handoff_test.sh` never touches host
+  `/proc/sys`.
+- **P6(a) timer `SAFE_MODE`:** `struct timer_profile.safe_mode` parsed from optional top-level
+  `safe_mode` bool (`profile_fields.c`/`profile_fields.h`); `timer.c` `g_safe_mode` set after
+  both `timer_profile_load` calls and written to sidecar (`SAFE_MODE=%d`) instead of
+  hardcoded `0`. `timer_profile_test.cpp` covers absent→0, true→1, string refused.
+- **P6(b) Magisk `/data/adb` skeleton hygiene:** `handoff_magisk` uses `${KSU_ADB_DIR:-/data/adb}`
+  and tracks pre-existing `/data/adb` and subdirs; on `magiskd`-absent failure calls
+  `handoff_magisk_adb_cleanup` (`rmdir` only on newly created subdirs and `/data/adb` itself
+  when newly created — never recursive delete, never touches non-empty or pre-existing dirs).
+- **Host gates:** `handoff_test.sh` (13 original + cases 14–22 for P1/P2/P6b/forensics stubs
+  incl. `logcat` failure rc logging, `sqlite3` fallback, `NO_INSTR=1`), `native-host-tests`,
+  `lint-tidy` all pass; NDK `ghostlock`/`timer` builds 0 new warnings (same 2 pre-existing
+  `vrko_tag.c` warnings as baseline). `cmp_disasm.py` vs pre-Phase-4 HEAD baseline: no `DIFF`
+  or `SHAPE-DIFF`, instruction counts identical (181/446/495/386/211); only `LAYOUT-SHIFT`
+  rodata address annotations and the 3 missing-in-both control symbols (`RESULT: FAIL` from
+  the known missing-symbol control).
+- **diting gates (build versionCode 1228 on base `d01a3e7a` + working tree):**
+  - Fresh-boot app normal handoff: `meta state=completed`, `HANDOFF-SUMMARY handoff=ok`,
+    `enforcing restore: reason=handoff` with no `interrupted`, post `enforce=1`, P2
+    `hung_task_panic=0` and `timeout=120`. All 9 new `.txt` files present non-empty `0644`,
+    labels `u:object_r:app_data_file:s0`, and `run-as com.sesame.app cat` returned rc=0 with
+    byte-identical non-NUL counts under Enforcing (app uid can read every file; `RunLogStore`
+    JVM `bundleZip`/`zipDir` unit tests pass — top-level `.txt` files go straight into report
+    zip). `sysinfo-post` recorded real `system_server`/`zygote64` PIDs and `ksu_state=live`;
+    `features-post` queried `/data/adb/ksud` (ids 0/1 value 1; ids 2–6 `Unknown feature`
+    rc=1 cleanly logged on ReSukiSU).
+  - `--shell` spot check (CLI `execute.sh --shell` as root with CPU hold `0-7`): `uid=0`
+    `u:r:kernel:s0`, `exit` → `GhostLock exited code=0`, host `adb` returned immediately
+    (`rc=0`). Device restored to Enforcing, CPU hold released afterwards.
+  - Candidate APK + `BUILD.txt` pushed to NAS folder
+    `ghostlock-builds/2026-12-29-honor-postload-batch-a/` (hash-verified copy).
+  - Still open for Phase 4 completion: Step 4.2 (batch B P3 option + P4 loop), P5 Steps A+B
+    option integration (batch B or C), AMG `honor` store entry + Tier-1 product integration
+    bench (best run once 4.2 product code exists so one bench covers P1–P5).
 
 ## 3. Order, inputs, risks
 

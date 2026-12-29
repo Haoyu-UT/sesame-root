@@ -150,6 +150,29 @@ int32_t main(void) {
         std::fputs("object sizes/offsets wrong\n", stderr);
         return 1;
     }
+    if (profile.safe_mode != 0) {
+        std::fputs("absent safe_mode did not default to 0\n", stderr);
+        return 1;
+    }
+    {
+        std::string sm(kDocument);
+        struct timer_profile sm_on;
+        struct timer_profile sm_bad;
+
+        if (!replace_all(&sm, "\"schema_version\": 4,",
+                         "\"schema_version\": 4, \"safe_mode\": true,") ||
+            parse(sm, &sm_on) != 0 || sm_on.safe_mode != 1) {
+            std::fputs("safe_mode true did not parse as 1\n", stderr);
+            return 1;
+        }
+        std::string bad(kDocument);
+        if (!replace_all(&bad, "\"schema_version\": 4,",
+                         "\"schema_version\": 4, \"safe_mode\": \"yes\",") ||
+            parse(bad, &sm_bad) == 0) {
+            std::fputs("non-boolean safe_mode was not refused\n", stderr);
+            return 1;
+        }
+    }
     if (profile.cred.usage_size != 4 || profile.cred.caps_offset != 40 ||
         profile.cred.caps_count != 5 || profile.cred.security_offset != 120 ||
         profile.cred.user_offset != 128 ||

@@ -370,7 +370,14 @@ namespace ghostlock::attack {
              * device is left permissive. Log the signal and run the cleanup the
              * failure branch uses; finish_run may not be defined on a very early
              * signal, so fall back to the core's restore_enforce. */
-            "trap 'echo \"[!] root script interrupted by a signal\" >>\"$LOG\"; if command -v finish_run >/dev/null 2>&1; then finish_run interrupted; else restore_enforce interrupted; fi; exit 1' TERM HUP INT\n"
+            "root_script_on_signal() {\n"
+            "  echo \"[!] root script interrupted by signal=$1\" >>\"$LOG\"\n"
+            "  if command -v finish_run >/dev/null 2>&1; then finish_run interrupted; else restore_enforce interrupted; fi\n"
+            "  exit 1\n"
+            "}\n"
+            "trap 'root_script_on_signal TERM' TERM\n"
+            "trap 'root_script_on_signal HUP' HUP\n"
+            "trap 'root_script_on_signal INT' INT\n"
             "echo \"[*] root script start uid=$(id -u) euid=$(id -u)\" >\"$LOG\"\n"
             "chmod 644 \"$LOG\" 2>/dev/null\n"
             "echo \"[*] seccomp=$(grep Seccomp /proc/self/status 2>/dev/null | tr '\\n' ' ')\" >>\"$LOG\"\n"

@@ -94,6 +94,7 @@ struct timer_profile
         int present;
     } umh;
     int kdp;
+    int safe_mode;
 };
 
 #define TIMER_PROFILE_MAX_BYTES (1u << 20)

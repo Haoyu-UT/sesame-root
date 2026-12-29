@@ -214,6 +214,7 @@ static char g_policy_tmp[512] = "/data/local/tmp/.timer_selinux_policy";
 static char g_work_dir[512] = "/data/local/tmp";
 static char g_sgpatch_dir[512];
 static int g_run_mode;
+static int g_safe_mode;
 static int g_shell_endgame;
 static char g_run_targets[HANDOFF_MAX_TARGETS][HANDOFF_TARGET_MAX];
 static int g_run_target_count;
@@ -3750,8 +3751,9 @@ static void write_handoff_sidecar(const char *script)
         fprintf(out, "LOG='%s'\n", g_kdp_log_path);
     else
         fprintf(out, "LOG='%s'\n", g_handoff_log);
-    fprintf(out, "SAFE_MODE=0\nVRKO_SELINUX_BLOCK='auto'\n"
-                 "MODULE_PATH=''\nMODULE_KO=''\nTARGETS='");
+    fprintf(out, "SAFE_MODE=%d\nVRKO_SELINUX_BLOCK='auto'\n"
+                 "MODULE_PATH=''\nMODULE_KO=''\nTARGETS='",
+            g_safe_mode ? 1 : 0);
     /* App-generated wire entries: no single quote can appear (paths and
      * package names only), so the value needs no escaping here. */
     for (int i = 0; i < count; i++)
@@ -7088,6 +7090,7 @@ static int probe_main(const char *profile_path)
             fprintf(stderr, "[-] %s\n", err);
             return 1;
         }
+        g_safe_mode = profile.safe_mode ? 1 : 0;
         if (strcmp(profile.release, u.release))
         {
             fprintf(stderr, "[-] profile release %s does not match %s\n",
@@ -7761,6 +7764,7 @@ static int timer_main(int argc, char **argv)
             fprintf(stderr, "[-] %s\n", err);
             return 1;
         }
+        g_safe_mode = profile.safe_mode ? 1 : 0;
         if (uname(&u))
         {
             fprintf(stderr, "[-] uname failed: %s\n", strerror(errno));
