@@ -57,7 +57,7 @@ namespace ghostlock::session {
 
     /* Create a per-run anonymous status pipe (O_CLOEXEC both ends, read end
      * O_NONBLOCK). pipe_path_out is /proc/<pid>/fd/<wfd> for the script's
-     * REPORT_PIPE sidecar entry and token_out is a fresh random run token. */
+     * REPORT_PIPE parameter file entry and token_out is a fresh random run token. */
     bool handoff_probe_channel_open(int &rfd_out, int &wfd_out,
                                     std::string &pipe_path_out,
                                     std::string &token_out) noexcept;
