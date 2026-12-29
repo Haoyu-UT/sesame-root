@@ -99,13 +99,19 @@ namespace ghostlock::session::frontend {
         handoff_policy.enforce_poll_interval_ms =
                 session::g_exploit_session.profile.handoff_enforce_poll_interval_ms();
         const HandoffProbeResult handoff_result =
-                handoff_probe_run(handoff_policy, config::runtime_config_snapshot().ksu_log_path);
+                handoff_probe_run(handoff_policy, session.handoff_report_rfd.get(),
+                                  session.handoff_report_token);
         /* Fail closed on the handoff (2026-11-29): a manager is "ready" only
          * when SELinux was actually restored. The 2026-11-28 run looked ready
          * from a pre-fixup "[+] KernelSU already loaded" line while the root
          * script had died inside the policy fixup, leaving the device
          * permissive; a permissive device is not a usable result, so the stage
          * fails and the app turns it into the reboot prompt. */
+        pr_info("handoff probe: token=%d module_live=%d log_loaded=%d summary_ok=%d summary_fail=%d enforce_restored=%d enforce_ok=%d rfd=%d\n",
+                handoff_result.token_seen ? 1 : 0, handoff_result.module_visible ? 1 : 0,
+                handoff_result.ksu_log_loaded ? 1 : 0, handoff_result.handoff_ok ? 1 : 0,
+                handoff_result.handoff_failed ? 1 : 0, handoff_result.enforce_restored ? 1 : 0,
+                handoff_result.enforce_ok ? 1 : 0, session.handoff_report_rfd.get());
         const int32_t kernelsu_ready =
                 (handoff_result.ready() && handoff_result.enforce_ok) ? 1 : 0;
         if (handoff_result.enforce_ok)

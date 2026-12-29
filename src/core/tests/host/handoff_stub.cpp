@@ -8,19 +8,15 @@ namespace ghostlock::session {
     bool kernelsu_module_visible() noexcept { return false; }
 
 
-    bool scan_ksu_log(std::string_view path, bool &loaded, bool &failed) noexcept {
-        (void) path;
-        (void) loaded;
-        (void) failed;
-        return false;
-    }
-
     HandoffProbeResult handoff_probe_run(const HandoffPollPolicy &policy,
-                                         std::string_view ksu_log_path) noexcept {
+                                         int report_read_fd,
+                                         std::string_view expected_token) noexcept {
         (void) policy;
-        (void) ksu_log_path;
+        (void) report_read_fd;
+        (void) expected_token;
         HandoffProbeResult result{};
         result.module_visible = host::script().handoff_ready;
+        result.token_seen = result.module_visible;
         if (host::script().handoff_ready) result.enforce_ok = true;
         return result;
     }

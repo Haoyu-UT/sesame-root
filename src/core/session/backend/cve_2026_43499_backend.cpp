@@ -1847,31 +1847,15 @@ namespace ghostlock::session::backend {
                     pr_warning("umh stage: no binder device errno=%d\n", errno);
                 }
             }
-            bool marker_seen = false;
-            if (triggered) {
-                for (int32_t i = 0; i < 300; i++) {
-                    if (access(marker.c_str(), F_OK) == 0) {
-                        marker_seen = true;
-                        break;
-                    }
-                    if ((i % 50) == 0) {
-                        pr_info("[T+%.0fms] umh stage: waiting for the helper marker\n",
-                                attack::timer_ms());
-                    }
-                    usleep(100000);
-                }
-            }
-
             restore_host();
             (void) restore_list();
             clear_carrier_release();
             stop_threads();
-            if (!marker_seen) {
+            if (!triggered) {
                 master.reset();
-                pr_warning("umh stage: no helper marker; host restored best-effort\n");
+                pr_warning("umh: trigger did not fire; failing without probing\n");
                 return StageResult::Failed;
             }
-            pr_info("umh stage: helper ran as root; marker=%s\n", marker.c_str());
             attack::timer_mark("umh helper ran");
             /* The helper is running the real root script; wait for its handoff
              * summary and enforcing restore exactly as the victim frontend
@@ -1890,8 +1874,17 @@ namespace ghostlock::session::backend {
             handoff_policy.enforce_poll_interval_ms =
                     or_default(profile.handoff_enforce_poll_interval_ms(), 100);
             const HandoffProbeResult handoff_result = handoff_probe_run(
-                    handoff_policy,
-                    config::runtime_config_snapshot().ksu_log_path);
+                    handoff_policy, session.handoff_report_rfd.get(),
+                    session.handoff_report_token);
+            const bool helper_seen = handoff_result.token_seen || handoff_result.ready();
+            if (!helper_seen) {
+                master.reset();
+                pr_warning("umh stage: no helper report over pipe (token/summary absent); "
+                           "not treating any file marker as success\n");
+                return StageResult::Failed;
+            }
+            pr_info("umh stage: helper reported over pipe (token=%d)\n",
+                    handoff_result.token_seen ? 1 : 0);
             const bool kernelsu_ready =
                     handoff_result.ready() && handoff_result.enforce_ok;
             if (handoff_result.enforce_ok) {
@@ -2365,34 +2358,17 @@ namespace ghostlock::session::backend {
                     pr_warning("umh pipe: add_key failed errno=%d\n", errno);
                 }
             }
-            bool marker_seen = false;
-            if (triggered) {
-                for (int32_t i = 0; i < 300; i++) {
-                    if (access(stage_marker.c_str(), F_OK) == 0) {
-                        marker_seen = true;
-                        break;
-                    }
-                    if ((i % 50) == 0) {
-                        pr_info("[T+%.0fms] umh pipe: waiting for the helper "
-                                "marker\n", attack::timer_ms());
-                    }
-                    usleep(100000);
-                }
-            }
             umh_core_restore(&io, &core, text_base);
             if (pipe_rw_restore(&prw) != 0) {
                 pr_error("umh pipe: bufs restore failed; parking\n");
                 for (;;) pause();
             }
             stop_threads();
-            if (!marker_seen) {
+            if (!triggered) {
                 master.reset();
-                pr_warning("umh pipe: no helper marker; host restored "
-                           "best-effort\n");
+                pr_warning("umh: trigger did not fire; failing without probing\n");
                 return StageResult::Failed;
             }
-            pr_info("umh pipe: helper ran as root; marker=%s\n",
-                    stage_marker.c_str());
             attack::timer_mark("umh helper ran");
             HandoffPollPolicy handoff_policy;
             const auto or_default = [](uint32_t value, uint32_t fallback) {
@@ -2407,8 +2383,17 @@ namespace ghostlock::session::backend {
             handoff_policy.enforce_poll_interval_ms =
                     or_default(profile.handoff_enforce_poll_interval_ms(), 100);
             const HandoffProbeResult handoff_result = handoff_probe_run(
-                    handoff_policy,
-                    config::runtime_config_snapshot().ksu_log_path);
+                    handoff_policy, session.handoff_report_rfd.get(),
+                    session.handoff_report_token);
+            const bool helper_seen = handoff_result.token_seen || handoff_result.ready();
+            if (!helper_seen) {
+                master.reset();
+                pr_warning("umh stage: no helper report over pipe (token/summary absent); "
+                           "not treating any file marker as success\n");
+                return StageResult::Failed;
+            }
+            pr_info("umh stage: helper reported over pipe (token=%d)\n",
+                    handoff_result.token_seen ? 1 : 0);
             const bool kernelsu_ready =
                     handoff_result.ready() && handoff_result.enforce_ok;
             if (handoff_result.enforce_ok) {

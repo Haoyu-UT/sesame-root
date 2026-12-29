@@ -1,4 +1,3 @@
-#include <cerrno>
 /* Host fixed-vector test for the KernelSU handoff probes. Locks the legacy
  * marker matching and the poll-policy short circuits; the enforce path is a
  * real syscall and is only checked when the host exposes the file. */
@@ -76,85 +75,86 @@ int32_t main(void) {
     loading_only.module_loading = true;
     assert(!loading_only.module_visible && !loading_only.ready());
 
-    bool loaded = false;
-    bool failed = false;
-    assert(!ghostlock::session::scan_ksu_log("/nonexistent/.ghostlock_ksu.log",
-                                             loaded, failed));
-    assert(!loaded && !failed);
+    /* Issue #96: a stale regular file on disk must NEVER affect readiness.
+     * Only messages arriving over the per-run pipe after our token count. */
+    TempLogDir stale_dir = make_temp_log_dir(
+        "[+] KernelSU module loaded\nHANDOFF-SUMMARY handoff=ok\n"
+        "ENFORCE-RESTORE reason=handoff wrote=1 readback=1\n");
 
-    TempLogDir loaded_dir = make_temp_log_dir(
-        "[*] unrelated\n[+] KernelSU module loaded\n");
-    loaded = false;
-    failed = false;
-    assert(ghostlock::session::scan_ksu_log(loaded_dir.log_path, loaded, failed));
-    assert(loaded && !failed);
+    auto make_policy = [] {
+        ghostlock::session::HandoffPollPolicy p;
+        p.module_poll_attempts = 0;
+        p.enforce_poll_attempts = 3;
+        p.enforce_poll_interval_ms = 0;
+        p.log_poll_attempts = 3;
+        p.log_poll_interval_ms = 0;
+        return p;
+    };
+    const auto policy = make_policy();
 
-    TempLogDir already_dir = make_temp_log_dir("[+] KernelSU already loaded\n");
-    loaded = false;
-    failed = false;
-    assert(ghostlock::session::scan_ksu_log(already_dir.log_path, loaded, failed));
-    assert(loaded && !failed);
-
-    TempLogDir failed_dir = make_temp_log_dir("[!] KernelSU module not loaded\n");
-    loaded = false;
-    failed = false;
-    assert(ghostlock::session::scan_ksu_log(failed_dir.log_path, loaded, failed));
-    assert(!loaded && failed);
-
-    /* Both markers accumulate independently, mirroring the legacy scan. */
-    TempLogDir both_dir = make_temp_log_dir(
-        "[!] KernelSU module not loaded\n[+] KernelSU already loaded\n");
-    loaded = false;
-    failed = false;
-    assert(ghostlock::session::scan_ksu_log(both_dir.log_path, loaded, failed));
-    assert(loaded && failed);
-
-    /* A zero policy performs no poll and no sleep. */
-    ghostlock::session::HandoffPollPolicy idle_policy;
-    idle_policy.module_poll_attempts = 0;
-    idle_policy.enforce_poll_attempts = 0;
-    idle_policy.log_poll_attempts = 0;
-    const ghostlock::session::HandoffProbeResult idle =
-            handoff_probe_run(idle_policy, loaded_dir.log_path);
-    assert(!idle.module_visible && !idle.ksu_log_loaded &&
-           !idle.ksu_log_failed && !idle.enforce_ok && !idle.ready());
-
-    /* The log marker wins without any module visibility, and the default
-   * enforce cadence probes once. */
-    ghostlock::session::HandoffPollPolicy policy;
-    policy.module_poll_attempts = 0;
-    policy.enforce_poll_attempts = 1;
-    policy.enforce_poll_interval_ms = 0;
-    policy.log_poll_attempts = 1;
-    policy.log_poll_interval_ms = 0;
-    const ghostlock::session::HandoffProbeResult probe =
-            handoff_probe_run(policy, loaded_dir.log_path);
-    assert(!probe.module_visible);
-    assert(probe.ksu_log_loaded && !probe.ksu_log_failed);
-    assert(probe.ready());
-    errno = 0;
-    if (access("/sys/fs/selinux/enforce", F_OK) != 0) {
-        const int e = errno;
-        if (e == EACCES || e == EPERM) {
-            /* Permission-denied open means enforcing. */
-            assert(probe.enforce_ok);
-        } else {
-            /* ENOENT (host without selinuxfs) is absence, not enforcing. */
-            assert(!probe.enforce_ok);
-        }
+    /* 1. Empty pipe next to a file full of stale success markers -> not ready. */
+    {
+        int rfd = -1, wfd = -1;
+        std::string path, tok;
+        assert(ghostlock::session::handoff_probe_channel_open(rfd, wfd, path, tok));
+        assert(path.rfind("/proc/", 0) == 0 && tok.size() == 16);
+        const auto r = ghostlock::session::handoff_probe_run(policy, rfd, tok);
+        assert(!r.token_seen && !r.ksu_log_loaded && !r.handoff_ok && !r.ready() &&
+               !r.enforce_ok);
+        close(wfd);
+        close(rfd);
     }
 
-    /* A missing per-run log leaves the log probes false. */
-    const ghostlock::session::HandoffProbeResult missing = handoff_probe_run(
-        policy, "/nonexistent-home/.ghostlock_ksu.log");
-    assert(!missing.ksu_log_loaded && !missing.ksu_log_failed);
-    assert(!missing.ready());
+    /* 2. Wrong token and pre-token markers are ignored. */
+    {
+        int rfd = -1, wfd = -1;
+        std::string path, tok;
+        assert(ghostlock::session::handoff_probe_channel_open(rfd, wfd, path, tok));
+        const std::string wrong =
+            "[+] KernelSU module loaded\nHANDOFF-SUMMARY handoff=ok\n"
+            "ENFORCE-RESTORE reason=handoff wrote=1\n"
+            "HANDOFF-TOKEN=0000000000000000\n"
+            "HANDOFF-TOKEN=" + tok + "\n";
+        assert(write(wfd, wrong.data(), wrong.size()) == (ssize_t)wrong.size());
+        const auto r = ghostlock::session::handoff_probe_run(policy, rfd, tok);
+        assert(r.token_seen && !r.ksu_log_loaded && !r.handoff_ok && !r.ready());
+        close(wfd);
+        close(rfd);
+    }
 
-    remove_temp_log_dir(loaded_dir);
-    remove_temp_log_dir(already_dir);
-    remove_temp_log_dir(failed_dir);
-    remove_temp_log_dir(both_dir);
+    /* 3. Correct token + post-token markers -> ready and enforce_ok. */
+    {
+        int rfd = -1, wfd = -1;
+        std::string path, tok;
+        assert(ghostlock::session::handoff_probe_channel_open(rfd, wfd, path, tok));
+        const std::string good =
+            "HANDOFF-TOKEN=" + tok + "\n"
+            "[+] KernelSU module loaded\n"
+            "HANDOFF-SUMMARY handoff=ok target=ksu idx=1\n"
+            "ENFORCE-RESTORE reason=handoff before=0 wrote=1 readback=1\n";
+        assert(write(wfd, good.data(), good.size()) == (ssize_t)good.size());
+        const auto r = ghostlock::session::handoff_probe_run(policy, rfd, tok);
+        assert(r.token_seen && r.ksu_log_loaded && r.handoff_ok && r.ready());
+        assert(r.enforce_restored && r.enforce_ok);
+        close(wfd);
+        close(rfd);
+    }
 
+    /* 4. Module-not-loaded marker after token fails and never reports ready. */
+    {
+        int rfd = -1, wfd = -1;
+        std::string path, tok;
+        assert(ghostlock::session::handoff_probe_channel_open(rfd, wfd, path, tok));
+        const std::string bad =
+            "HANDOFF-TOKEN=" + tok + "\n[!] KernelSU module not loaded\n";
+        assert(write(wfd, bad.data(), bad.size()) == (ssize_t)bad.size());
+        const auto r = ghostlock::session::handoff_probe_run(policy, rfd, tok);
+        assert(r.token_seen && r.ksu_log_failed && !r.ksu_log_loaded);
+        close(wfd);
+        close(rfd);
+    }
+
+    remove_temp_log_dir(stale_dir);
     puts("handoff_probe_test: ok");
     return 0;
 }
