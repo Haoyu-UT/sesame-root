@@ -91,6 +91,9 @@ private val RefLabels: Map<String, Int> = mapOf(
 )
 
 internal fun fieldLabelRes(path: String): Int? {
+    if (path == "timer.umh.host" || path.startsWith("timer.umh.host.")) {
+        return R.string.field_umh_host
+    }
     if (path.startsWith("ghostlock.execution.")) {
         return ExecutionLabels[path.removePrefix("ghostlock.")]
     }

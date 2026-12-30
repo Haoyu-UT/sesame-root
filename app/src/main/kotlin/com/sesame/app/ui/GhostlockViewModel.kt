@@ -627,16 +627,31 @@ class GhostlockViewModel(
                      * both; the field lines keep the raw key for editing. */
                     val fieldErrors = mutableListOf<String>()
                     val documentErrors = mutableListOf<String>()
+                    /* A bad UMH host on a KDP timer profile also trips the
+                     * secondary "no runnable engine" (ghostlock) and generic
+                     * KDP-ladder (kernel.dirtyfrag) errors; show only the
+                     * targeted UMH-host action for that cause. */
+                    val hasUmHostRejection = result.errors.any {
+                        it.startsWith("timer.umh.host")
+                    }
                     for (error in result.errors) {
                         val split = error.indexOf(": ")
                         val path = if (split > 0) error.substring(0, split) else ""
+                        if (hasUmHostRejection &&
+                            (path == "kernel.dirtyfrag" || path == "ghostlock")) {
+                            continue
+                        }
                         val labelRes = if (split > 0) fieldLabelRes(path) else null
                         if (labelRes != null) {
                             val rawReason = error.substring(split + 2)
-                            val reason = if (rawReason == "invalid") {
-                                application.getString(R.string.profile_field_invalid)
-                            } else {
-                                externalReasonText(rawReason, application)
+                            val reason = when {
+                                path.startsWith("timer.umh.host") -> application.getString(
+                                    R.string.external_reason_umh_host,
+                                )
+                                rawReason == "invalid" -> application.getString(
+                                    R.string.profile_field_invalid,
+                                )
+                                else -> externalReasonText(rawReason, application)
                             }
                             fieldErrors += "${application.getString(labelRes)} ($path)：$reason"
                         } else {
@@ -1721,6 +1736,15 @@ class GhostlockViewModel(
         val snapshot = kernelSnapshot ?: return
         val config = resolvedProfile
         if (config == null || !config.hasProfile || config.invalidPaths.isNotEmpty()) {
+            if (config != null && config.hasProfile &&
+                config.invalidPaths.any { it.startsWith("timer.umh.host") }
+            ) {
+                showNotice(
+                    R.string.preflight_umh_host_title,
+                    R.string.preflight_umh_host_message,
+                )
+                return
+            }
             if (config != null && config.hasProfile &&
                 "kernel.symbols.kptr_restrict" in config.invalidPaths
             ) {

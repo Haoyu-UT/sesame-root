@@ -226,4 +226,9 @@ int umh_core_restore(const struct umh_core_io *io,
     return 0;
 }
 
+int umh_core_trigger_key_gc(void)
+{
+    return 0;
+}
+
 } // extern "C"

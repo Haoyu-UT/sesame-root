@@ -509,9 +509,7 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
             hosts = get(umh, "host");
             if (!is_null(hosts))
             {
-                static const char *const names[] = {"binder", "key_gc"};
-                const struct gl_json_value *picked = NULL;
-                int picked_kind = 0;
+                const struct gl_json_value *picked;
 
                 if (hosts->type != GL_JSON_OBJECT)
                 {
@@ -519,25 +517,33 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
                          "profile: timer.umh.host is not an object");
                     goto done;
                 }
-                for (size_t k = 0; k < 2 && !picked; k++)
+                /* Policy-approved host is key_gc ONLY. Sibling keys (legacy
+                 * binder/netstamp/bio_dirty in older profiles) are ignored,
+                 * never selected as a fallback. */
+                picked = get(hosts, "key_gc");
+                if (!is_null(picked) && picked->type == GL_JSON_OBJECT)
                 {
-                    const struct gl_json_value *h = get(hosts, names[k]);
+                    int restorable = 0;
+                    const struct gl_json_value *rnode;
 
-                    if (!is_null(h) && h->type == GL_JSON_OBJECT)
+                    if (opt_u64(picked, "symbol", "timer.umh.host", &v,
+                                &present, err, errlen) != 0)
+                        goto done;
+                    rnode = get(picked, "restorable");
+                    if (!is_null(rnode) &&
+                        gl_json_bool(rnode, &restorable) != 0)
                     {
-                        if (opt_u64(h, "symbol", "timer.umh.host", &v,
-                                    &present, err, errlen) != 0)
-                            goto done;
-                        if (present && v)
-                        {
-                            picked = h;
-                            picked_kind = (k == 0) ? 1 : 2;
-                            out->umh.host_symbol = v;
-                        }
+                        fail(err, errlen,
+                             "profile: timer.umh.host.restorable is not a "
+                             "boolean");
+                        goto done;
                     }
-                }
-                if (picked)
-                {
+                    if (present && v && restorable)
+                    {
+                        out->umh.host_symbol = v;
+                        out->umh.host_kind = 2;
+                        out->umh.host_restorable = 1;
+                    }
                     const struct gl_json_value *orig;
                     static const char *const fkeys[] = {
                         "func", "complete", "path", "argv",
@@ -581,7 +587,6 @@ int timer_profile_parse(const char *text, size_t len, struct timer_profile *out,
                             }
                         }
                     }
-                    out->umh.host_kind = picked_kind;
                 }
             }
             if (out->umh.host_kind && out->umh.sub_complete &&

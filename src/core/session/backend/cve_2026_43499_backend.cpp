@@ -1921,25 +1921,11 @@ namespace ghostlock::session::backend {
                 return StageResult::Failed;
             }
 
-            bool triggered = false;
-            {
-                /* Run add_key/keyctl in a forked child so an app-seccomp
-                 * SIGSYS kills only that child, never the exploit process. */
-                const pid_t tp = fork();
-                if (tp == 0) {
-                    const long key = syscall(SYS_add_key, "user", "ghostlock",
-                                             "x", 1, -2);
-                    if (key < 0) _exit(2);
-                    (void) syscall(SYS_keyctl, 3 /* KEYCTL_REVOKE */, key, 0, 0, 0);
-                    _exit(0);
-                }
-                if (tp > 0) {
-                    int st = 0;
-                    (void) waitpid(tp, &st, 0);
-                    pr_info("umh stage: key_gc trigger child status=0x%x\n", st);
-                    triggered = WIFEXITED(st) && WEXITSTATUS(st) == 0;
-                }
-            }
+            /* KEYCTL_UNLINK queues key_gc_work immediately (KEYCTL_REVOKE only
+             * arms the key_gc_timer). In-process: never from a child whose
+             * keyring teardown can re-queue key_gc_work mid-run. */
+            const bool triggered = umh_core_trigger_key_gc() != 0;
+            pr_info("umh stage: key_gc trigger ok=%d\n", triggered ? 1 : 0);
             /* Kernel-touch barrier: umh_complete's xchg(&complete, NULL) is the
              * last store to sub_info before the kernel thread returns into
              * userspace. Watching it become 0 via carrier_read (independent of
@@ -2460,20 +2446,11 @@ namespace ghostlock::session::backend {
                 if (qrc == -2) return std::nullopt; /* host untouched; try misc carrier */
                 return StageResult::Failed;
             }
-            bool triggered = false;
-            {
-                /* add_key + KEYCTL_REVOKE queues key_gc_work. */
-                const long key = syscall(SYS_add_key, "user", "ghostlock",
-                                         "x", 1, -2 /* KEY_SPEC_PROCESS_KEYRING */);
-                if (key >= 0) {
-                    pr_info("umh pipe: key_gc trigger key=%ld\n", key);
-                    (void) syscall(SYS_keyctl, 3 /* KEYCTL_REVOKE */, key, 0, 0,
-                                   0);
-                    triggered = true;
-                } else {
-                    pr_warning("umh pipe: add_key failed errno=%d\n", errno);
-                }
-            }
+            /* KEYCTL_UNLINK drops the key's last ref so key_put queues
+             * key_gc_work immediately (REVOKE only arms key_gc_timer). */
+            const bool triggered = umh_core_trigger_key_gc() != 0;
+            if (!triggered)
+                pr_warning("umh pipe: key_gc trigger failed\n");
             const int core_rc = umh_core_restore(&io, &core, text_base);
             if (pipe_rw_restore(&prw) != 0) {
                 pr_error("umh pipe: bufs restore failed; parking\n");

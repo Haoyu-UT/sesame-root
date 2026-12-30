@@ -395,6 +395,10 @@
     <string name="preflight_tracefs_title">允许访问 tracefs</string>
     <string name="preflight_kptr_title">重新生成配置</string>
     <string name="preflight_kptr_missing">缺少字段：kernel.symbols.kptr_restrict。请重新导入本机 boot 镜像生成配置，然后再次运行。</string>
+    <string name="field_umh_host">UMH 主机</string>
+    <string name="external_reason_umh_host">没有可用的 UMH 主机设置。请重新导入本机 boot 镜像生成配置，然后再次运行。</string>
+    <string name="preflight_umh_host_title">重新生成配置</string>
+    <string name="preflight_umh_host_message">缺少可用的 UMH 主机：timer.umh.host.key_gc。请重新导入本机 boot 镜像生成配置，然后再次运行。</string>
     <string name="preflight_no_manager_title">安装 root 管理器</string>
     <string name="preflight_no_manager_message">请安装受支持的 root 管理器，然后再次运行。</string>
     <string name="preflight_anchor_message">请重启设备后再次运行。</string>

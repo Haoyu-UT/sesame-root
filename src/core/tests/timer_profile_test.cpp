@@ -343,7 +343,9 @@ int32_t main(void) {
             "\"slide\": null, \"carrier\": null, \"delivery\": null,"
             "\"host\": { \"binder\": { \"symbol\": 36908480, \"restorable\": false,"
             "\"original\": { \"func\": 13970200, \"envp\": 0, \"wait\": 0, \"init\": 0 } },"
-            "\"key_gc\": null, \"netstamp\": null, \"bio_dirty\": null } }");
+            "\"key_gc\": { \"symbol\": 37680760, \"restorable\": true,"
+            "\"original\": { \"func\": 7083244, \"complete\": 24038833, \"path\": 0,"
+            "\"argv\": 0, \"envp\": 0, \"wait\": 0, \"init\": 0, \"cleanup\": 0 } } } }");
         struct timer_profile kp;
         {
             char kerr[256] = {};
@@ -354,13 +356,42 @@ int32_t main(void) {
                 return 1;
             }
         }
-        if (!kp.kdp || !kp.has_pipe || !kp.umh.present || kp.umh.host_kind != 1 ||
-            kp.umh.host_symbol != 36908480ULL || kp.scratch_image != 0x24ee000ULL ||
+        if (!kp.kdp || !kp.has_pipe || !kp.umh.present || kp.umh.host_kind != 2 ||
+            !kp.umh.host_restorable || kp.umh.host_symbol != 37680760ULL ||
+            kp.scratch_image != 0x24ee000ULL ||
             kp.phys_load != 0x40000000ULL ||
             kp.pipe.anon_pipe_buf_ops != 0x1168c10ULL ||
             kp.pipe.bufs != 168 || !kp.umh.host_has[0] ||
-            kp.umh.host_original[0] != 13970200ULL) {
+            kp.umh.host_original[0] != 7083244ULL) {
             std::fputs("KDP-safe facts wrong\n", stderr);
+            return 1;
+        }
+        /* Legacy binder-only profile: key_gc is never replaced by binder, so
+         * the KDP document fails at parse time (before any exploit work). */
+        std::string binder_only(kdp);
+        replace_all(&binder_only,
+            "\"key_gc\": { \"symbol\": 37680760, \"restorable\": true,"
+            "\"original\": { \"func\": 7083244, \"complete\": 24038833, \"path\": 0,"
+            "\"argv\": 0, \"envp\": 0, \"wait\": 0, \"init\": 0, \"cleanup\": 0 } }",
+            "\"key_gc\": null");
+        char berr[256] = {};
+        struct timer_profile kp_bo;
+        if (timer_profile_parse(binder_only.data(), binder_only.size(), &kp_bo,
+                                berr, sizeof(berr)) == 0 ||
+            kp_bo.umh.present || kp_bo.umh.host_kind == 1) {
+            std::fputs("binder-only KDP profile must be refused at parse time\n",
+                       stderr);
+            return 1;
+        }
+        /* Non-restorable key_gc: also refused at parse time. */
+        std::string non_rest(kdp);
+        replace_all(&non_rest, "\"symbol\": 37680760, \"restorable\": true",
+                    "\"symbol\": 37680760, \"restorable\": false");
+        struct timer_profile kp_nr;
+        if (timer_profile_parse(non_rest.data(), non_rest.size(), &kp_nr,
+                                berr, sizeof(berr)) == 0 || kp_nr.umh.present) {
+            std::fputs("non-restorable key_gc must be refused at parse time\n",
+                       stderr);
             return 1;
         }
         std::string no_pipe(kdp);

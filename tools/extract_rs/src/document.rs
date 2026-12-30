@@ -231,7 +231,9 @@ pub fn build(input: &DocumentInput<'_>) -> Node {
 /// the static work-item hosts the KDP-safe stage hijacks. Offsets are image
 /// offsets in the image's own pointer form; the native adds the slide.
 /// Written into `ghostlock.umh` and, for the timer's KDP endgame, into
-/// `timer.umh` — one derivation, one copy per engine block.
+/// `timer.umh` — one derivation, one copy per engine block. Only policy-
+/// approved hosts are emitted: `key_gc` alone (binder and the other candidates
+/// stay un-emitted rather than inviting a fallback host the backend rejects).
 pub fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
     fn number(value: u64) -> Node {
         Node::Int(value as i64)
@@ -251,6 +253,9 @@ pub fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
         .collect();
     let mut hosts = Vec::new();
     for host in &umh.hosts {
+        if host.name != "key_gc" {
+            continue;
+        }
         let mut fields = vec![
             ("symbol".to_string(), number(host.symbol)),
             ("restorable".to_string(), Node::Bool(host.restorable)),

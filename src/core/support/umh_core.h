@@ -92,6 +92,16 @@ int umh_core_queue(const struct umh_core_io *io, struct umh_core_facts *f,
 int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,
                      uint64_t text_base);
 
+/* The one key_gc host trigger. KEYCTL_UNLINK drops the key's last reference so
+ * key_put() queues key_gc_work immediately; KEYCTL_REVOKE only arms the
+ * key_gc_timer for key_gc_delay (default 300 s) and does not run the work in
+ * the exploit's window. Runs IN-PROCESS, never in a short-lived child: a child
+ * exiting right after add_key tears down its process keyring, which can queue
+ * key_gc_work a second time while the first exec_work thread is still running
+ * (two exec_async threads on one static sub_info -> second kfree()s the static
+ * work item). Returns 1 when add_key and KEYCTL_UNLINK both succeeded. */
+int umh_core_trigger_key_gc(void);
+
 #ifdef __cplusplus
 }
 #endif

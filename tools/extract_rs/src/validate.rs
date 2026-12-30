@@ -1599,11 +1599,11 @@ pub fn timer_kdp_supported(document: &Node) -> bool {
     let Some(hosts) = object_member(umh, "host") else {
         return false;
     };
-    ["binder", "key_gc"].iter().any(|name| {
-        object_member(hosts, name)
-            .and_then(|host| unsigned(member(host, "symbol")))
-            .is_some_and(|value| value != 0)
-    })
+    let Some(key_gc) = object_member(hosts, "key_gc") else {
+        return false;
+    };
+    unsigned(member(key_gc, "symbol")).is_some_and(|value| value != 0)
+        && member(key_gc, "restorable") == Some(&Node::Bool(true))
 }
 
 /// Mirror the app's `Timer98260.fakeSupported`: the KDP-safe timer fake group
@@ -1908,6 +1908,26 @@ fn validate_core(document: &Node, require_stride: bool, vivo: bool) -> Vec<Valid
         ));
     }
     if kdp {
+        /* A timer block that explicitly claims KDP UMH facts must name a
+         * restorable key_gc host: flag the exact field so the UI can show a
+         * targeted regeneration prompt rather than a generic KDP failure. */
+        if let Some(timer_obj) = object_member(document, "timer") {
+            if let Some(timer_umh) = object_member(timer_obj, "umh") {
+                let key_gc = object_member(timer_umh, "host")
+                    .and_then(|hosts| object_member(hosts, "key_gc"));
+                let ok = key_gc
+                    .and_then(|kg| unsigned(member(kg, "symbol")))
+                    .is_some_and(|value| value != 0)
+                    && key_gc.and_then(|kg| member(kg, "restorable"))
+                        == Some(&Node::Bool(true));
+                if !ok {
+                    errors.push(ValidationError::new(
+                        "timer.umh.host.key_gc",
+                        "requires a restorable key_gc UMH host",
+                    ));
+                }
+            }
+        }
         let verdict = kernel
             .and_then(|kernel| member(kernel, "dirtyfrag"))
             .and_then(|verdict| match verdict {
@@ -2466,11 +2486,27 @@ mod tests {
             (
                 "host".to_string(),
                 Node::Obj(vec![(
-                    "binder".to_string(),
-                    Node::Obj(vec![("symbol".to_string(), Node::Int(1))]),
+                    "key_gc".to_string(),
+                    Node::Obj(vec![
+                        ("symbol".to_string(), Node::Int(1)),
+                        ("restorable".to_string(), Node::Bool(true)),
+                    ]),
                 )]),
             ),
         ])
+    }
+
+    fn kdp_umh_with_host(hosts: Node) -> Node {
+        let mut umh = kdp_umh_node();
+        if let Node::Obj(entries) = &mut umh {
+            for (key, value) in entries.iter_mut() {
+                if key == "host" {
+                    *value = hosts;
+                    break;
+                }
+            }
+        }
+        umh
     }
 
     /// A timer block with the KDP-safe endgame facts appended: its own `umh`
@@ -2597,6 +2633,46 @@ mod tests {
         );
         assert!(timer_kdp_supported(&valid));
         assert!(timer_fake_supported(&valid));
+        /* Host policy: only a restorable key_gc qualifies. A binder-only host
+         * map (legacy or malformed) or an un-restorable key_gc is refused. */
+        for bad_umh in [
+            kdp_umh_with_host(Node::Obj(vec![(
+                "binder".to_string(),
+                Node::Obj(vec![
+                    ("symbol".to_string(), Node::Int(1)),
+                    ("restorable".to_string(), Node::Bool(true)),
+                ]),
+            )])),
+            kdp_umh_with_host(Node::Obj(vec![(
+                "key_gc".to_string(),
+                Node::Obj(vec![
+                    ("symbol".to_string(), Node::Int(1)),
+                    ("restorable".to_string(), Node::Bool(false)),
+                ]),
+            )])),
+        ] {
+            assert!(!timer_kdp_supported(&kdp_timer_fixture(
+                kdp_timer_block(Some(bad_umh), Some(0x24ee000)),
+                None,
+            )));
+        }
+        /* A legacy host map carrying both binder and key_gc is still valid;
+         * the native driver ignores binder. */
+        let mut both_umh = kdp_umh_node();
+        if let Node::Obj(entries) = &mut both_umh {
+            if let Some((_, Node::Obj(hosts))) =
+                entries.iter_mut().find(|(key, _)| key == "host")
+            {
+                hosts.push((
+                    "binder".to_string(),
+                    Node::Obj(vec![("symbol".to_string(), Node::Int(2))]),
+                ));
+            }
+        }
+        assert!(timer_kdp_supported(&kdp_timer_fixture(
+            kdp_timer_block(Some(both_umh), Some(0x24ee000)),
+            None,
+        )));
         assert_eq!(pipeline_order(&valid), vec!["timer".to_string()]);
         let errors = errors_for(&valid, true, "mtk", Some("aristotle"));
         assert!(errors.is_empty(), "{errors:?}");

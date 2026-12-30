@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <stddef.h>
+#include <sys/syscall.h>
 
 static int cw(const struct umh_core_io *io, uint64_t addr, uint64_t value)
 {
@@ -149,4 +150,16 @@ int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,
     if (ok)
         f->host.queued = 0;
     return ok ? 0 : -1;
+}
+
+int umh_core_trigger_key_gc(void)
+{
+    long key = syscall(SYS_add_key, "user", "ghostlock", "x", 1,
+                       -2 /* KEY_SPEC_PROCESS_KEYRING */);
+    long rc;
+
+    if (key < 0) return 0;
+    rc = syscall(SYS_keyctl, 9 /* KEYCTL_UNLINK */, key,
+                 -2 /* KEY_SPEC_PROCESS_KEYRING */, 0, 0);
+    return rc == 0;
 }

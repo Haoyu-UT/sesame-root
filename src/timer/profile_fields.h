@@ -88,7 +88,8 @@ struct timer_profile
             sub_init, sub_cleanup;
         unsigned comp_task_list;
         unsigned long long host_symbol;
-        int host_kind; /* 1 binder, 2 key_gc */
+        int host_kind; /* 2 key_gc (only policy-approved host); 0 = none */
+        int host_restorable;
         unsigned char host_has[8];
         unsigned long long host_original[8];
         int present;
