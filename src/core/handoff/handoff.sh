@@ -66,6 +66,16 @@ handoff_log() {
   return 0
 }
 
+# Single-line value read via builtins only (no external `cat`, which may be
+# denied exec once KSU flips enforcing before Live). Prints `unreadable` on
+# missing/unreadable/empty input so numeric callers fail closed as before.
+handoff_read_node() {
+  hrn_v=""
+  IFS= read -r hrn_v 2>/dev/null < "$1" || true
+  printf '%s\n' "${hrn_v:-unreadable}"
+  return 0
+}
+
 # Composable phase hook lists (plain space-separated function identifiers, no
 # eval). Route hooks handoff_pre_attempt / handoff_before_restore /
 # handoff_post_handoff are separate single slots and never registered here.
@@ -1001,9 +1011,24 @@ handoff_run() {
   hr_kind=''
   hr_idx=0
   hr_attempted=0
-  # A here-document, not eval: an expanded `|` is data to read, never syntax
-  # (mksh reparses an eval string; the wire entries contain separators).
-  while IFS= read -r hr_entry; do
+  # Pure parameter-expansion line loop (never eval: an expanded `|` stays data,
+  # not syntax). Unlike a here-document loop it creates no `.tmp` file and no
+  # extra fd for children to inherit, and unlike a pipeline it keeps
+  # hr_target/hr_attempted updates in this shell.
+  hr_rest="${TARGETS:-}"
+  hr_nl='
+'
+  while [ -n "$hr_rest" ]; do
+    case "$hr_rest" in
+      *"$hr_nl"*)
+        hr_entry=${hr_rest%%"$hr_nl"*}
+        hr_rest=${hr_rest#*"$hr_nl"}
+        ;;
+      *)
+        hr_entry="$hr_rest"
+        hr_rest=''
+        ;;
+    esac
     [ -n "$hr_entry" ] || continue
     handoff_parse "$hr_entry"
     hr_attempted=$((hr_attempted+1))
@@ -1035,9 +1060,7 @@ handoff_run() {
       handoff_say "handoff-target=$hp_kind idx=$hr_idx package=$hp_pkg"
       break
     fi
-  done <<HANDOFF_TARGETS
-${TARGETS}
-HANDOFF_TARGETS
+  done
   handoff_before_restore
   # On a KSU handoff the module is already Live, so kernelsu_init() (including
   # its own setenforce(true) and escape_to_root_for_init) has finished; only

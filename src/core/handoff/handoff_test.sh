@@ -1302,6 +1302,52 @@ HARNESS_RESTORE_RC=0
 [ "$RC" -eq 1 ] || fail "b1_restore_fail expected script rc=1 when restore_enforce fails, got $RC"
 check_contains "$HARNESS_RESTORE_LOG" "restore_enforce handoff"
 
+# A3a. Candidate loop is pure parameter expansion: no here-doc temp file (TMPDIR
+#      and non-writable cwd stay empty), blank lines skipped, counts exact.
+mkdir -p "$WORK/a3-tmp" "$WORK/a3-cwd-ro"
+chmod 555 "$WORK/a3-cwd-ro"
+a3_out=$(sh -c '
+    cd "$2" || exit 99
+    TMPDIR="$3"; export TMPDIR
+    LOG="$4"
+    . "$1"
+    restore_enforce() { :; }
+    TARGETS="ksu|p|/nonexistent-ksud-1|kmi
+
+ksu|p|/nonexistent-ksud-2|kmi
+
+ksu|p|/nonexistent-ksud-3|kmi"
+    export TARGETS
+    handoff_run
+    printf "run-rc=%d\n" "$?"
+' sh "$CORE" "$WORK/a3-cwd-ro" "$WORK/a3-tmp" "$WORK/a3.log" 2>&1)
+chmod 755 "$WORK/a3-cwd-ro"
+printf '%s\n' "$a3_out" | grep -q "HANDOFF-SUMMARY handoff=manager-not-ready targets=3" ||
+    fail "A3 candidate loop expected targets=3 summary: $a3_out"
+[ -z "$(ls -A "$WORK/a3-tmp")" ] || fail "A3 candidate loop wrote temp files into TMPDIR: $(ls -A "$WORK/a3-tmp")"
+[ -z "$(ls -A "$WORK/a3-cwd-ro")" ] || fail "A3 candidate loop wrote temp files into cwd"
+
+# A3b. HONOR count_probe_diff matches pipe rows identically without here-docs.
+printf 'ctx|a|rc=0|u:r:x\nctx|b|rc=0|u:r:y\nctx|c|rc=0|u:r:z\n' >"$WORK/a3-pre.txt"
+printf 'ctx|a|rc=0|u:r:x\nctx|b|rc=0|u:r:CHANGED\n' >"$WORK/a3-post.txt"
+a3_cnt=$(sh -c '. "$1"; PATH=/nonexistent; handoff_count_probe_diff "$2" "$3" ctx' sh "$FULL" "$WORK/a3-pre.txt" "$WORK/a3-post.txt" 2>&1)
+[ "$a3_cnt" = "3 2 0" ] || fail "handoff_count_probe_diff expected '3 2 0', got '$a3_cnt'"
+
+# A4. HONOR hung-task disarm and health node reads work with no external cat on PATH.
+printf '1\n' >"$WORK/a4-panic"
+printf '45\n' >"$WORK/a4-timeout"
+a4_out=$(sh -c '
+    . "$1"
+    LOG="$2"
+    KSU_HUNG_TASK_PANIC_SYSCTL="$3"
+    KSU_HUNG_TASK_TIMEOUT_SYSCTL="$4"
+    PATH=/nonexistent
+    export PATH
+    handoff_hung_task_disarm
+    echo "p=$(handoff_read_node "$3") t=$(handoff_read_node "$4") missing=$(handoff_read_node "$5")"
+' sh "$FULL" "$WORK/a4.log" "$WORK/a4-panic" "$WORK/a4-timeout" "$WORK/a4-missing")
+[ "$a4_out" = "p=0 t=120 missing=unreadable" ] || fail "A4 hung-task builtin-only disarm expected 'p=0 t=120 missing=unreadable', got '$a4_out'"
+
 if [ "$FAILED" -eq 0 ]; then
     echo "handoff_test: all cases passed"
     exit 0

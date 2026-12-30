@@ -59,8 +59,8 @@ honor_vendor_gate_init() {
 handoff_hung_task_disarm() {
   ht_p="${KSU_HUNG_TASK_PANIC_SYSCTL:-/proc/sys/kernel/hung_task_panic}"
   ht_t="${KSU_HUNG_TASK_TIMEOUT_SYSCTL:-/proc/sys/kernel/hung_task_timeout_secs}"
-  ht_p_before=$(cat "$ht_p" 2>/dev/null || echo unreadable)
-  ht_t_before=$(cat "$ht_t" 2>/dev/null || echo unreadable)
+  ht_p_before=$(handoff_read_node "$ht_p")
+  ht_t_before=$(handoff_read_node "$ht_t")
   ht_p_w=0
   ht_t_w=0
   if [ ! -e "$ht_p" ]; then
@@ -69,7 +69,7 @@ handoff_hung_task_disarm() {
     handoff_log "[*] p2-hung-task decision=skip reason=already-disarmed node=hung_task_panic value=0 wrote=0"
   else
     echo 0 >"$ht_p" 2>/dev/null
-    if [ "$(cat "$ht_p" 2>/dev/null)" = "0" ]; then
+    if [ "$(handoff_read_node "$ht_p")" = "0" ]; then
       ht_p_w=1
       handoff_log "[*] p2-hung-task decision=apply reason=applied node=hung_task_panic value=0 wrote=1"
     else
@@ -86,15 +86,15 @@ handoff_hung_task_disarm() {
     handoff_log "[*] p2-hung-task decision=skip reason=timeout-ok node=hung_task_timeout_secs value=$ht_t_before"
   else
     echo 120 >"$ht_t" 2>/dev/null
-    if [ "$(cat "$ht_t" 2>/dev/null)" = "120" ]; then
+    if [ "$(handoff_read_node "$ht_t")" = "120" ]; then
       ht_t_w=1
       handoff_log "[*] p2-hung-task decision=apply reason=applied node=hung_task_timeout_secs value=120 wrote=1"
     else
       handoff_log "[*] p2-hung-task decision=skip reason=sysctl-ro node=hung_task_timeout_secs wrote=0"
     fi
   fi
-  ht_p_after=$(cat "$ht_p" 2>/dev/null || echo unreadable)
-  ht_t_after=$(cat "$ht_t" 2>/dev/null || echo unreadable)
+  ht_p_after=$(handoff_read_node "$ht_p")
+  ht_t_after=$(handoff_read_node "$ht_t")
   handoff_log "[*] hung-task disarm: hung_task_panic before=$ht_p_before wrote=$ht_p_w after=$ht_p_after timeout_secs before=$ht_t_before wrote=$ht_t_w after=$ht_t_after"
   return 0
 }
@@ -217,7 +217,7 @@ honor_hshield_load() {
     hs_f="$DEBUG_DIR/hshield.txt"
     {
       echo "HSHIELD $hs_action"
-      echo "release=$(uname -r) enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null || echo unreadable)"
+      echo "release=$(uname -r) enforce=$(handoff_read_node /sys/fs/selinux/enforce)"
       timeout 2 dmesg 2>/dev/null | command grep 'HSHIELD' | tail -n 20
     } >"$hs_f" 2>/dev/null || true
     chmod 644 "$hs_f" 2>/dev/null || true
@@ -256,21 +256,36 @@ handoff_run_sel_probe() {
 # IFS='|' read -r instead). Semantics identical to batch B awk: pre rows with
 # rc=0 compared against first matching post key; missing key or changed full
 # line -> diff; post field 3 != rc=0 -> unreadable, never context diff.
+# Split $1 on '|' into hb_f1..hb_f4 with pure builtins and NO here-doc temp
+# files (one pair of here-docs per row used to create thousands of .tmp files
+# and churn in /tmp, plus child fd inheritance). Function-local positional
+# params mean the caller's positional parameters are untouched; IFS is
+# restored and globbing re-enabled before returning.
+handoff_split_bar4() {
+  hsb_ifs="$IFS"
+  set -f
+  IFS='|'
+  # shellcheck disable=SC2086
+  set -- $1
+  IFS="$hsb_ifs"
+  set +f
+  hb_f1="${1:-}"; hb_f2="${2:-}"; hb_f3="${3:-}"; hb_f4="${4:-}"
+  return 0
+}
+
 handoff_count_probe_diff() {
   pf="$1"; tf="$2"; kind="$3"
   tot=0; pdiff=0; punread=0
   while IFS= read -r pline; do
-    IFS='|' read -r a1 a2 a3 a4 _arest <<EOF_SPLIT_A
-$pline
-EOF_SPLIT_A
+    handoff_split_bar4 "$pline"
+    a1="$hb_f1"; a2="$hb_f2"; a3="$hb_f3"; a4="$hb_f4"
     [ "$a1" = "$kind" ] || continue
     [ "$a3" = "rc=0" ] || continue
     tot=$((tot + 1))
     found=0; prc=""
     while IFS= read -r tline; do
-      IFS='|' read -r b1 b2 b3 b4 _brest <<EOF_SPLIT_B
-$tline
-EOF_SPLIT_B
+      handoff_split_bar4 "$tline"
+      b1="$hb_f1"; b2="$hb_f2"; b3="$hb_f3"; b4="$hb_f4"
       [ "$b1" = "$a1" ] || continue
       [ "$b2" = "$a2" ] || continue
       if [ "$kind" != "ctx" ]; then
@@ -352,7 +367,7 @@ handoff_policy_health_pre() {
       echo "== policy-health baseline (pre-load) =="
       echo "baseline=$([ "$PH_BASELINE_OK" = 1 ] && echo valid || echo invalid) baseline_reason=$PH_BASELINE_REASON"
       echo "context_rc0_lines=${PH_PRE_CTX_N:-0} unlabeled_avcs_pre=$PH_PRE_UNLAB probe_runner_rc=$ph_pre_probe_rc"
-      echo "enforce_at_pre=$(cat /sys/fs/selinux/enforce 2>/dev/null || echo unreadable)"
+      echo "enforce_at_pre=$(handoff_read_node /sys/fs/selinux/enforce)"
       echo "== pre probe lines =="
       cat "$PH_PRE_CTX"
     } >>"$ph_f" 2>&1
@@ -455,7 +470,7 @@ handoff_policy_health_post() {
         {
           echo "action=none sepolicy_apply_count=0"
           echo "policy-health=$ph_status reason=$ph_reason"
-          echo "enforce_end=$(cat /sys/fs/selinux/enforce 2>/dev/null || echo unreadable)"
+          echo "enforce_end=$(handoff_read_node /sys/fs/selinux/enforce)"
         } >>"$ph_f" 2>&1
         chmod 644 "$ph_f" 2>/dev/null
       fi
@@ -538,7 +553,7 @@ handoff_policy_health_post() {
     {
       echo "unlabeled_avcs_before=$ph_post_unlab unlabeled_avcs_after=$ph_after_unlab"
       echo "context_diff_after=$ph_cdiff_after policy-health=$ph_status reason=$ph_reason"
-      echo "enforce_end=$(cat /sys/fs/selinux/enforce 2>/dev/null || echo unreadable)"
+      echo "enforce_end=$(handoff_read_node /sys/fs/selinux/enforce)"
     } >>"$ph_f" 2>&1
     chmod 644 "$ph_f" 2>/dev/null
   fi
