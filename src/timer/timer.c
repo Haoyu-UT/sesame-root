@@ -3793,6 +3793,20 @@ static void write_ksu_script(void)
 
     if (!out)
         return;
+    /* The fake cred's SID is u:r:kernel:s0. In KSU late-load kernelsu_init calls
+     * setenforce(true) before its module reaches Live; stock policy gives the
+     * kernel domain neither proc_modules read nor toybox execute_no_trans, so a
+     * Live wait from u:r:kernel:s0 dies as soon as KSU enforces. Switch to
+     * u:r:shell:s0 while SELinux is still permissive (builtin write first so no
+     * external binary runs in kernel domain; runcon fallback otherwise). */
+    fputs("cd /data/local/tmp 2>/dev/null || true\n"
+          "if [ \"$(cat /proc/self/attr/current 2>/dev/null)\" = \"u:r:kernel:s0\" ]; then\n"
+          "  echo u:r:shell:s0 > /proc/self/attr/current 2>/dev/null || true\n"
+          "  if [ \"$(cat /proc/self/attr/current 2>/dev/null)\" = \"u:r:kernel:s0\" ] && "
+          "command -v runcon >/dev/null 2>&1; then\n"
+          "    exec runcon u:r:shell:s0 /system/bin/sh \"$0\" \"$@\"\n"
+          "  fi\n"
+          "fi\n", out);
     fputs(kHandoffScript, out);
     /* The worker's identity before the module load, while SELinux is still
      * permissive (the stage script carries the fake cred's domain). */

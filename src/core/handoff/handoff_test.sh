@@ -404,6 +404,14 @@ u_st=$(KSU_PROC_MODULES="$WORK/unreadable-mods" sh -c '. "$1"; ksu_state' sh "$C
 n_st=$(KSU_PROC_MODULES="$WORK/does-not-exist-modules" sh -c '. "$1"; ksu_state' sh "$CORE")
 [ "$n_st" = "none" ] || fail "ksu_state absent fixture expected none, got '$n_st'"
 
+# 14b. ksu_state must not create here-doc temp files in cwd (fails once KSU enforces
+# and drops the shell out of a writable temp dir).
+mkdir -p "$WORK/no-tmp-cwd"
+echo "kernelsu 400000 0 - Live 0xffffff8000000000 (O)" >"$WORK/live-modules-notmp"
+nt_st=$(cd "$WORK/no-tmp-cwd" && KSU_PROC_MODULES="$WORK/live-modules-notmp" sh -c '. "$1"; ksu_state' sh "$CORE")
+[ "$nt_st" = "live" ] || fail "ksu_state from non-writable cwd expected live, got '$nt_st'"
+[ -z "$(ls -A "$WORK/no-tmp-cwd")" ] || fail "ksu_state left temp files in cwd"
+
 # 15. P1: pre-load err refuses blind late-load and lmkd retry.
 rm -f "$HARNESS_KSU_ARGS" "$HARNESS_RESTORE_LOG"
 HARNESS_KSU_MODFILE="$WORK/unreadable-mods"

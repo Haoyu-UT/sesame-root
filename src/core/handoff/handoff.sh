@@ -189,19 +189,21 @@ ksu_state() {
     return 0
   fi
   ks_content=$(cat "$ks_mf" 2>/dev/null) || { printf 'err\n'; return 0; }
-  ks_st=""
-  while read -r ks_name ks_sz ks_ref ks_deps ks_st_word _ks_rest; do
-    if [ "$ks_name" = "kernelsu" ]; then
-      case "$ks_st_word" in
-        Live) ks_st="live" ;;
-        Loading) ks_st="loading" ;;
-        *) ks_st="other" ;;
-      esac
-      break
-    fi
-  done <<EOF_KSU_STATE
-$ks_content
-EOF_KSU_STATE
+  # Pipe into a brace group inside $() rather than a <<EOF here-document: mksh
+  # backs here-documents with a temp file in TMPDIR/cwd, which fails once KSU
+  # has enforced SELinux for a caller without temp-dir create rights there.
+  ks_st=$(printf '%s\n' "$ks_content" | {
+    while read -r ks_name ks_sz ks_ref ks_deps ks_st_word _ks_rest; do
+      if [ "$ks_name" = "kernelsu" ]; then
+        case "$ks_st_word" in
+          Live) printf 'live\n' ;;
+          Loading) printf 'loading\n' ;;
+          *) printf 'other\n' ;;
+        esac
+        break
+      fi
+    done
+  })
   printf '%s\n' "${ks_st:-none}"
 }
 
