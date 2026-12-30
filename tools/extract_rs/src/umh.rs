@@ -205,6 +205,105 @@ fn field(btf: &Btf, structure: &str, name: &str) -> Option<u32> {
     btf.field(structure, name)
 }
 
+/// `key_type` members the borrowed `subprocess_info` tail may overlap when
+/// `key_gc_work` is immediately followed by `key_type_dead`. All of them are
+/// either read-only for logs (`name`) or on the key-creation path, which the
+/// non-instantiable dead-key sentinel never runs. Members from `update` onward
+/// (`revoke`, `destroy`, `describe`, list linkage) are never allowed.
+const KEY_TYPE_BORROW_OK: &[&str] = &[
+    "name",
+    "def_datalen",
+    "flags",
+    "vet_description",
+    "preparse",
+    "free_preparse",
+    "instantiate",
+];
+
+/// Pure layout predicate for the tail borrow, split out for unit tests.
+/// `members` holds `(name, byte_offset, byte_size)` for `key_type` members.
+fn key_gc_tail_overlap_ok(
+    complete_off: u32,
+    cleanup_off: u32,
+    neighbor_delta: u64,
+    members: &[(String, u32, u32)],
+    update_off: u32,
+) -> bool {
+    if neighbor_delta != u64::from(complete_off) || cleanup_off < complete_off {
+        return false;
+    }
+    let end_rel = u64::from(cleanup_off - complete_off) + 8;
+    if end_rel > u64::from(update_off) {
+        return false;
+    }
+    for (name, off, size) in members {
+        if *size == 0 {
+            continue;
+        }
+        let m_start = u64::from(*off);
+        if m_start < end_rel && !KEY_TYPE_BORROW_OK.contains(&name.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Guard against borrowing past `key_gc_work` into whatever `.data` symbol the
+/// linker placed next: the bare `work_struct` is only 32/48 bytes while the
+/// `subprocess_info` fields run to `cleanup + 8`. Only a verified `key_type_dead`
+/// adjacency overlapping exclusively inert creation-side members (with NULL
+/// creation callbacks in the image) is accepted; a `timer_list`, `rwsem` or any
+/// other neighbor marks `key_gc` non-restorable so derivation refuses the host.
+fn key_gc_host_tail_ok(
+    kernel: &[u8],
+    host_off: usize,
+    complete_off: u32,
+    cleanup_off: u32,
+    neighbor_delta: Option<u64>,
+    btf: Option<&Btf>,
+) -> bool {
+    let (Some(btf), Some(delta)) = (btf, neighbor_delta) else {
+        return false;
+    };
+    let Some(kt) = btf.named_struct("key_type") else {
+        return false;
+    };
+    let Some(update_off) = field(btf, "key_type", "update") else {
+        return false;
+    };
+    let mut members = Vec::with_capacity(kt.members.len());
+    for m in &kt.members {
+        if m.bit_offset % 8 != 0 {
+            return false;
+        }
+        let Some(size) = btf.type_size(m.type_id) else {
+            return false;
+        };
+        members.push((m.name.clone(), m.bit_offset / 8, size));
+    }
+    if !key_gc_tail_overlap_ok(complete_off, cleanup_off, delta, &members, update_off) {
+        return false;
+    }
+    let Ok(delta_usize) = usize::try_from(delta) else {
+        return false;
+    };
+    for cb in ["vet_description", "preparse", "free_preparse", "instantiate"] {
+        let Some(cb_off) = field(btf, "key_type", cb) else {
+            return false;
+        };
+        let Some(at) = host_off
+            .checked_add(delta_usize)
+            .and_then(|v| v.checked_add(cb_off as usize))
+        else {
+            return false;
+        };
+        if at.saturating_add(8) > kernel.len() || kernel[at..at + 8].iter().any(|b| *b != 0) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The carrier's symbols in the image's own pointer form: the `.cfi_jt` stub
 /// when the image has one for the function (Android 5.10 CFI), else the plain
 /// symbol (6.x KCFI). The stage gate proved the plain form fails the 5.10
@@ -522,6 +621,31 @@ pub fn derive(
                 restorable = false;
             }
         }
+        if *name == "key_gc" && restorable {
+            let sub_off = |n: &str| {
+                subprocess_info
+                    .iter()
+                    .find(|(candidate, _)| *candidate == n)
+                    .map(|(_, value)| *value)
+            };
+            let (Some(complete_off), Some(cleanup_off)) =
+                (sub_off("complete"), sub_off("cleanup"))
+            else {
+                continue;
+            };
+            let neighbor_delta = kallsyms::unique(symbols, "key_type_dead")
+                .and_then(|neighbor| neighbor.checked_sub(link));
+            if !key_gc_host_tail_ok(
+                kernel,
+                offset,
+                complete_off,
+                cleanup_off,
+                neighbor_delta,
+                btf,
+            ) {
+                restorable = false;
+            }
+        }
         hosts.push(UhmHost {
             name,
             symbol: offset as u64,
@@ -616,6 +740,48 @@ mod tests {
             (lower as i64).wrapping_sub(KIMAGE_TEXT_BASE as i64),
             -0x7800_0000
         );
+    }
+
+    #[test]
+    fn key_gc_tail_overlap_only_accepts_inert_key_type_dead_prefix() {
+        /* Standard 64-bit key_type prefix (A55 6.1.162 BTF layout). */
+        let members = vec![
+            ("name".to_string(), 0, 8),
+            ("def_datalen".to_string(), 8, 8),
+            ("flags".to_string(), 16, 4),
+            ("vet_description".to_string(), 24, 8),
+            ("preparse".to_string(), 32, 8),
+            ("free_preparse".to_string(), 40, 8),
+            ("instantiate".to_string(), 48, 8),
+            ("update".to_string(), 56, 8),
+            ("revoke".to_string(), 80, 8),
+            ("destroy".to_string(), 88, 8),
+        ];
+        /* 48-byte work_struct: complete..cleanup covers key_type bytes 0..55. */
+        assert!(key_gc_tail_overlap_ok(48, 96, 48, &members, 56));
+        /* 32-byte work_struct (6.12): complete..cleanup still lands on the same
+         * key_type prefix because key_type_dead starts at complete_off. */
+        assert!(key_gc_tail_overlap_ok(32, 80, 32, &members, 56));
+
+        /* A non-adjacent neighbor (extra symbol/padding before key_type_dead)
+         * shifts which members the tail hits -> refuse. */
+        assert!(!key_gc_tail_overlap_ok(48, 96, 56, &members, 56));
+        /* Span reaching update or later callbacks -> refuse. */
+        let wider_members = {
+            let mut m = members.clone();
+            m.push(("link".to_string(), 168, 8));
+            m
+        };
+        assert!(!key_gc_tail_overlap_ok(48, 104, 48, &wider_members, 56));
+        /* Another struct or a timer_list member inside the span -> refuse. */
+        let timer_like = vec![
+            ("entry".to_string(), 0, 16),
+            ("expires".to_string(), 16, 8),
+            ("function".to_string(), 24, 8),
+            ("flags".to_string(), 32, 4),
+            ("update".to_string(), 56, 8),
+        ];
+        assert!(!key_gc_tail_overlap_ok(48, 96, 48, &timer_like, 56));
     }
 
     #[test]
