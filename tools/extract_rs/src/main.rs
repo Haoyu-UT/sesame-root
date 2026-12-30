@@ -582,24 +582,36 @@ fn prepare_inputs(cli: &Cli) -> Result<PreparedInputs> {
     if let Some(work_dir) = &payload_work_dir {
         let work_dir = work_dir.clone();
         let input = image.to_string_lossy();
-        // Header + manifest only, then selective download of the partitions
-        // the analysis needs; an empty list would pull the whole payload.
-        let meta_view = payload::open_payload_meta(&input)
-            .map_err(|err| ExtractError::new(format!("{err:#}")))?;
-        let want = payload::analysis_partition_names(&meta_view)
-            .map_err(|err| ExtractError::new(format!("{err:#}")))?;
-        eprintln!("info: analyzing partitions: {}", want.join(", "));
-        let payload_view = payload::open_payload_for(&input, &work_dir, &want, download_progress())
-            .map_err(|err| ExtractError::new(format!("{err:#}")))?;
-        let inputs = payload::extract_analysis_inputs(&payload_view, &work_dir)
-            .map_err(|err| ExtractError::new(format!("{err:#}")))?;
-        /* The payload's own partitions are authoritative; an explicitly
-         * attached sidecar only fills a partition the payload lacks. */
-        boot_path = inputs.boot;
-        xbl_path = inputs.xbl_config.or(xbl_path);
-        uefi_path = inputs.uefi.or(uefi_path);
-        vendor_boot_path = inputs.vendor_boot.or(vendor_boot_path);
-        dtbo_path = inputs.dtbo.or(dtbo_path);
+        if let Some(inputs) = payload::try_extract_block_inputs(&input, &work_dir)
+            .map_err(|err| ExtractError::new(format!("{err:#}")))?
+        {
+            // BLOCK full OTA zip: entries were inflated from their zip ranges.
+            boot_path = inputs.boot;
+            xbl_path = inputs.xbl_config.or(xbl_path);
+            uefi_path = inputs.uefi.or(uefi_path);
+            vendor_boot_path = inputs.vendor_boot.or(vendor_boot_path);
+            dtbo_path = inputs.dtbo.or(dtbo_path);
+        } else {
+            // Header + manifest only, then selective download of the partitions
+            // the analysis needs; an empty list would pull the whole payload.
+            let meta_view = payload::open_payload_meta(&input)
+                .map_err(|err| ExtractError::new(format!("{err:#}")))?;
+            let want = payload::analysis_partition_names(&meta_view)
+                .map_err(|err| ExtractError::new(format!("{err:#}")))?;
+            eprintln!("info: analyzing partitions: {}", want.join(", "));
+            let payload_view =
+                payload::open_payload_for(&input, &work_dir, &want, download_progress())
+                    .map_err(|err| ExtractError::new(format!("{err:#}")))?;
+            let inputs = payload::extract_analysis_inputs(&payload_view, &work_dir)
+                .map_err(|err| ExtractError::new(format!("{err:#}")))?;
+            /* The payload's own partitions are authoritative; an explicitly
+             * attached sidecar only fills a partition the payload lacks. */
+            boot_path = inputs.boot;
+            xbl_path = inputs.xbl_config.or(xbl_path);
+            uefi_path = inputs.uefi.or(uefi_path);
+            vendor_boot_path = inputs.vendor_boot.or(vendor_boot_path);
+            dtbo_path = inputs.dtbo.or(dtbo_path);
+        }
         let show = |path: &Option<PathBuf>| {
             path.as_ref()
                 .map(|p| p.display().to_string())
