@@ -104,6 +104,24 @@ handoff_run_hooks() {
 # (REPORT_PIPE=/proc/<native_pid>/fd/<wfd>), never to a file on disk. It is
 # separate from LOG so debug LOG files/copies never touch control signals and
 # open fd 8 never needs reopening after enforcing returns. (Issue #96.)
+# kernelsu_init calls setenforce(true) before the module reaches Live. On
+# nubia-style policy u:r:kernel:s0 loses /proc/modules read, toybox exec and
+# pipe/file writes once Enforcing returns (issue #105). Switch to the maintained
+# shell domain while SELinux is still permissive and BEFORE fd 8 or handoff_run's
+# here-doc temp file are opened (an fd opened in kernel:s0 keeps that SID label and
+# fails SELinux fd:use for shell:s0 on later exec). Guarded to kernel:s0 only.
+hk_attr="${KSU_ATTR_CURRENT:-/proc/self/attr/current}"
+if [ -e "$hk_attr" ]; then
+  hk_ctx=""
+  IFS= read -r hk_ctx < "$hk_attr" 2>/dev/null || true
+  if [ "$hk_ctx" = "u:r:kernel:s0" ]; then
+    echo u:r:shell:s0 > "$hk_attr" 2>/dev/null || true
+    hk_ctx2=""
+    IFS= read -r hk_ctx2 < "$hk_attr" 2>/dev/null || true
+    handoff_log "[*] ksu handoff context: switched from kernel:s0 to ${hk_ctx2:-unknown}"
+  fi
+fi
+
 REPORT_PIPE="${REPORT_PIPE:-}"
 HANDOFF_TOKEN="${HANDOFF_TOKEN:-}"
 REPORT_FD_OPEN=0
@@ -151,10 +169,16 @@ handoff_diag_logcat() {
 restore_enforce() {
   h_reason="${1:-handoff}"
   [ -e /sys/fs/selinux/enforce ] || return 0
-  h_before=$(cat /sys/fs/selinux/enforce 2>/dev/null)
+  # Builtins only (`echo` and `read`): under KSU's Enforcing policy external
+  # toybox `cat` may be denied exec while selinuxfs read itself is allowed, and
+  # the enforce node carries no trailing newline (`read` sets h_* and returns
+  # nonzero at EOF, so `|| true` keeps the value).
+  h_before=""
+  IFS= read -r h_before < /sys/fs/selinux/enforce 2>/dev/null || true
   handoff_log "[*] enforcing restore: reason=$h_reason before=${h_before:-unreadable}"
   if echo 1 > /sys/fs/selinux/enforce 2>/dev/null; then h_wrote=1; else h_wrote=0; fi
-  h_after=$(cat /sys/fs/selinux/enforce 2>/dev/null)
+  h_after=""
+  IFS= read -r h_after < /sys/fs/selinux/enforce 2>/dev/null || true
   echo "ENFORCE-RESTORE reason=$h_reason before=${h_before:-unreadable} wrote=$h_wrote readback=${h_after:-unreadable}"
   handoff_report "ENFORCE-RESTORE reason=$h_reason before=${h_before:-unreadable} wrote=$h_wrote readback=${h_after:-unreadable}"
 }
@@ -188,22 +212,33 @@ ksu_state() {
     printf 'none\n'
     return 0
   fi
-  ks_content=$(cat "$ks_mf" 2>/dev/null) || { printf 'err\n'; return 0; }
-  # Pipe into a brace group inside $() rather than a <<EOF here-document: mksh
-  # backs here-documents with a temp file in TMPDIR/cwd, which fails once KSU
-  # has enforced SELinux for a caller without temp-dir create rights there.
-  ks_st=$(printf '%s\n' "$ks_content" | {
-    while read -r ks_name ks_sz ks_ref ks_deps ks_st_word _ks_rest; do
-      if [ "$ks_name" = "kernelsu" ]; then
-        case "$ks_st_word" in
-          Live) printf 'live\n' ;;
-          Loading) printf 'loading\n' ;;
-          *) printf 'other\n' ;;
-        esac
-        break
-      fi
-    done
-  })
+  # test builtins use access(2)/stat(2): a directory (read() would fail EISDIR
+  # after open succeeded) or an unreadable file is `err`, never `none`.
+  if [ -d "$ks_mf" ] || [ ! -r "$ks_mf" ]; then
+    printf 'err\n'
+    return 0
+  fi
+  # Pure shell builtins: no external `cat` (toybox exec is denied for shell and
+  # kernel domains once KSU enforces on some OEM policies, issue #105), no
+  # pipeline and no <<EOF temp file. Only `$( )` fork subshell is used (process
+  # fork, no exec). A failed redirection (EACCES or directory EISDIR) makes the
+  # subshell exit nonzero -> `err` (fail closed, never lmkd-retried); a readable
+  # file with no kernelsu line exits 0 with empty output -> `none`.
+  ks_st=$( while read -r ks_name ks_sz ks_ref ks_deps ks_st_word _ks_rest; do
+    if [ "$ks_name" = "kernelsu" ]; then
+      case "$ks_st_word" in
+        Live) printf 'live' ;;
+        Loading) printf 'loading' ;;
+        *) printf 'other' ;;
+      esac
+      break
+    fi
+  done < "$ks_mf" ) 2>/dev/null
+  ks_rc=$?
+  if [ "$ks_rc" -ne 0 ]; then
+    printf 'err\n'
+    return 0
+  fi
   printf '%s\n' "${ks_st:-none}"
 }
 

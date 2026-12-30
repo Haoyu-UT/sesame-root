@@ -412,6 +412,35 @@ nt_st=$(cd "$WORK/no-tmp-cwd" && KSU_PROC_MODULES="$WORK/live-modules-notmp" sh 
 [ "$nt_st" = "live" ] || fail "ksu_state from non-writable cwd expected live, got '$nt_st'"
 [ -z "$(ls -A "$WORK/no-tmp-cwd")" ] || fail "ksu_state left temp files in cwd"
 
+# 14c. ksu_state runs on shell builtins only: PATH pointing nowhere must not break
+# live / loading / none / err (issue #105: external toybox `cat` fails EACCES once
+# KSU enforces).
+st_np_live=$(KSU_PROC_MODULES="$WORK/live-modules-notmp" sh -c 'PATH=/nonexistent; export PATH; . "$1"; ksu_state' sh "$CORE")
+[ "$st_np_live" = "live" ] || fail "ksu_state empty-PATH live expected live, got '$st_np_live'"
+echo "kernelsu 400000 0 - Loading 0xffffff8000000000 (O)" >"$WORK/loading-modules-np"
+st_np_load=$(KSU_PROC_MODULES="$WORK/loading-modules-np" sh -c 'PATH=/nonexistent; export PATH; . "$1"; ksu_state' sh "$CORE")
+[ "$st_np_load" = "loading" ] || fail "ksu_state empty-PATH Loading expected loading, got '$st_np_load'"
+echo "othermod 100 0 - Live 0x0" >"$WORK/other-modules-np"
+st_np_none=$(KSU_PROC_MODULES="$WORK/other-modules-np" sh -c 'PATH=/nonexistent; export PATH; . "$1"; ksu_state' sh "$CORE")
+[ "$st_np_none" = "none" ] || fail "ksu_state empty-PATH absent expected none, got '$st_np_none'"
+st_np_err=$(KSU_PROC_MODULES="$WORK/unreadable-mods" sh -c 'PATH=/nonexistent; export PATH; . "$1"; ksu_state' sh "$CORE")
+[ "$st_np_err" = "err" ] || fail "ksu_state empty-PATH dir expected err, got '$st_np_err'"
+
+# 14d. Sourcing handoff.sh switches u:r:kernel:s0 -> u:r:shell:s0 before fd 8 is
+# opened (issue #105), handles an attr file without trailing newline, and leaves
+# other domains untouched. Fixture file stands in for /proc/self/attr/current.
+printf 'u:r:kernel:s0' >"$WORK/attr-current"
+LOG="$WORK/attr-switch.log" KSU_ATTR_CURRENT="$WORK/attr-current" \
+    sh -c '. "$1"' sh "$CORE"
+attr_val=$(cat "$WORK/attr-current")
+[ "$attr_val" = "u:r:shell:s0" ] || fail "attr-current expected u:r:shell:s0, got '$attr_val'"
+check_contains "$WORK/attr-switch.log" "ksu handoff context: switched from kernel:s0 to u:r:shell:s0"
+printf 'u:r:init:s0' >"$WORK/attr-other"
+LOG="$WORK/attr-other.log" KSU_ATTR_CURRENT="$WORK/attr-other" \
+    sh -c '. "$1"' sh "$CORE"
+attr_other=$(cat "$WORK/attr-other")
+[ "$attr_other" = "u:r:init:s0" ] || fail "attr-other expected unchanged u:r:init:s0, got '$attr_other'"
+
 # 15. P1: pre-load err refuses blind late-load and lmkd retry.
 rm -f "$HARNESS_KSU_ARGS" "$HARNESS_RESTORE_LOG"
 HARNESS_KSU_MODFILE="$WORK/unreadable-mods"
