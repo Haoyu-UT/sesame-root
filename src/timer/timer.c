@@ -4225,7 +4225,7 @@ static int vrko_clear_child(unsigned char *raw, const char *release)
         logf("[-] vr.ko tag clear: child task not leaked\n");
         return -1;
     }
-    vrko_plan(g_child_task, &targets);
+    vrko_plan(g_child_task, dec.major, &targets);
     st = vrko_clear(&targets, vrko_stage_write_zero, raw);
     if (st == VRKO_CLEAR_OK) {
         logf("[+] vr.ko tags cleared (task=%#llx)\n", g_child_task);

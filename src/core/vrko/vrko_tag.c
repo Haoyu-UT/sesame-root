@@ -24,6 +24,9 @@
 #ifndef VRKO_FLAGS_WORD_OFF
 #define VRKO_FLAGS_WORD_OFF 0x0
 #endif
+#ifndef VRKO_TAGB_OFF
+#define VRKO_TAGB_OFF 0x2c
+#endif
 
 int vrko_mode_parse(const char *s)
 {
@@ -142,11 +145,14 @@ struct vrko_decision vrko_decide(int mode, int major, const struct vrko_probe *p
     return d;
 }
 
-void vrko_plan(unsigned long long task, struct vrko_targets *t)
+void vrko_plan(unsigned long long task, int kernel_major,
+               struct vrko_targets *t)
 {
     if (t == NULL)
         return;
     t->flags_word = task + (unsigned long long)VRKO_FLAGS_WORD_OFF;
+    t->write_tagb = (kernel_major >= 6) ? 1 : 0;
+    t->tagb_word = t->write_tagb ? task + (unsigned long long)VRKO_TAGB_OFF : 0;
 }
 
 int vrko_clear(const struct vrko_targets *t,
@@ -157,6 +163,9 @@ int vrko_clear(const struct vrko_targets *t,
         return VRKO_CLEAR_FLAGS_FAILED;
     if (write_zero(ctx, t->flags_word, "VR: flags+tagA") != 0)
         return VRKO_CLEAR_FLAGS_FAILED;
+    if (t->write_tagb &&
+        write_zero(ctx, t->tagb_word, "VR: tagB") != 0)
+        return VRKO_CLEAR_TAGB_FAILED;
     return VRKO_CLEAR_OK;
 }
 
