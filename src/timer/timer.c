@@ -6101,22 +6101,59 @@ static int kdp_read_file(const char *path, char *buf, size_t cap)
     return (int)n;
 }
 
-static int kdp_module_loaded(void)
+/* Module readiness from /proc/modules field 5 (state), never name-only: a
+ * module in MODULE_STATE_COMING prints `Loading` while kernelsu_init() is
+ * still rebuilding sepolicy and calling setenforce, and is not usable yet.
+ * Returns 1 only for `kernelsu ... Live`, 0 for absent/Loading/other, and
+ * -1 when /proc/modules could not be read (distinct from absent). */
+static int kdp_module_live(void)
 {
-    char buf[4096];
+    static char buf[65536];
     int n = kdp_read_file("/proc/modules", buf, sizeof buf);
+    char *p;
 
-    return n > 0 &&
-           (strncmp(buf, "kernelsu ", 9) == 0 ||
-            strstr(buf, "\nkernelsu ") != NULL);
+    if (n <= 0) return -1;
+    p = buf;
+    while (*p)
+    {
+        char *nl = strchr(p, '\n');
+        char *tok[5];
+        int t;
+
+        if (nl) *nl = 0;
+        if (strncmp(p, "kernelsu ", 9) == 0)
+        {
+            char *q = p;
+            for (t = 0; t < 5; t++)
+            {
+                while (*q == ' ') q++;
+                if (!*q) return 0;
+                tok[t] = q;
+                while (*q && *q != ' ') q++;
+                if (*q)
+                {
+                    *q = 0;
+                    q++;
+                }
+            }
+            return strcmp(tok[4], "Live") == 0 ? 1 : 0;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
 }
 
-static int kdp_enforce_is_one(void)
+/* Returns 1 (enforcing), 0 (permissive) or -1 (unreadable): an EACCES on the
+ * selinuxfs node must never be conflated with confirmed permissive (0). */
+static int kdp_enforce_state(void)
 {
     char b[8];
     int n = kdp_read_file("/sys/fs/selinux/enforce", b, sizeof b);
 
-    return n > 0 && b[0] == '1';
+    if (n > 0 && b[0] == '1') return 1;
+    if (n > 0 && b[0] == '0') return 0;
+    return -1;
 }
 
 static int kdp_plant_once(unsigned long long target, int mode,
@@ -6391,19 +6428,21 @@ static int kdp_main(struct timer_profile *profile, unsigned char *raw)
         if (log_n > 0 && strstr(logbuf, "HANDOFF-SUMMARY"))
         {
             summary = 1;
-            if (kdp_enforce_is_one()) break;
+            if (kdp_enforce_state() == 1) break;
         }
         if (i == 100 && !summary)
             logf("[i] kdp: waiting for the helper handoff\n");
         usleep(100000);
     }
-    logf("[+] kdp: enforce=%d after handoff\n", kdp_enforce_is_one());
-    if (log_n > 0)
-        logf("[i] kdp: helper log:\n%s\n", logbuf);
     {
-        int ok = (log_n > 0 &&
-                  strstr(logbuf, "HANDOFF-SUMMARY handoff=ok") != NULL) ||
-                 kdp_module_loaded();
+        int enf = kdp_enforce_state();
+        int mod = kdp_module_live();
+        int ok = (mod == 1 && enf == 1);
+
+        logf("[+] kdp: enforce=%d after handoff (module_state=%d summary=%d)\n",
+             enf, mod, summary);
+        if (log_n > 0)
+            logf("[i] kdp: helper log:\n%s\n", logbuf);
 
         if (ok)
         {
@@ -6413,8 +6452,7 @@ static int kdp_main(struct timer_profile *profile, unsigned char *raw)
             for (;;) pause();
         }
         logf("[-] kdp: handoff did not complete (summary=%d enforce=%d "
-             "module=%d)\n", summary, kdp_enforce_is_one(),
-             kdp_module_loaded());
+             "module=%d)\n", summary, enf, mod);
         report_verdict(2);
         for (;;) pause();
     }

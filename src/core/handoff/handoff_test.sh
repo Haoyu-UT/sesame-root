@@ -81,6 +81,7 @@ umount() {
 }
 restore_enforce() {
     echo "restore_enforce $1 state=$(ksu_state)" >>"${HARNESS_RESTORE_LOG}"
+    return "${HARNESS_RESTORE_RC:-0}"
 }
 handoff_magisk() { [ -n "${HARNESS_MAGISK_OK:-}" ]; }
 handoff_run
@@ -1206,6 +1207,101 @@ check_contains "$OUTPUT" "KernelSU late-load interface missing"
 grep -q '^late-load --kmi' "$HARNESS_KSU_ARGS" && fail "no_interface_mount_ok: late-load --kmi was invoked"
 check_contains "$HARNESS_MOUNT_LOG" "umount -l $WORK/no_interface_mount_ok/lmkd"
 HARNESS_MOUNT_OK=0 HARNESS_KSU_NO_INTERFACE=""
+# --- Batch 1 hardening regressions (A1, inherited-fd reopen, A2, B5, C6) -------
+
+# B1a. Domain switch failure is verified and fails handoff_run closed.
+printf 'u:r:kernel:s0' >"$WORK/attr-ro"
+chmod 444 "$WORK/attr-ro"
+RESTORE_FLAG="$WORK/attr-ro-flag"
+rm -f "$RESTORE_FLAG"
+b1_ds_out=$(LOG="$WORK/attr-ro.log" RESTORE_FLAG="$RESTORE_FLAG" KSU_ATTR_CURRENT="$WORK/attr-ro" sh -c '
+    . "$1"
+    restore_enforce() { echo "restore $1" >>"$RESTORE_FLAG"; }
+    export TARGETS="ksu|pkg|/bin/true|kmi"
+    handoff_run
+' sh "$CORE" 2>&1)
+b1_ds_rc=$?
+[ "$b1_ds_rc" -eq 1 ] || fail "domain switch refusal expected rc=1, got $b1_ds_rc"
+echo "$b1_ds_out" | grep -q "HANDOFF-SUMMARY handoff=manager-not-ready targets=0" ||
+    fail "domain switch refusal missing summary: $b1_ds_out"
+[ -f "$RESTORE_FLAG" ] || fail "domain switch refusal did not restore enforcing"
+
+# B1b. Verified switch reopens inherited stdin (drops kernel:s0-labelled fd);
+#      non-kernel domains leave stdin untouched.
+printf 'stale-data\n' >"$WORK/stdin-seed"
+printf 'u:r:kernel:s0' >"$WORK/attr-swap"
+b1_fd_out=$(sh -c 'exec 0<"$3"; LOG="$2" KSU_ATTR_CURRENT="$4" sh -c ". \"\$1\"; if IFS= read -r l; then echo OPEN:\$l; else echo EOF; fi" sh "$1"' _ "$CORE" "$WORK/fd-swap.log" "$WORK/stdin-seed" "$WORK/attr-swap" 2>&1)
+printf '%s\n' "$b1_fd_out" | grep -q '^EOF$' || fail "reopened stdin expected /dev/null EOF, got: $b1_fd_out"
+printf 'u:r:init:s0' >"$WORK/attr-init"
+b1_fd_keep=$(sh -c 'exec 0<"$3"; LOG="$2" KSU_ATTR_CURRENT="$4" sh -c ". \"\$1\"; if IFS= read -r l; then echo OPEN:\$l; else echo EOF; fi" sh "$1"' _ "$CORE" "$WORK/fd-keep.log" "$WORK/stdin-seed" "$WORK/attr-init" 2>&1)
+printf '%s\n' "$b1_fd_keep" | grep -q '^OPEN:stale-data$' || fail "non-kernel domain stdin changed: $b1_fd_keep"
+
+# B5a. Outer $( ) failure (rc=139 even with partial 'live' output) or garbage
+#      becomes err, never live or empty.
+b1_crash_st=$(sh -c '. "$1"; ksu_state() { printf "live"; return 139; }; ksu_read_once' sh "$CORE")
+[ "$b1_crash_st" = "err" ] || fail "ksu_read_once rc=139 partial live expected err, got '$b1_crash_st'"
+b1_junk_st=$(sh -c '. "$1"; ksu_state() { echo garbage; return 0; }; ksu_read_once' sh "$CORE")
+[ "$b1_junk_st" = "err" ] || fail "ksu_read_once garbage expected err, got '$b1_junk_st'"
+b1_wait_rc=$(sh -c '
+    . "$1"
+    KSU_LAST_STATE=""
+    ksu_state() { printf "live"; return 139; }
+    ksu_wait 2
+    rc=$?
+    printf "rc=%d last=%s\n" "$rc" "$KSU_LAST_STATE"
+' sh "$CORE")
+[ "$b1_wait_rc" = "rc=1 last=err" ] || fail "ksu_wait on crashing ksu_state expected rc=1 last=err, got '$b1_wait_rc'"
+
+# B5b. handoff_ksu pre-check reads module state exactly once (err branch).
+b1_pre_cnt="$WORK/pre-count"
+rm -f "$b1_pre_cnt"
+b1_pre_rc=$(sh -c '
+    . "$1"
+    ks_log="$2"
+    ksu_state() { echo call >>"$ks_log"; printf "err\n"; return 0; }
+    handoff_log() { :; }
+    handoff_say() { :; }
+    handoff_ksu android12-5.10 /bin/true >/dev/null 2>&1
+    printf "rc=%d calls=%d\n" "$?" "$(wc -l <"$ks_log")"
+' sh "$CORE" "$b1_pre_cnt")
+[ "$b1_pre_rc" = "rc=5 calls=1" ] || fail "handoff_ksu err pre-check expected rc=5 calls=1, got '$b1_pre_rc'"
+
+# A2. Wall-clock deadline in ksu_wait holds even when external sleep fails.
+b1_t0=$(date +%s%N)
+b1_sleep_res=$(sh -c '
+    printf "kernelsu 0 0 - Loading 0 0\\n" >"$3"
+    KSU_ATTR_CURRENT="$4"
+    LOG="$2"
+    . "$1"
+    sleep() { return 1; }
+    KSU_PROC_MODULES="$3"
+    ksu_wait 5
+    rc=$?
+    printf "rc=%d last=%s\n" "$rc" "$KSU_LAST_STATE"
+' sh "$CORE" "$WORK/b1-sleep.log" "$WORK/b1-loading-mods" "$WORK/no-such-attr")
+b1_t1=$(date +%s%N)
+b1_elapsed_ms=$(( (b1_t1 - b1_t0) / 1000000 ))
+[ "$b1_sleep_res" = "rc=1 last=loading" ] || fail "ksu_wait failing-sleep state expected rc=1 last=loading, got '$b1_sleep_res'"
+[ "$b1_elapsed_ms" -ge 450 ] || fail "ksu_wait burned budget too fast with failing sleep: ${b1_elapsed_ms}ms"
+
+# C6a. Real restore_enforce verifies enforcing and returns 1 on unverified readback.
+printf '0' >"$WORK/enf-ok"
+b1_re_ok=$(KSU_ENFORCE_NODE="$WORK/enf-ok" LOG="$WORK/enf-ok.log" sh -c '. "$1"; restore_enforce test; echo "rc=$?"' sh "$CORE")
+case "$b1_re_ok" in *"readback=1"*"rc=0"*) ;; *) fail "restore_enforce writable node expected readback=1 rc=0: $b1_re_ok" ;; esac
+printf '0' >"$WORK/enf-ro"
+chmod 444 "$WORK/enf-ro"
+b1_re_bad=$(KSU_ENFORCE_NODE="$WORK/enf-ro" LOG="$WORK/enf-ro.log" sh -c '. "$1"; restore_enforce test; echo "rc=$?"' sh "$CORE")
+case "$b1_re_bad" in *"readback=0"*"rc=1"*) ;; *) fail "restore_enforce read-only 0 node expected readback=0 rc=1: $b1_re_bad" ;; esac
+check_contains "$WORK/enf-ro.log" "enforcing restore failed verification"
+
+# C6b. handoff_run exit status reflects a failed enforcing restore even after ok summary.
+export HARNESS_RESTORE_RC=1
+rm -f "$HARNESS_KSU_ARGS" "$HARNESS_KSU_MODFILE" "$HARNESS_RESTORE_LOG" "$HARNESS_KSU_PATHS"
+run_case b1_restore_fail 1 "ksu|com.resukisu.resukisu|$WORK/ksud|android12-5.10"
+HARNESS_RESTORE_RC=0
+[ "$RC" -eq 1 ] || fail "b1_restore_fail expected script rc=1 when restore_enforce fails, got $RC"
+check_contains "$HARNESS_RESTORE_LOG" "restore_enforce handoff"
+
 if [ "$FAILED" -eq 0 ]; then
     echo "handoff_test: all cases passed"
     exit 0

@@ -110,6 +110,7 @@ handoff_run_hooks() {
 # shell domain while SELinux is still permissive and BEFORE fd 8 or handoff_run's
 # here-doc temp file are opened (an fd opened in kernel:s0 keeps that SID label and
 # fails SELinux fd:use for shell:s0 on later exec). Guarded to kernel:s0 only.
+HK_DOMAIN_SWITCH_FAILED=0
 hk_attr="${KSU_ATTR_CURRENT:-/proc/self/attr/current}"
 if [ -e "$hk_attr" ]; then
   hk_ctx=""
@@ -119,6 +120,16 @@ if [ -e "$hk_attr" ]; then
     hk_ctx2=""
     IFS= read -r hk_ctx2 < "$hk_attr" 2>/dev/null || true
     handoff_log "[*] ksu handoff context: switched from kernel:s0 to ${hk_ctx2:-unknown}"
+    if [ "$hk_ctx2" = "u:r:shell:s0" ]; then
+      # Reopen stdin in the new domain: an inherited fd (the UMH helper's
+      # /dev/null) keeps its kernel:s0 label and fails shell:s0 fd:use for
+      # every external child we exec later. Stdout/stderr are left untouched
+      # (stdout carries HANDOFF-SUMMARY / ENFORCE-RESTORE).
+      exec 0</dev/null 2>/dev/null || true
+    else
+      HK_DOMAIN_SWITCH_FAILED=1
+      handoff_log '[!] ksu handoff context: domain switch unverified; refusing handoff'
+    fi
   fi
 fi
 
@@ -168,19 +179,30 @@ handoff_diag_logcat() {
 # $LOG write does not.
 restore_enforce() {
   h_reason="${1:-handoff}"
-  [ -e /sys/fs/selinux/enforce ] || return 0
+  h_node="${KSU_ENFORCE_NODE:-/sys/fs/selinux/enforce}"
+  [ -e "$h_node" ] || return 0
   # Builtins only (`echo` and `read`): under KSU's Enforcing policy external
   # toybox `cat` may be denied exec while selinuxfs read itself is allowed, and
   # the enforce node carries no trailing newline (`read` sets h_* and returns
   # nonzero at EOF, so `|| true` keeps the value).
   h_before=""
-  IFS= read -r h_before < /sys/fs/selinux/enforce 2>/dev/null || true
+  IFS= read -r h_before < "$h_node" 2>/dev/null || true
   handoff_log "[*] enforcing restore: reason=$h_reason before=${h_before:-unreadable}"
-  if echo 1 > /sys/fs/selinux/enforce 2>/dev/null; then h_wrote=1; else h_wrote=0; fi
+  if echo 1 > "$h_node" 2>/dev/null; then h_wrote=1; else h_wrote=0; fi
   h_after=""
-  IFS= read -r h_after < /sys/fs/selinux/enforce 2>/dev/null || true
+  IFS= read -r h_after < "$h_node" 2>/dev/null || true
   echo "ENFORCE-RESTORE reason=$h_reason before=${h_before:-unreadable} wrote=$h_wrote readback=${h_after:-unreadable}"
   handoff_report "ENFORCE-RESTORE reason=$h_reason before=${h_before:-unreadable} wrote=$h_wrote readback=${h_after:-unreadable}"
+  # Fail closed when enforcing is demonstrably NOT on (readback still 0, or a
+  # failed write with before=0 and no readback=1). An unreadable readback after
+  # a successful write stays accepted: DirtyFrag shells may be allowed to set
+  # selinuxfs without permission to read it back.
+  if [ "$h_after" = "0" ] || { [ "$h_wrote" -eq 0 ] && [ "$h_after" != "1" ] && [ "$h_before" = "0" ]; }; then
+    handoff_log "[!] enforcing restore failed verification: reason=$h_reason wrote=$h_wrote readback=${h_after:-unreadable}"
+    handoff_report "ENFORCE-RESTORE-FAIL reason=$h_reason wrote=$h_wrote readback=${h_after:-unreadable}"
+    return 1
+  fi
+  return 0
 }
 
 # Safe mode marks every module disabled before any manager starts.
@@ -242,8 +264,47 @@ ksu_state() {
   printf '%s\n' "${ks_st:-none}"
 }
 
+# Sanitized single read: a crashed $( ) subshell (rc != 0, e.g. 139) or empty /
+# unexpected output becomes `err`, never a trusted `live` or empty state that
+# would bypass the loading/other/err retry guard.
+ksu_read_once() {
+  kr_st=$(ksu_state) 2>/dev/null
+  kr_rc=$?
+  if [ "$kr_rc" -ne 0 ]; then
+    kr_st="err"
+  fi
+  case "$kr_st" in
+    live|loading|other|none|err) ;;
+    *) kr_st="err" ;;
+  esac
+  printf '%s\n' "$kr_st"
+  return 0
+}
+
 ksu_ready() {
-  [ "$(ksu_state)" = "live" ]
+  kr_ok_st=$(ksu_read_once)
+  [ "$kr_ok_st" = "live" ]
+}
+
+# Centiseconds from /proc/uptime with shell builtins only. Used to bound
+# ksu_wait by wall time so a failed external `sleep` (denied toybox exec under
+# enforcing) cannot burn the polling budget in milliseconds. rc=1 if unreadable.
+handoff_uptime_cs() {
+  hu_s=""
+  hu_frac=""
+  IFS=" ." read -r hu_s hu_frac _hu_rest < "${KSU_PROC_UPTIME:-/proc/uptime}" 2>/dev/null || true
+  case "$hu_s" in ''|*[!0-9]*) return 1 ;; esac
+  case "$hu_frac" in ''|*[!0-9]*) return 1 ;; esac
+  hu_s=${hu_s#0}
+  [ -n "$hu_s" ] || hu_s=0
+  while [ "${#hu_frac}" -gt 2 ]; do hu_frac=${hu_frac%?}; done
+  if [ "${#hu_frac}" -eq 1 ]; then
+    hu_cs=$(( hu_s * 100 + ${hu_frac#0} * 10 ))
+  else
+    hu_cs=$(( hu_s * 100 + ${hu_frac#0} ))
+  fi
+  printf '%s\n' "$hu_cs"
+  return 0
 }
 
 # Polls until the module is Live; $1 = tenths of a second. Logs each state
@@ -251,19 +312,55 @@ ksu_ready() {
 # module still `loading` must never be late-loaded a second time).
 KSU_LAST_STATE="none"
 ksu_wait() {
+  case "${1:-}" in ''|*[!0-9]*) KSU_LAST_STATE="err"; return 1 ;; esac
+  kw_budget="$1"
+  kw_now_cs=$(handoff_uptime_cs 2>/dev/null)
+  if [ $? -eq 0 ]; then
+    kw_clock=1
+    kw_end_cs=$((kw_now_cs + kw_budget * 10))
+    kw_prev_cs="$kw_now_cs"
+    kw_stuck_i=0
+  else
+    kw_clock=0
+  fi
   kw_i=0
   kw_prev=""
   while :; do
-    kw_st=$(ksu_state)
+    kw_st=$(ksu_read_once 2>/dev/null)
+    if [ $? -ne 0 ]; then
+      kw_st="err"
+    fi
+    case "$kw_st" in
+      live|loading|other|none|err) ;;
+      *) kw_st="err" ;;
+    esac
     KSU_LAST_STATE="$kw_st"
     if [ "$kw_st" != "$kw_prev" ]; then
       handoff_log "[*] kernelsu state=$kw_st"
       kw_prev="$kw_st"
     fi
     [ "$kw_st" = "live" ] && return 0
-    [ "$kw_i" -ge "$1" ] && return 1
+    if [ "$kw_clock" -eq 1 ]; then
+      kw_cur_cs=$(handoff_uptime_cs 2>/dev/null)
+      if [ $? -eq 0 ]; then
+        if [ "$kw_cur_cs" -ge "$kw_end_cs" ]; then
+          return 1
+        fi
+        if [ "$kw_cur_cs" = "$kw_prev_cs" ]; then
+          # Frozen clock source: fall back to bounded tick counting.
+          kw_stuck_i=$((kw_stuck_i+1))
+          if [ "$kw_stuck_i" -gt 200 ]; then kw_clock=0; fi
+        else
+          kw_stuck_i=0
+          kw_prev_cs="$kw_cur_cs"
+        fi
+      fi
+    fi
+    if [ "$kw_clock" -eq 0 ] && [ "$kw_i" -ge "$kw_budget" ]; then
+      return 1
+    fi
     kw_i=$((kw_i+1))
-    sleep 0.1
+    sleep 0.1 2>/dev/null || true
   done
 }
 
@@ -305,20 +402,28 @@ handoff_ksu() {
   hk_kmi="$1"
   hk_src="$2"
   HK_SAVED_KSUD="$hk_src"
-  handoff_log "[*] ksu env: modules_disabled=$(cat /proc/sys/kernel/modules_disabled 2>/dev/null) kptr_restrict=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null) dmesg_restrict=$(cat /proc/sys/kernel/dmesg_restrict 2>/dev/null) uid=$(id -u 2>/dev/null)"
-  if ksu_ready; then
+  hk_sys_env() { hk_v=""; IFS= read -r hk_v < "$1" 2>/dev/null || true; printf '%s' "${hk_v:-unknown}"; }
+  handoff_log "[*] ksu env: modules_disabled=$(hk_sys_env /proc/sys/kernel/modules_disabled) kptr_restrict=$(hk_sys_env /proc/sys/kernel/kptr_restrict) dmesg_restrict=$(hk_sys_env /proc/sys/kernel/dmesg_restrict) uid=${UID:-unknown}"
+  # One snapshot for the pre-load branch decision (previously three separate
+  # $(ksu_state) subshells could disagree across a state transition).
+  hk_pre_st=$(ksu_read_once 2>/dev/null)
+  case "$hk_pre_st" in
+    live|loading|other|none|err) ;;
+    *) hk_pre_st="err" ;;
+  esac
+  if [ "$hk_pre_st" = "live" ]; then
     handoff_log "[*] kernelsu already loaded; skipping late-load"
     handoff_say "[+] KernelSU already loaded"
     return 0
   fi
-  if [ "$(ksu_state)" = "err" ]; then
+  if [ "$hk_pre_st" = "err" ]; then
     # Module list unreadable: module presence cannot be ruled out, so never
     # blind late-load and never lmkd-retry.
     handoff_log '[!] kernelsu state=err (/proc/modules unreadable); refusing late-load and lmkd retry'
     handoff_say '[!] KernelSU module state unreadable'
     return 5
   fi
-  if [ "$(ksu_state)" = "loading" ]; then
+  if [ "$hk_pre_st" = "loading" ]; then
     # A previous attempt left the module mid-init: never late-load again.
     handoff_log "[*] kernelsu already Loading; waiting for Live instead of late-load"
     if ksu_wait "${KSU_LOAD_WAIT_TENTHS:-150}"; then
@@ -557,7 +662,7 @@ handoff_magisk() {
   for i in $(seq 1 30); do
     hm_pid=$(pidof magiskd 2>/dev/null)
     [ -n "$hm_pid" ] && break
-    sleep 0.1
+    sleep 0.1 2>/dev/null || true
   done
   handoff_log "[*] magiskd=${hm_pid:-none}"
   if [ -z "$hm_pid" ]; then
@@ -868,6 +973,13 @@ handoff_clean_late_load_post() {
 handoff_run() {
   handoff_report "HANDOFF-TOKEN=$HANDOFF_TOKEN"
 
+  if [ "${HK_DOMAIN_SWITCH_FAILED:-0}" = "1" ]; then
+    handoff_log '[!] handoff refused: domain switch from kernel:s0 to shell:s0 was not verified'
+    restore_enforce domain-switch
+    handoff_say "HANDOFF-SUMMARY handoff=manager-not-ready targets=0"
+    return 1
+  fi
+
   # Step 0: composable hooks — core P3 + generic post forensics first, then the
   # vendor gate (which registers HONOR hooks after core's so P3 post runs before
   # P4's ksud calls).
@@ -971,5 +1083,9 @@ HANDOFF_TARGETS
     hr_out=1
   fi
   restore_enforce handoff
+  hr_enf_rc=$?
+  if [ "$hr_enf_rc" -ne 0 ]; then
+    hr_out=1
+  fi
   return "$hr_out"
 }
