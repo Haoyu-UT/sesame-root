@@ -92,6 +92,45 @@ int umh_core_queue(const struct umh_core_io *io, struct umh_core_facts *f,
 int umh_core_restore(const struct umh_core_io *io, struct umh_core_facts *f,
                      uint64_t text_base);
 
+/* Same restore, also reporting via *barrier_seen (when non-NULL) whether the
+ * kernel-touch barrier (complete observed 0) was passed before restoring. */
+int umh_core_restore_ex(const struct umh_core_io *io, struct umh_core_facts *f,
+                        uint64_t text_base, int *barrier_seen);
+
+/* Verified qword write (write + readback equality). */
+int umh_core_write64_verified(const struct umh_core_io *io, uint64_t addr,
+                              uint64_t value);
+
+/* Zero-padded NUL-terminated string write in 8-byte qwords over io. */
+int umh_core_write_cstr(const struct umh_core_io *io, uint64_t dst,
+                        const char *s);
+
+/* Driver-level status codes returned by umh_core_execute. */
+enum umh_core_status {
+    UMH_CORE_OK = 0,
+    UMH_CORE_REFUSED = -2,
+    UMH_CORE_PATCH_FAILED = -3,
+    UMH_CORE_TRIGGER_FAILED = -4,
+    UMH_CORE_BARRIER_TIMEOUT = -5,
+    UMH_CORE_RESTORE_DIRTY = -6
+};
+
+struct umh_core_params {
+    uint64_t text_base;
+    uint64_t path, arg0, arg1, arg2;
+    uint64_t argv_alias, comp_alias, envp_alias;
+    int (*trigger)(void *ctx); /* NULL -> umh_core_trigger_key_gc */
+    void *trigger_ctx;
+};
+
+/* Queue -> trigger -> completion-barrier + verbatim host restore. Restores
+ * the host BEFORE returning (so caller's handoff polling never runs with a
+ * hijacked work.func). Never touches SELinux, scripts or handoff logs.
+ * For REFUSED and PATCH_FAILED (pre-trigger) the host is either untouched or
+ * restored without waiting on a completion barrier that cannot arrive. */
+int umh_core_execute(const struct umh_core_io *io, struct umh_core_facts *f,
+                     const struct umh_core_params *p);
+
 /* The one key_gc host trigger. KEYCTL_UNLINK drops the key's last reference so
  * key_put() queues key_gc_work immediately; KEYCTL_REVOKE only arms the
  * key_gc_timer for key_gc_delay (default 300 s) and does not run the work in

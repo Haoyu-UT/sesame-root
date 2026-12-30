@@ -20,6 +20,7 @@ endif
 C_SRCS := core/profile/json.c core/vrko/vrko_tag.c \
   core/support/cpu_alloc.c core/support/cpu_facts.c \
   core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c \
+  core/support/umh_profile.c \
   core/guard/hooks_defend.c core/guard/guard_driver.c \
   core/handoff/handoff_options.c
 
@@ -53,7 +54,6 @@ CXX_SRCS := \
   core/session/backend/cve_2026_43499_backend.cpp \
   core/session/umh_handoff.cpp \
   core/session/handoff_probe.cpp \
-  core/session/umh_stage.cpp \
   core/session/victim_process.cpp \
   core/session/victim_context.cpp \
   core/support/native_resource.cpp \
@@ -147,8 +147,8 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c core/guard/hooks_defend.c core/guard/guard_driver.c core/handoff/handoff_options.c
-TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h core/support/kernel_write.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h core/guard/guard_driver.h
+TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c core/support/pipe_rw.c core/support/umh_core.c core/support/umh_profile.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c core/guard/hooks_defend.c core/guard/guard_driver.c core/handoff/handoff_options.c
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h core/support/pipe_rw.h core/support/umh_core.h core/support/umh_profile.h core/support/kernel_write.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h core/guard/hooks_defend.h core/guard/guard_driver.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer selprobe clean product
@@ -238,11 +238,11 @@ NATIVE_HOST_TESTS := \
   target_constants_test native_resource_test \
   json_test timer_profile_test timer_arm_test timer_slide_test futex_hash_test scan_grid_test stride_verify_test slab_order_test \
   number_parse_test runtime_paths_test runtime_config_test handoff_probe_test victim_context_test \
-  victim_spin_test vrko_tag_test umh_stage_test \
+  victim_spin_test vrko_tag_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
   carrier_nodes_test umh_handoff_test slide_leak_test pipe_rw_test guard_driver_test \
-  run_document_test handoff_options_test umh_core_test
+  run_document_test handoff_options_test umh_core_test umh_profile_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -418,18 +418,28 @@ $(HOST_BUILD_DIR)/profile_test: core/tests/profile_test.cpp core/profile/model.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore $< -o $@
 
-$(HOST_BUILD_DIR)/json_test: core/tests/json_test.cpp core/profile/json_profile.cpp core/profile/json_profile.h core/profile/json.c core/profile/json.h core/profile/model.h
+$(HOST_BUILD_DIR)/json_test: core/tests/json_test.cpp core/profile/json_profile.cpp core/profile/json_profile.h core/profile/json.c core/profile/json.h core/profile/model.h core/support/umh_profile.c core/support/umh_profile.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/json_test_json.o
-	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/json_test.cpp core/profile/json_profile.cpp $(HOST_BUILD_DIR)/json_test_json.o -o $@
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/support/umh_profile.c -o $(HOST_BUILD_DIR)/json_test_umhprof.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/json_test.cpp core/profile/json_profile.cpp $(HOST_BUILD_DIR)/json_test_json.o $(HOST_BUILD_DIR)/json_test_umhprof.o -o $@
 
-$(HOST_BUILD_DIR)/timer_profile_test: core/tests/timer_profile_test.cpp timer/profile_fields.c timer/profile_fields.h timer/kbuilds.h core/profile/json.c core/profile/json.h core/support/pipe_rw.c core/support/pipe_rw.h core/support/trace_slide.c core/support/trace_slide.h
+$(HOST_BUILD_DIR)/timer_profile_test: core/tests/timer_profile_test.cpp timer/profile_fields.c timer/profile_fields.h timer/kbuilds.h core/profile/json.c core/profile/json.h core/support/pipe_rw.c core/support/pipe_rw.h core/support/trace_slide.c core/support/trace_slide.h core/support/umh_core.c core/support/umh_core.h core/support/umh_profile.c core/support/umh_profile.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/timer_test_json.o
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -Itimer -c timer/profile_fields.c -o $(HOST_BUILD_DIR)/timer_test_fields.o
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/pipe_rw.c -o $(HOST_BUILD_DIR)/timer_test_pipe.o
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Icore -Itimer -c core/support/trace_slide.c -o $(HOST_BUILD_DIR)/timer_test_trace.o
-	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/timer_profile_test.cpp $(HOST_BUILD_DIR)/timer_test_fields.o $(HOST_BUILD_DIR)/timer_test_json.o $(HOST_BUILD_DIR)/timer_test_pipe.o $(HOST_BUILD_DIR)/timer_test_trace.o -o $@
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/support/umh_core.c -o $(HOST_BUILD_DIR)/timer_test_umhcore.o
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/support/umh_profile.c -o $(HOST_BUILD_DIR)/timer_test_umhprof.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/timer_profile_test.cpp $(HOST_BUILD_DIR)/timer_test_fields.o $(HOST_BUILD_DIR)/timer_test_json.o $(HOST_BUILD_DIR)/timer_test_pipe.o $(HOST_BUILD_DIR)/timer_test_trace.o $(HOST_BUILD_DIR)/timer_test_umhcore.o $(HOST_BUILD_DIR)/timer_test_umhprof.o -o $@
+
+$(HOST_BUILD_DIR)/umh_profile_test: core/tests/umh_profile_test.cpp core/support/umh_profile.c core/support/umh_profile.h core/profile/json.c core/profile/json.h core/support/umh_core.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Wconversion -Wsign-conversion -Icore -c core/support/umh_profile.c -o $(HOST_BUILD_DIR)/umh_profile_test_prof.o
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Icore -c core/profile/json.c -o $(HOST_BUILD_DIR)/umh_profile_test_json.o
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Wconversion -Wsign-conversion -Icore -c core/support/umh_core.c -o $(HOST_BUILD_DIR)/umh_profile_test_core.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/umh_profile_test.cpp $(HOST_BUILD_DIR)/umh_profile_test_prof.o $(HOST_BUILD_DIR)/umh_profile_test_json.o $(HOST_BUILD_DIR)/umh_profile_test_core.o -o $@
 
 $(HOST_BUILD_DIR)/timer_arm_test: core/tests/timer_arm_test.cpp timer/arm_mode.h timer/stat_line.h
 	@mkdir -p $(HOST_BUILD_DIR)
@@ -533,10 +543,6 @@ $(HOST_BUILD_DIR)/dirtyfrag_verdict_test: core/tests/dirtyfrag_verdict_test.cpp 
 $(HOST_BUILD_DIR)/anchor_align_test: core/tests/anchor_align_test.cpp core/route/lock_anchor.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore $< -o $@
-
-$(HOST_BUILD_DIR)/umh_stage_test: core/tests/umh_stage_test.cpp core/session/umh_stage.cpp core/session/umh_stage.h
-	@mkdir -p $(HOST_BUILD_DIR)
-	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore core/tests/umh_stage_test.cpp core/session/umh_stage.cpp -o $@
 
 product: ghostlock
 	@echo "=== ghostlock binary ready: $(GHOSTLOCK_BIN) ==="

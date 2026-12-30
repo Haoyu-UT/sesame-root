@@ -10,6 +10,7 @@
 
 #include "profile/json.h"
 #include "profile/pipeline_check.h"
+#include "support/umh_profile.h"
 
 #include <cstdarg>
 #include <cstdint>
@@ -291,30 +292,11 @@ namespace ghostlock::json_profile {
         const char *const kRtMutexKeys[] = {"size"};
         const char *const kSelinuxKeys[] = {"enforcing", "initialized"};
         const char *const kHeapKeys[] = {"stride", "collisions"};
-        const char *const kUmhKeys[] = {
-            "text_base_delta", "exec_work",        "work_func",
-            "subprocess_info", "completion",       "slide",
-            "host",            "carrier",          "delivery",
-            "slide_leak",
-        };
         const char *const kUmhDeliveryKeys[] = {"entry_data", "value"};
         const char *const kUmhSlideLeakKeys[] = {"kind", "offset"};
-        const char *const kUmhSubKeys[] = {
-            "work", "complete", "path", "argv", "envp", "wait", "init",
-            "cleanup", "data",
-        };
-        const char *const kUmhCompKeys[] = {"done", "wait", "task_list"};
         const char *const kUmhSlideKeys[] = {
             "getpid", "el0_svc_common", "syscall_trace_enter", "invoke_syscall",
             "do_el0_svc", "el0t_64_sync_handler",
-        };
-        const char *const kUmhHostKeys[] = {"symbol", "restorable", "original"};
-        const char *const kUmhOriginalKeys[] = {
-            "func", "complete", "path", "argv", "envp", "wait", "init",
-            "cleanup",
-        };
-        const char *const kUmhHostNames[] = {
-            "key_gc", "binder", "netstamp", "bio_dirty",
         };
         const char *const kUmhCarrierKeys[] = {
             "misc_list",        "uinput_misc",      "simple_attr_write",
@@ -387,6 +369,11 @@ namespace ghostlock::json_profile {
         bool keys_of(const gl_json_value *v, const char *const (&known)[N],
                      const char *path, ctx &c) {
             return keys(v, known, N, path, c);
+        }
+
+        bool keys_n(const gl_json_value *v, const char *const *known,
+                    size_t n, const char *path, ctx &c) {
+            return keys(v, known, n, path, c);
         }
 
         /* --- block mappers ------------------------------------------------ */
@@ -1147,7 +1134,8 @@ namespace ghostlock::json_profile {
 
             if (null_or_absent(host)) return true;
             if (!want_object(host, path, c)) return false;
-            if (!keys_of(host, kUmhHostKeys, path, c)) return false;
+            if (!keys_n(host, umh_profile_host_keys, umh_profile_host_keys_count,
+                        path, c)) return false;
             if (!opt_u64(host, "symbol", path, out.symbol, c) ||
                 !opt_bool(host, "restorable", path, out.restorable, c)) {
                 return false;
@@ -1158,7 +1146,8 @@ namespace ghostlock::json_profile {
                 const char *original_path = "ghostlock.umh.host.<name>.original";
 
                 if (!want_object(original, original_path, c)) return false;
-                if (!keys_of(original, kUmhOriginalKeys, original_path, c)) {
+                if (!keys_n(original, umh_profile_orig_keys,
+                            umh_profile_orig_keys_count, original_path, c)) {
                     return false;
                 }
                 struct {
@@ -1189,7 +1178,8 @@ namespace ghostlock::json_profile {
 
             if (null_or_absent(umh)) return true;
             if (!want_object(umh, "ghostlock.umh", c)) return false;
-            if (!keys_of(umh, kUmhKeys, "ghostlock.umh", c)) return false;
+            if (!keys_n(umh, umh_profile_keys, umh_profile_keys_count,
+                        "ghostlock.umh", c)) return false;
             profile::UmhFacts &u = out->umh;
 
             if (!opt_i64(umh, "text_base_delta", "ghostlock.umh", u.text_base_delta, c) ||
@@ -1201,7 +1191,8 @@ namespace ghostlock::json_profile {
             const gl_json_value *sub = member(umh, "subprocess_info");
             if (!null_or_absent(sub)) {
                 if (!want_object(sub, "ghostlock.umh.subprocess_info", c)) return false;
-                if (!keys_of(sub, kUmhSubKeys, "ghostlock.umh.subprocess_info", c)) {
+                if (!keys_n(sub, umh_profile_sub_keys, umh_profile_sub_keys_count,
+                            "ghostlock.umh.subprocess_info", c)) {
                     return false;
                 }
                 struct {
@@ -1225,7 +1216,8 @@ namespace ghostlock::json_profile {
             const gl_json_value *comp = member(umh, "completion");
             if (!null_or_absent(comp)) {
                 if (!want_object(comp, "ghostlock.umh.completion", c)) return false;
-                if (!keys_of(comp, kUmhCompKeys, "ghostlock.umh.completion", c)) {
+                if (!keys_n(comp, umh_profile_comp_keys, umh_profile_comp_keys_count,
+                            "ghostlock.umh.completion", c)) {
                     return false;
                 }
                 if (!opt_u32(comp, "done", "ghostlock.umh.completion", u.comp_done, c) ||
@@ -1263,7 +1255,8 @@ namespace ghostlock::json_profile {
             const gl_json_value *hosts = member(umh, "host");
             if (!null_or_absent(hosts)) {
                 if (!want_object(hosts, "ghostlock.umh.host", c)) return false;
-                if (!keys_of(hosts, kUmhHostNames, "ghostlock.umh.host", c)) return false;
+                if (!keys_n(hosts, umh_profile_host_names,
+                            umh_profile_host_names_count, "ghostlock.umh.host", c)) return false;
                 if (!map_umh_host(hosts, "key_gc", "ghostlock.umh.host.key_gc", u.key_gc,
                                   c) ||
                     !map_umh_host(hosts, "binder", "ghostlock.umh.host.binder", u.binder,
@@ -1375,6 +1368,12 @@ namespace ghostlock::json_profile {
                 }
                 u.slide_leak = profile::UmhSlideLeak{parsed_kind, *offset};
             }
+
+            /* Shared driver fact view (umh_core_facts) from the same JSON,
+             * consumed identically by pipe, non-pipe and timer UMH paths.
+             * Every member above stays optional here; has_umh() decides
+             * completeness, and non-UMH blocks simply carry unusable core. */
+            (void) umh_profile_map(umh, &u.core, nullptr);
             return true;
         }
 

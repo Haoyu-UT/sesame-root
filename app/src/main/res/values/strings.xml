@@ -404,7 +404,7 @@
     <string name="field_umh_host">UMH host</string>
     <string name="external_reason_umh_host">No usable UMH host setting. Re-import this device boot image to regenerate the profile, then run again.</string>
     <string name="preflight_umh_host_title">Regenerate profile</string>
-    <string name="preflight_umh_host_message">Missing a usable UMH host: timer.umh.host.key_gc. Re-import this device boot image to regenerate the profile, then run again.</string>
+    <string name="preflight_umh_host_message">Missing a usable UMH host: %1$s. Re-import this device boot image to regenerate the profile, then run again.</string>
     <string name="preflight_no_manager_title">Install a root manager</string>
     <string name="preflight_no_manager_message">Install a supported root manager, then run again.</string>
     <string name="preflight_anchor_message">Reboot the device, then run again.</string>

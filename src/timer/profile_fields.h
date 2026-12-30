@@ -13,6 +13,7 @@
 
 #include "kbuilds.h"
 #include "support/pipe_rw.h"
+#include "support/umh_core.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -80,20 +81,8 @@ struct timer_profile
     int has_phys_offset_doc;
     struct pipe_rw_facts pipe;
     int has_pipe;
-    struct
-    {
-        unsigned long long exec_work;
-        unsigned work_func;
-        unsigned sub_complete, sub_path, sub_argv, sub_envp, sub_wait,
-            sub_init, sub_cleanup;
-        unsigned comp_task_list;
-        unsigned long long host_symbol;
-        int host_kind; /* 2 key_gc (only policy-approved host); 0 = none */
-        int host_restorable;
-        unsigned char host_has[8];
-        unsigned long long host_original[8];
-        int present;
-    } umh;
+    struct umh_core_facts umh;
+    int umh_present;
     int kdp;
     int safe_mode;
 };

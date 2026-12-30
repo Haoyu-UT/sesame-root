@@ -691,11 +691,20 @@ pub fn pipe_facts_stated(document: &Node) -> bool {
         .is_some_and(|pipe| !matches!(pipe, Node::Null))
 }
 
+fn umh_key_gc_host_ok(umh: &Node) -> bool {
+    let Some(key_gc) = object_member(umh, "host")
+        .and_then(|hosts| object_member(hosts, "key_gc")) else {
+        return false;
+    };
+    unsigned(member(key_gc, "symbol")).is_some_and(|value| value != 0)
+        && member(key_gc, "restorable") == Some(&Node::Bool(true))
+}
+
 fn umh_stage_complete(document: &Node) -> bool {
     let Some(umh) = member(document, "ghostlock").and_then(|ghostlock| member(ghostlock, "umh")) else {
         return false;
     };
-    if !matches!(umh, Node::Obj(_)) {
+    if !matches!(umh, Node::Obj(_)) || !umh_key_gc_host_ok(umh) {
         return false;
     }
     let has = |node: &Node, key: &str| !is_null(member(node, key));
@@ -1596,14 +1605,7 @@ pub fn timer_kdp_supported(document: &Node) -> bool {
     if !core {
         return false;
     }
-    let Some(hosts) = object_member(umh, "host") else {
-        return false;
-    };
-    let Some(key_gc) = object_member(hosts, "key_gc") else {
-        return false;
-    };
-    unsigned(member(key_gc, "symbol")).is_some_and(|value| value != 0)
-        && member(key_gc, "restorable") == Some(&Node::Bool(true))
+    umh_key_gc_host_ok(umh)
 }
 
 /// Mirror the app's `Timer98260.fakeSupported`: the KDP-safe timer fake group
@@ -1908,21 +1910,24 @@ fn validate_core(document: &Node, require_stride: bool, vivo: bool) -> Vec<Valid
         ));
     }
     if kdp {
-        /* A timer block that explicitly claims KDP UMH facts must name a
-         * restorable key_gc host: flag the exact field so the UI can show a
-         * targeted regeneration prompt rather than a generic KDP failure. */
+        /* Blocks explicitly carrying UMH facts must name a restorable key_gc
+         * host: flag the exact field so the UI shows a targeted regeneration
+         * prompt rather than a generic KDP failure. */
         if let Some(timer_obj) = object_member(document, "timer") {
             if let Some(timer_umh) = object_member(timer_obj, "umh") {
-                let key_gc = object_member(timer_umh, "host")
-                    .and_then(|hosts| object_member(hosts, "key_gc"));
-                let ok = key_gc
-                    .and_then(|kg| unsigned(member(kg, "symbol")))
-                    .is_some_and(|value| value != 0)
-                    && key_gc.and_then(|kg| member(kg, "restorable"))
-                        == Some(&Node::Bool(true));
-                if !ok {
+                if !umh_key_gc_host_ok(timer_umh) {
                     errors.push(ValidationError::new(
                         "timer.umh.host.key_gc",
+                        "requires a restorable key_gc UMH host",
+                    ));
+                }
+            }
+        }
+        if let Some(gl_obj) = object_member(document, "ghostlock") {
+            if let Some(gl_umh) = object_member(gl_obj, "umh") {
+                if !umh_key_gc_host_ok(gl_umh) {
+                    errors.push(ValidationError::new(
+                        "ghostlock.umh.host.key_gc",
                         "requires a restorable key_gc UMH host",
                     ));
                 }
@@ -2198,6 +2203,16 @@ mod tests {
                     ("entry_data".to_string(), Node::Int(1)),
                     ("value".to_string(), Node::Int(2)),
                 ]),
+            ),
+            (
+                "host".to_string(),
+                Node::Obj(vec![(
+                    "key_gc".to_string(),
+                    Node::Obj(vec![
+                        ("symbol".to_string(), Node::Int(0x1234)),
+                        ("restorable".to_string(), Node::Bool(true)),
+                    ]),
+                )]),
             ),
         ];
         if let Some(leak) = slide_leak {
@@ -2706,6 +2721,38 @@ mod tests {
         }
         assert!(!timer_kdp_supported(&no_pipe));
         assert!(!timer_fake_supported(&no_pipe));
+    }
+
+    #[test]
+    fn kdp_ghostlock_umh_requires_restorable_key_gc_host() {
+        let valid = kdp_umh_document(true, Some(valid_slide_leak()));
+        assert!(umh_stage_complete(&valid));
+        let base_errs = errors_for(&valid, true, "qcom", Some("diting"));
+        assert!(base_errs.is_empty(), "{base_errs:?}");
+        let mut bad = valid.clone();
+        if let Node::Obj(entries) = &mut bad {
+            if let Some((_, Node::Obj(ghostlock))) =
+                entries.iter_mut().find(|(key, _)| key == "ghostlock")
+            {
+                if let Some((_, umh)) =
+                    ghostlock.iter_mut().find(|(key, _)| key == "umh")
+                {
+                    *umh = kdp_umh_with_host(Node::Obj(vec![(
+                        "binder".to_string(),
+                        Node::Obj(vec![
+                            ("symbol".to_string(), Node::Int(9)),
+                            ("restorable".to_string(), Node::Bool(true)),
+                        ]),
+                    )]));
+                }
+            }
+        }
+        assert!(!umh_stage_complete(&bad));
+        let errs = errors_for(&bad, true, "qcom", Some("diting"));
+        assert!(
+            errs.iter().any(|e| e.path == "ghostlock.umh.host.key_gc"),
+            "{errs:?}"
+        );
     }
 
     #[test]

@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include "support/umh_core.h"
 #include <vector>
 
 namespace ghostlock::profile {
@@ -372,6 +374,9 @@ namespace ghostlock::profile {
         UmhHostFacts bio_dirty;
         UmhCarrierFacts carrier;
         UmhDeliveryFacts delivery;
+        /* Shared driver fact view populated by umh_profile_map() from the
+         * same JSON (key_gc host only, profile restorable preserved). */
+        umh_core_facts core{};
     };
 
     struct kernel_offsets {

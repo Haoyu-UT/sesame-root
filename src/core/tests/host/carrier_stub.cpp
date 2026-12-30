@@ -198,37 +198,28 @@ int umh_core_host_restorable(const struct umh_core_facts *f)
     return 0;
 }
 
-int umh_core_queue(const struct umh_core_io *io,
-                   struct umh_core_facts *f, uint64_t text_base,
-                   uint64_t path, uint64_t arg0, uint64_t arg1, uint64_t arg2,
-                   uint64_t argv_alias, uint64_t comp_alias,
-                   uint64_t envp_alias)
+int umh_core_execute(const struct umh_core_io *io,
+                     struct umh_core_facts *f,
+                     const struct umh_core_params *p)
 {
     (void) io;
     (void) f;
-    (void) text_base;
-    (void) path;
-    (void) arg0;
-    (void) arg1;
-    (void) arg2;
-    (void) argv_alias;
-    (void) comp_alias;
-    (void) envp_alias;
-    return -1;
-}
-
-int umh_core_restore(const struct umh_core_io *io,
-                     struct umh_core_facts *f, uint64_t text_base)
-{
-    (void) io;
-    (void) f;
-    (void) text_base;
-    return 0;
+    (void) p;
+    return UMH_CORE_PATCH_FAILED;
 }
 
 int umh_core_trigger_key_gc(void)
 {
     return 0;
+}
+
+int umh_core_write_cstr(const struct umh_core_io *io, uint64_t dst,
+                        const char *s)
+{
+    (void) io;
+    (void) dst;
+    (void) s;
+    return -1;
 }
 
 } // extern "C"

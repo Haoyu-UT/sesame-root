@@ -632,7 +632,7 @@ class GhostlockViewModel(
                      * KDP-ladder (kernel.dirtyfrag) errors; show only the
                      * targeted UMH-host action for that cause. */
                     val hasUmHostRejection = result.errors.any {
-                        it.startsWith("timer.umh.host")
+                        it.startsWith("timer.umh.host") || it.startsWith("ghostlock.umh.host")
                     }
                     for (error in result.errors) {
                         val split = error.indexOf(": ")
@@ -645,7 +645,8 @@ class GhostlockViewModel(
                         if (labelRes != null) {
                             val rawReason = error.substring(split + 2)
                             val reason = when {
-                                path.startsWith("timer.umh.host") -> application.getString(
+                                path.startsWith("timer.umh.host") ||
+                                    path.startsWith("ghostlock.umh.host") -> application.getString(
                                     R.string.external_reason_umh_host,
                                 )
                                 rawReason == "invalid" -> application.getString(
@@ -1736,13 +1737,23 @@ class GhostlockViewModel(
         val snapshot = kernelSnapshot ?: return
         val config = resolvedProfile
         if (config == null || !config.hasProfile || config.invalidPaths.isNotEmpty()) {
-            if (config != null && config.hasProfile &&
-                config.invalidPaths.any { it.startsWith("timer.umh.host") }
-            ) {
-                showNotice(
-                    R.string.preflight_umh_host_title,
-                    R.string.preflight_umh_host_message,
-                )
+            val umhHostPath = config?.invalidPaths?.firstOrNull {
+                it.startsWith("timer.umh.host") || it.startsWith("ghostlock.umh.host")
+            }
+            if (config != null && config.hasProfile && umhHostPath != null) {
+                mutableState.update {
+                    it.copy(
+                        overlay = it.overlay.copy(
+                            dialog = AppDialog.Notice(
+                                titleRes = R.string.preflight_umh_host_title,
+                                message = application.getString(
+                                    R.string.preflight_umh_host_message,
+                                    umhHostPath,
+                                ),
+                            ),
+                        ),
+                    )
+                }
                 return
             }
             if (config != null && config.hasProfile &&

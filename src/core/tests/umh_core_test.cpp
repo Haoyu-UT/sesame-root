@@ -163,6 +163,7 @@ int main() {
             if (a >= kHostAddr && a < kHostAddr + 0x100) { first_host_write = a; break; }
         }
         assert(first_host_write == kHostAddr + f.work_func);
+        assert(m.mem[fake_argv + 24] == 0);
     }
 
     /* 5. Mid-patch write failure after host touched: restore still recovers all. */
@@ -217,6 +218,118 @@ int main() {
         m.complete_reads_before_zero = -1; /* never becomes 0 */
         assert(umh_core_restore(&io, &f, kTextBase) == 0);
         assert(m.host_restored_verbatim(orig, g_offs));
+    }
+
+    /* 8. umh_core_write_cstr writes NUL-padded qwords and stops at NUL. */
+    {
+        MockIo m;
+        umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+        assert(umh_core_write_cstr(&io, 0x500000, "abc") == 0);
+        assert(m.mem[0x500000] == 0x00636261ULL);
+        assert(umh_core_write_cstr(&io, 0x500100, "123456789") == 0);
+        assert(m.mem[0x500100] == 0x3837363534333231ULL); /* "12345678" */
+        assert(m.mem[0x500108] == 0x39ULL);                 /* "9\0" */
+    }
+
+    /* 9. umh_core_execute status codes, injected trigger, barrier semantics. */
+    {
+        struct TrigCtx {
+            MockIo *m;
+            uint64_t watch;
+            int reads_before_zero;
+            uint64_t drop_on_trigger;
+            int ret;
+            int calls;
+        };
+        auto trig_cb = [](void *p) -> int {
+            auto *t = static_cast<TrigCtx *>(p);
+            ++t->calls;
+            t->m->watch_complete_addr = t->watch;
+            t->m->complete_reads_before_zero = t->reads_before_zero;
+            t->m->read_count_for_complete = 0;
+            t->m->kernel_xchg_done = false;
+            if (t->drop_on_trigger) t->m->drop_write_addr = t->drop_on_trigger;
+            return t->ret;
+        };
+        auto params_for = [&](TrigCtx *t) {
+            umh_core_params p{};
+            p.text_base = kTextBase;
+            p.path = fake_path;
+            p.arg0 = fake_path;
+            p.arg1 = fake_path + 8;
+            p.arg2 = fake_path + 16;
+            p.argv_alias = fake_argv;
+            p.comp_alias = fake_comp;
+            p.envp_alias = fake_envp;
+            p.trigger = trig_cb;
+            p.trigger_ctx = t;
+            return p;
+        };
+
+        /* REFUSED: no trigger, zero writes. */
+        {
+            MockIo m;
+            auto f = make_facts(m, orig);
+            f.host.restorable = 0;
+            umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+            TrigCtx tc{&m, kHostAddr + f.sub_complete, 0, 0, 1, 0};
+            auto p = params_for(&tc);
+            assert(umh_core_execute(&io, &f, &p) == UMH_CORE_REFUSED);
+            assert(tc.calls == 0 && m.host_writes() == 0);
+        }
+        /* PATCH_FAILED before host touched: no trigger, restore not needed. */
+        {
+            MockIo m;
+            auto f = make_facts(m, orig);
+            m.fail_write_addr = fake_argv; /* scratch argv write fails */
+            umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+            TrigCtx tc{&m, kHostAddr + f.sub_complete, 0, 0, 1, 0};
+            auto p = params_for(&tc);
+            assert(umh_core_execute(&io, &f, &p) == UMH_CORE_PATCH_FAILED);
+            assert(tc.calls == 0 && m.host_writes() == 0);
+        }
+        /* OK: kernel xchg completes during barrier, host restored verbatim. */
+        {
+            MockIo m;
+            auto f = make_facts(m, orig);
+            umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+            TrigCtx tc{&m, kHostAddr + f.sub_complete, 2, 0, 1, 0};
+            auto p = params_for(&tc);
+            assert(umh_core_execute(&io, &f, &p) == UMH_CORE_OK);
+            assert(tc.calls == 1 && m.host_restored_verbatim(orig, g_offs));
+            assert(f.host.queued == 0 && m.mem[fake_argv + 24] == 0);
+        }
+        /* TRIGGER_FAILED: host restored verbatim. */
+        {
+            MockIo m;
+            auto f = make_facts(m, orig);
+            umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+            TrigCtx tc{&m, kHostAddr + f.sub_complete, -1, 0, 0, 0};
+            auto p = params_for(&tc);
+            assert(umh_core_execute(&io, &f, &p) == UMH_CORE_TRIGGER_FAILED);
+            assert(m.host_restored_verbatim(orig, g_offs));
+        }
+        /* RESTORE_DIRTY: restore readback mismatch surfaces dirty status. */
+        {
+            MockIo m;
+            auto f = make_facts(m, orig);
+            umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+            TrigCtx tc{&m, kHostAddr + f.sub_complete, 0,
+                       kHostAddr + f.sub_complete, 1, 0};
+            auto p = params_for(&tc);
+            assert(umh_core_execute(&io, &f, &p) == UMH_CORE_RESTORE_DIRTY);
+            assert(f.host.queued == 1);
+        }
+        /* BARRIER_TIMEOUT: ~4 s barrier loop times out, fields still restored. */
+        {
+            MockIo m;
+            auto f = make_facts(m, orig);
+            umh_core_io io{&m, &MockIo::read_cb, &MockIo::write_cb};
+            TrigCtx tc{&m, kHostAddr + f.sub_complete, -1, 0, 1, 0};
+            auto p = params_for(&tc);
+            assert(umh_core_execute(&io, &f, &p) == UMH_CORE_BARRIER_TIMEOUT);
+            assert(m.host_restored_verbatim(orig, g_offs));
+        }
     }
     std::puts("umh_core_test: all cases passed");
     return 0;

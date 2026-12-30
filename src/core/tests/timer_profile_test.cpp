@@ -356,13 +356,14 @@ int32_t main(void) {
                 return 1;
             }
         }
-        if (!kp.kdp || !kp.has_pipe || !kp.umh.present || kp.umh.host_kind != 2 ||
-            !kp.umh.host_restorable || kp.umh.host_symbol != 37680760ULL ||
+        if (!kp.kdp || !kp.has_pipe || !kp.umh_present ||
+            !kp.umh.host.restorable || kp.umh.host.symbol != 37680760ULL ||
+            kp.umh.exec_work != 0xd3950ULL || kp.umh.sub_complete != 48 ||
             kp.scratch_image != 0x24ee000ULL ||
             kp.phys_load != 0x40000000ULL ||
             kp.pipe.anon_pipe_buf_ops != 0x1168c10ULL ||
-            kp.pipe.bufs != 168 || !kp.umh.host_has[0] ||
-            kp.umh.host_original[0] != 7083244ULL) {
+            kp.pipe.bufs != 168 || !kp.umh.host.has[0] ||
+            kp.umh.host.original[0] != 7083244ULL) {
             std::fputs("KDP-safe facts wrong\n", stderr);
             return 1;
         }
@@ -378,7 +379,7 @@ int32_t main(void) {
         struct timer_profile kp_bo;
         if (timer_profile_parse(binder_only.data(), binder_only.size(), &kp_bo,
                                 berr, sizeof(berr)) == 0 ||
-            kp_bo.umh.present || kp_bo.umh.host_kind == 1) {
+            kp_bo.umh_present || kp_bo.umh.host.symbol == 36908480ULL) {
             std::fputs("binder-only KDP profile must be refused at parse time\n",
                        stderr);
             return 1;
@@ -389,7 +390,7 @@ int32_t main(void) {
                     "\"symbol\": 37680760, \"restorable\": false");
         struct timer_profile kp_nr;
         if (timer_profile_parse(non_rest.data(), non_rest.size(), &kp_nr,
-                                berr, sizeof(berr)) == 0 || kp_nr.umh.present) {
+                                berr, sizeof(berr)) == 0 || kp_nr.umh_present) {
             std::fputs("non-restorable key_gc must be refused at parse time\n",
                        stderr);
             return 1;
