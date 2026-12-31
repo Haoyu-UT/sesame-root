@@ -88,7 +88,7 @@ module-only profiles follow in their own section.
 | `6.12.23-android16-5-ga5f232d1ead0-ab14083253-4k` | select_stack | page-free | QEMU (9/10) | REDMI K90 Pro Max / POCO F8 Ultra — OS3.0.1/2 TW, OS3.0.8/9 MI |
 | `6.12.23-android16-5-g188c695beb6d-ab14367805-4k` | select_stack | page-free | QEMU (9/10) | REDMI K90 Pro Max / POCO F8 Ultra — OS3.0.4 EU |
 | `6.12.23-android16-5-g6928909e3148-abogki444322847-4k` | select_stack | page-free | QEMU (9/10) | REDMI K90 Pro Max / POCO F8 Ultra — OS3.0.11–20 CN |
-| `6.12.23-android16-5-abA165MUBS6CYL1-4k` | select_stack; pipeline DirtyFrag | page-free | device (DirtyFrag) | Samsung Galaxy A16 5G (SM-A165M) |
+| `6.12.23-android16-5-abA165MUBS6CYL1-4k` | select_stack; pipeline DirtyFrag | page-free | device (DirtyFrag) | Samsung Galaxy A16 4G (SM-A165M) |
 | `6.12.23-android16-5-g75e9b1c7ae7c-abogki463945075-4k` | select_stack | page-free | QEMU | Xiaomi 17 / 17 Pro / 17 Pro Max / 17 Ultra |
 | `6.12.23-android16-5-gf1bdb13583da-ab13761046-4k` | select_stack | page-free | QEMU | Red Magic 11 Pro, Tablet 5 Pro |
 | `6.12.30-android16-5-g6e872b4863d6-ab13847919-4k` | select_stack | page-free | QEMU (9/10) | REDMI Note 15 4G, POCO M6 Pro 4G, Redmi Note 14 4G — HyperOS 3 |
@@ -107,6 +107,7 @@ These carry no native GhostLock route; the app runs their engine instead.
 | `6.18.21-android17-5-o-g4db87b1471c8-4k` | timer (CVE-2026-98260) | device | OPPO A5 Pro 5G (CPH2695) — GitHub issue #21 |
 | `6.6.127-android15-8-g3b723d0e8507-abogki558077879-4k` | timer (CVE-2026-98260) | QEMU | iQOO Z10 Turbo+ (PD2507) |
 | `6.1.145-android14-11-maybe-dirty` | timer (CVE-2026-98260) | QEMU | vivo iQOO 12 (V2307A) — GitHub issue #13 |
+| `6.12.69-android16-6-g0a1dc0413ec7-ab16271006-4k` | timer (CVE-2026-98260) | QEMU | Redmi Note 14 Pro 4G (`obsidian`) — GitHub issue #28 |
 | `6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k` | timer (CVE-2026-98260) | QEMU | REDMI K90 Pro Max / POCO F8 Ultra — OS4 `OS4.0.4`–`OS4.0.6` |
 | `6.1.157-android14-11-gb3d4cdadf339-ab16160610` | timer (CVE-2026-98260) | device | Redmi Note 15 Pro 5G (`lapis`, MT6878) — Global `OS4.0.1.0.XPPEUXM` (PR #69) |
 | `6.12.58-android16-6-g09eda8c8505a-ab15950084-4k` | timer (CVE-2026-98260) | device | vivo X Fold 6 Global (V2559) — GitHub issue #107 |
