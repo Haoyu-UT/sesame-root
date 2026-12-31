@@ -2,12 +2,12 @@
 
 > 中文版本：[BUNDLED_PROFILES_ZH.md](BUNDLED_PROFILES_ZH.md)
 
-The APK ships **86 kernel profiles** plus four family templates. A profile is matched by the exact
+The APK ships **87 kernel profiles** plus four family templates. A profile is matched by the exact
 `uname -r` and nothing else; a kernel that is not on this list can still generate its own profile
 (see the README's *Generating a profile*). The authoritative list is
 `app/src/main/assets/kernel_profiles/index.conf`; this page is its readable form.
 
-Of the 86, 74 run a native route (66 page-free, 1 half-page, 7 page-based); 10 are timer-only
+Of the 87, 75 run a native route (67 page-free, 1 half-page, 7 page-based); 10 are timer-only
 (CVE-2026-98260) and 2 are module-only (DirtyFrag). The native table is below; the timer-only and
 module-only profiles follow in their own section.
 
@@ -67,6 +67,7 @@ module-only profiles follow in their own section.
 | `6.1.157-android14-11-gbd23337e42e7-ab14791245` | select_stack | half | QEMU | Google Pixel 9a (Tensor G4), Google Pixel 7 (Tensor G2) |
 | `6.1.162-android14-11-gce140c0e5bf5-ab15450923` | select_stack | page-free | QEMU | Zenfone 11 Ultra |
 | `6.6.56-android15-8-g443415d527b9-ab13130172-4k` | select_stack | page-free | QEMU | Xiaomi Civi 5 Pro |
+| `6.6.58-android15-8-g33c1ba9ffede-4k` | select_stack | page-free | QEMU | Redmi 12 (fire, HyperOS OS2.0.208.0.VMXMIXM) |
 | `6.6.66-android15-8-g29d86c5fc9dd-abogki428889875-4k` | select_stack | page-free | device + QEMU | OnePlus 13s / 13T |
 | `6.6.77-android15-8-g4a507830d890-ab13636293-4k` | select_stack | page-free | QEMU | Xiaomi Civi 5 Pro, REDMI K90 / 4 Turbo, POCO F7 |
 | `6.6.77-android15-8-g63ce7556864c-ab13994517-4k` | select_stack | page-free | QEMU | Xiaomi 15 |

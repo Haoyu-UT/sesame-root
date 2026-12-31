@@ -2,11 +2,11 @@
 
 > 英文版：[BUNDLED_PROFILES.md](BUNDLED_PROFILES.md)
 
-APK 内置 **86 份内核配置**，另有四份内核族模板。内置配置只按 `uname -r` 的完整字符串精确匹配，
+APK 内置 **87 份内核配置**，另有四份内核族模板。内置配置只按 `uname -r` 的完整字符串精确匹配，
 不做模糊匹配；列表之外的内核，可以用本机镜像自行生成配置（见 README 的「自行生成配置」）。权威
 列表是 `app/src/main/assets/kernel_profiles/index.conf`，本页只是它的可读版本。
 
-86 份里，74 份跑原生路线（66 份完全免页面、1 份半页面、7 份基于页面）；10 份只跑定时器
+87 份里，75 份跑原生路线（67 份完全免页面、1 份半页面、7 份基于页面）；10 份只跑定时器
 （CVE-2026-98260），2 份只跑模块链（DirtyFrag）。原生路线见下表，定时器与模块链配置另列一节。
 
 - **路线**：这份配置实际跑的路线。标「兼容」的 `select_stack` / `multicast_waiter`，指的是
@@ -65,6 +65,7 @@ APK 内置 **86 份内核配置**，另有四份内核族模板。内置配置�
 | `6.1.157-android14-11-gbd23337e42e7-ab14791245` | select_stack | 半页面 | QEMU | Google Pixel 9a (Tensor G4)、Google Pixel 7 (Tensor G2) |
 | `6.1.162-android14-11-gce140c0e5bf5-ab15450923` | select_stack | 完全免页面 | QEMU | Zenfone 11 Ultra |
 | `6.6.56-android15-8-g443415d527b9-ab13130172-4k` | select_stack | 完全免页面 | QEMU | Xiaomi Civi 5 Pro |
+| `6.6.58-android15-8-g33c1ba9ffede-4k` | select_stack | 完全免页面 | QEMU | Redmi 12（fire，HyperOS OS2.0.208.0.VMXMIXM） |
 | `6.6.66-android15-8-g29d86c5fc9dd-abogki428889875-4k` | select_stack | 完全免页面 | 设备 + QEMU | OnePlus 13s / 13T |
 | `6.6.77-android15-8-g4a507830d890-ab13636293-4k` | select_stack | 完全免页面 | QEMU | Xiaomi Civi 5 Pro、REDMI K90 / 4 Turbo、POCO F7 |
 | `6.6.77-android15-8-g63ce7556864c-ab13994517-4k` | select_stack | 完全免页面 | QEMU | Xiaomi 15 |
