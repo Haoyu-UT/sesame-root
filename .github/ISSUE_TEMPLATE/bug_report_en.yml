@@ -1,0 +1,93 @@
+name: Bug report (English)
+description: A run failed or crashed the phone, or profile generation hit a technical blocker
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before opening an issue**
+        - **Do not request profiles.** Issues asking us to make, add, or bundle a profile for a
+          device are closed. Generate the profile yourself in the app:
+          [Generating a profile](https://github.com/Haoyu-UT/sesame-root#generating-a-profile).
+          **Can't find a firmware / OTA download link?** Follow the per-vendor guide:
+          [Finding a working full-OTA URL](https://github.com/Haoyu-UT/sesame-root/blob/document/docs/finding-ota-url.md)
+          (Xiaomi/Redmi/POCO · OPPO/Realme/OnePlus · vivo/iQOO · HONOR · Samsung).
+        - **The only exception is a concrete technical blocker to self-generation** — for example,
+          a generator error, or a kernel family the generator does not support. Report that blocker
+          below and attach evidence; do not ask us to build the profile for you.
+        - Every other issue must concern a failed run or a crash using a bundled or
+          self-generated profile.
+
+  - type: dropdown
+    id: report_kind
+    attributes:
+      label: What happened?
+      options:
+        - Run failed, froze, or rebooted (bundled profile)
+        - Run failed, froze, or rebooted (self-generated profile)
+        - Profile generation failed or blocked by a technical blocker
+    validations:
+      required: true
+
+  - type: textarea
+    id: run_report
+    attributes:
+      label: Exported report (required)
+      description: |
+        Tap **Export report** on the main screen and drag the exported zip into this box.
+        It already contains the app version, kernel version, route, profile, failure stage,
+        recent log lines, and retained runs (including a failed profile-generation run), so
+        do not copy log lines out of it. If the export offers to attach a system bug report,
+        accept it — it carries the kernel log and boot history.
+
+        Issues without the exported zip cannot be investigated and will be closed.
+      placeholder: |
+        (drag ghostlock-report-YYYYMMDD-HHMMSS.zip here)
+    validations:
+      required: true
+
+  - type: textarea
+    id: device
+    attributes:
+      label: Device model and Android / ROM build
+      description: |
+        Model number and full ROM / build version (for example `CPH2695_17.0.0.100(EX01)`).
+        A screenshot of **Settings → About phone** is fine.
+      placeholder: |
+        Model: SM-A356B
+        ROM build: A356BXXSEEZL1 (Android 16)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: device_state
+    attributes:
+      label: Phone state when it stopped
+      description: |
+        What the phone physically did. For a profile-generation error with no phone freeze,
+        select "System stayed responsive".
+      options:
+        - System stayed responsive
+        - Screen froze, then the phone rebooted by itself
+        - Phone rebooted immediately, with no freeze
+        - Screen froze and stayed frozen
+        - Phone returned to the lock screen (soft reset)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else not in the exported report
+      description: |
+        Only facts missing from the report — for example manual steps you took that were not
+        logged, or other software interfering.
+
+        If reporting a **profile-generation blocker**, include the exact firmware version or
+        OTA package link and which images (`boot.img`, `xbl_config.img` / `vendor_boot.img`,
+        etc.) you fed to the generator, plus the exact error message on screen. If **Parse OTA
+        link** failed, paste the URL you used (or state where you got it and roughly when).
+    validations:
+      required: false

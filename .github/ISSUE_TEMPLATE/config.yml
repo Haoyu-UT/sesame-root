@@ -1,11 +1,17 @@
-# Issue chooser. Blank issues stay enabled on purpose: the form asks for what
-# triage needs, but a report that does not fit it is still better than no
-# report.
-#
-# The link routes "no available profile" reports to the profile generator
-# guide before an issue is opened.
-blank_issues_enabled: true
+# Blank issues are disabled so reporters go through one of the two language forms.
+# The links point to the self-service URL-finding and profile generator guides;
+# profile requests themselves are not an accepted issue type.
+blank_issues_enabled: false
 contact_links:
-  - name: "No available profile: check profile generator manual first"
+  - name: "Can't find an OTA / firmware URL? Per-brand guide (English)"
+    url: https://github.com/Haoyu-UT/sesame-root/blob/document/docs/finding-ota-url.md
+    about: "Where to find full OTA download links for Xiaomi/Redmi/POCO, OPPO/Realme, vivo, HONOR and Samsung"
+  - name: "找不到 OTA / 固件下载链接？按品牌找包指南（中文）"
+    url: https://github.com/Haoyu-UT/sesame-root/blob/document/docs/finding-ota-url_ZH.md
+    about: "各品牌完整 OTA 包链接查找方法：小米、OPPO/真我、vivo、荣耀、三星"
+  - name: "Generate a profile in the app (English guide)"
     url: https://github.com/Haoyu-UT/sesame-root#generating-a-profile
-    about: How to generate a profile from your kernel image · 如何从内核镜像生成配置文件
+    about: "Self-service profile generation with screenshots — no need to open an issue"
+  - name: "在 App 内自行生成配置（中文图文指南）"
+    url: https://github.com/Haoyu-UT/sesame-root/blob/document/README_ZH.md#自行生成配置
+    about: "带截图的配置生成步骤，无需提交 issue 请求配置"

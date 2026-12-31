@@ -1,0 +1,86 @@
+name: 问题反馈（中文）
+description: 运行失败、手机卡死/重启，或配置生成遇到技术障碍
+title: "[问题反馈] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **提交前请阅读**
+        - **请勿请求配置文件。** 任何要求我们制作、添加或内置某机型配置的 issue 都会被直接关闭。
+          请在 App 内自行生成：[自行生成配置](https://github.com/Haoyu-UT/sesame-root/blob/document/README_ZH.md#自行生成配置)。
+          **找不到固件或 OTA 下载链接？** 请先看按品牌编写的找包指南：
+          [按品牌查找完整 OTA 包链接](https://github.com/Haoyu-UT/sesame-root/blob/document/docs/finding-ota-url_ZH.md)
+          （小米/红米/POCO · OPPO/真我/一加 · vivo/iQOO · 荣耀 · 三星）。
+        - **唯一例外是自行生成时遇到具体的技术障碍** —— 例如生成器报错，或生成器尚不支持该内核版本系列。
+          请在下方描述该障碍并附上证据，而不是要求作者替你生成配置。
+        - 其余 issue 仅用于反馈使用内置配置或自行生成配置后出现的运行失败、卡死或重启。
+
+  - type: dropdown
+    id: report_kind
+    attributes:
+      label: 发生了什么？
+      options:
+        - 运行失败、卡死或重启（使用内置配置）
+        - 运行失败、卡死或重启（使用自行生成的配置）
+        - 配置生成失败或遇到技术障碍
+    validations:
+      required: true
+
+  - type: textarea
+    id: run_report
+    attributes:
+      label: 导出的报告（必需）
+      description: |
+        请点主界面的 **导出报告**，把导出的 zip 文件拖进本框。报告已包含应用版本、内核版本、
+        路线、当前配置、失败阶段、近期日志和各次保留的运行记录（包括失败的配置生成记录），
+        无需从中摘抄日志。若导出时询问是否附带系统 bug 报告，建议同意（其中包含内核日志和启动记录）。
+
+        未附导出报告 zip 的 issue 无法分析，将被直接关闭。
+      placeholder: |
+        （请把 ghostlock-report-YYYYMMDD-HHMMSS.zip 拖到这里）
+    validations:
+      required: true
+
+  - type: textarea
+    id: device
+    attributes:
+      label: 机型与 Android / ROM 版本
+      description: |
+        请写明型号和完整的 ROM / 版本号（例如 `CPH2695_17.0.0.100(EX01)`）。
+        也可以直接附 **设置 → 关于手机** 的截图。
+      placeholder: |
+        型号：SM-A356B
+        ROM 版本：A356BXXSEEZL1（Android 16）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: device_state
+    attributes:
+      label: 问题发生时的手机状态
+      description: |
+        手机在物理上表现出的状态。若只是配置生成报错、手机未卡死，请选择「系统保持正常」。
+      options:
+        - 系统保持正常
+        - 屏幕卡死，随后手机自动重启
+        - 手机立即重启，没有卡死过程
+        - 屏幕卡死且一直保持卡死
+        - 手机回到锁屏界面（软重启）
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 报告之外的其他信息
+      description: |
+        仅填写导出报告里没有的事实 —— 例如你手动执行但未写入日志的操作，或其他软件干扰。
+
+        若反馈的是**配置生成技术障碍**，请附上确切的固件版本号或完整 OTA 包下载链接、
+        你提供给生成器的镜像文件（如 `boot.img`、`xbl_config.img` 或 `vendor_boot.img`），
+        以及屏幕上的具体报错文字。如果是「解析完整包链接」失败，请贴出你使用的 URL
+        （或说明链接获取来源和大概时间）。
+    validations:
+      required: false

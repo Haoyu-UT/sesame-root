@@ -83,6 +83,8 @@ vivo/iQOO 的 `vr.ko` 支持仍属实验性，欢迎反馈。
 > [!WARNING]
 配置文件的部分字段来自于本机实测，不要为当前运行内核之外的任何其他内核生成配置文件。
 
+**提示：** 如果你有完整 OTA 包的直链，第 4 步可以直接选 **解析完整包链接** 粘贴链接，无需先下载解压镜像（App 只分段读取所需分区）。各品牌查找可用链接的方法见 [按品牌查找完整 OTA 包链接](docs/finding-ota-url_ZH.md)。选择 **解析本地镜像** 时，也可以直接选 OTA `.zip` 或 `payload.bin` 文件，不必先从压缩包里解压出 `payload.bin`。
+
 1. 记下确切的系统版本。
 2. 高通机型：取得同一OS版本的 `boot.img`、`xbl_config.img`、`uefi.img`，联发科机型：取得同一OS版本的 `boot.img`、`vendor_boot.img`、`dtbo.img`（从完整 OTA 的 `payload.bin` ，或 fastboot 包提取），放到手机存储中。
 3. 打开 App，点首页的 **生成配置**：

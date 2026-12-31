@@ -103,6 +103,12 @@ vivo/iQOO's `vr.ko` support is still experimental; feedback is welcome.
 > Some fields in a profile are measured on the phone itself. Do not generate a profile for any
 > kernel other than the one the phone is running.
 
+**Tip:** if you have a direct link to your full OTA package, choose **Parse OTA link** in step 4
+instead of downloading and extracting images — the app fetches only the needed partitions. To
+find a working link for your brand and exact build, follow
+[Finding a working full-OTA URL](docs/finding-ota-url.md). For **Parse local image**, you can also
+pick an OTA `.zip` or `payload.bin` directly without unpacking `payload.bin` out of the zip.
+
 1. Note the exact OS build.
 2. For a Qualcomm phone, get `boot.img`, `xbl_config.img` and `uefi.img` from the same OS build;
    for a MediaTek phone, get `boot.img`, `vendor_boot.img` and `dtbo.img`. Extract them from the
