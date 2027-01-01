@@ -37,7 +37,7 @@ module-only profiles follow in their own section.
 | `5.10.226-android12-9-00064-gea4a6f067d3f-ab12969919` | select_stack | page-free | device | Redmi K50 Ultra — Global `OS2.0.3.0`–`OS2.0.205.0` |
 | `5.10.226-android12-9-00047-g4968e29b7f92-ab12786767` | select_stack | page-free | QEMU | Redmi Note 11T Pro / POCO X4 GT — HyperOS `OS2.0.7.0` / `OS2.0.12.0`; Redmi Note 14 4G — HyperOS `OS2.0.202.0`–`OS2.0.209.0` |
 | `5.10.236-android12-9-00020-gf997514b333d-ab13743839` | select_stack | page-free | QEMU | Redmi Note 14 4G — HyperOS `OS2.0.207.0`–`OS2.0.214.0` |
-| `5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284` | select_stack | page-free | device + QEMU control | Redmi K50 Ultra — Global `OS2.0.206.0`–`OS3.0.6.0` |
+| `5.10.236-android12-9-00003-gfb24cf99ad97-ab14313284` | select_stack | page-free | device + QEMU control | Redmi K50 Ultra — Global `OS2.0.206.0`–`OS3.0.6.0`; Xiaomi Pad 6 Pro (`liuqin`) — China `OS3.0.7.0.VMYCNXM`, device-tested |
 | `5.15.178-android13-8-00006-g0c6055fd2d8b-ab13363910` | multicast_waiter | page-free | device | Motorola Moto G04 (`lion`) — GitHub issue #50 |
 | `5.15.194-android13-8-00019-gf4321180a397-ab15212794` | multicast_waiter | page-free | QEMU | Xiaomi 13 |
 | `6.1.25-android14-11-g8744d1c0cf31-ab10888519` | select_stack | page-free | QEMU | Xiaomi 14 |

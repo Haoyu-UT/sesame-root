@@ -61,7 +61,7 @@ The generator can build a profile for these kernel families: **5.10 · 5.15 · 6
 
 ## Devices with built-in profiles
 
-**78 built-in profiles** covering **39 device models**. The full list is in
+**78 built-in profiles** covering **40 device models**. The full list is in
 [`docs/kernel_profiles/BUNDLED_PROFILES.md`](docs/kernel_profiles/BUNDLED_PROFILES.md).
 
 ## Vendor security workaround
