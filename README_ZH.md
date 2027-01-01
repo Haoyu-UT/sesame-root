@@ -50,7 +50,7 @@
 
 ## 内置配置文件的机型
 
-共 **78 份**内置配置，覆盖 **39 个机型**。完整列表见 [docs/kernel_profiles/BUNDLED_PROFILES_ZH.md](docs/kernel_profiles/BUNDLED_PROFILES_ZH.md)。
+共 **78 份**内置配置，覆盖 **40 个机型**。完整列表见 [docs/kernel_profiles/BUNDLED_PROFILES_ZH.md](docs/kernel_profiles/BUNDLED_PROFILES_ZH.md)。
 
 ## 厂商安全防护与绕过
 
